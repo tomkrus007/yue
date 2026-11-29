@@ -3,6 +3,7 @@
   <UploadProgress />
   <MeetingInvitePrompt />
   <SettingsModal v-if="ui.settingsOpen" />
+  <UpdateModal v-if="ui.updateOpen" />
 </template>
 
 <script setup lang="ts">
@@ -19,6 +20,7 @@ import { initNotificationClick, showMainWindow } from './services/notifications'
 import UploadProgress from './components/UploadProgress.vue'
 import MeetingInvitePrompt from './components/MeetingInvitePrompt.vue'
 import SettingsModal from './components/SettingsModal.vue'
+import UpdateModal from './components/UpdateModal.vue'
 
 const auth = useAuthStore()
 const im = useImStore()
