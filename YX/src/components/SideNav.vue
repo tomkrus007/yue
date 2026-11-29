@@ -78,6 +78,7 @@
           <path d="M4 12h16" />
           <path d="M4 17h16" />
         </svg>
+        <span v-if="hasUpdate" class="nav-dot" aria-hidden="true"></span>
       </button>
       <div v-if="menuOpen" class="nav-menu-backdrop" @click="menuOpen = false"></div>
       <div v-if="menuOpen" class="nav-menu" role="menu" aria-label="更多">
@@ -97,6 +98,7 @@ import { useAuthStore } from '../stores/auth'
 import { useImStore } from '../stores/im'
 import { useUiStore } from '../stores/ui'
 import { useWeMeetStore } from '../stores/wemeet'
+import { useUpdatesStore } from '../stores/updates'
 import ConnectionStatus from './ConnectionStatus.vue'
 import { useCapabilities } from '../services/platform'
 
@@ -112,11 +114,14 @@ const auth = useAuthStore()
 const im = useImStore()
 const ui = useUiStore()
 const wemeet = useWeMeetStore()
+const updates = useUpdatesStore()
 const menuOpen = ref(false)
 const { caps, loadCapabilities } = useCapabilities()
 onMounted(() => void loadCapabilities())
 /** 全部 + 折叠两个分组的未读之和（tabs 内已排除服务号） */
 const chatUnread = computed(() => im.tabs.reduce((sum, t) => sum + t.unread, 0))
+/** 有可用更新时在「更多」按钮上打一个红点，引导用户去设置里安装。 */
+const hasUpdate = computed(() => updates.state === 'available')
 
 function onSettings() {
   menuOpen.value = false
@@ -198,6 +203,15 @@ function onLogout() {
 }
 .nav-menu button:hover { background: var(--hover); }
 .nav-menu button.danger { color: var(--danger); }
+.nav-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--danger);
+}
 .nav-badge {
   position: absolute;
   top: 1px;

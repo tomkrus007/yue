@@ -20,6 +20,8 @@ export const SETTING_KEYS = {
   downloadDir: 'paths.download_dir',
   /** '1' = 应用用系统浏览器打开；缺省 = 内嵌窗口。 */
   appOpenInBrowser: 'ui.app_open_in_browser',
+  /** '0' = 启动时不自动检查更新；缺省 = 自动检查。 */
+  autoCheckUpdates: 'ui.auto_check_updates',
 } as const
 
 export async function settingsGetAll(): Promise<SettingView[]> {

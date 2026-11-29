@@ -180,6 +180,14 @@ pnpm tauri dev    # 启动开发（首次编译 Rust 较慢）
 pnpm tauri build  # 打包
 ```
 
+## 在线更新
+
+- 客户端：`tauri-plugin-updater`，更新源为 GitHub Release 上的 `latest.json`（`releases/latest/download/latest.json`）。
+- 入口：左侧导航「更多 → 设置 → 更新」，可手动「检查更新」；「自动检查更新」开关默认开启，启动时静默检查、只提示不自动安装。
+- 签名：更新包用 ed25519 私钥签名，公钥内嵌在 `tauri.conf.json`；私钥只放 GitHub Secret `TAURI_SIGNING_PRIVATE_KEY`，CI 打包时注入。本地 `pnpm tauri build` 不产出更新包，也不依赖私钥。
+- 更新包本身不含会议组件（TMSDK）：更新会整包替换 `YX.app`，已装组件按既有逻辑从本地缓存离线回装。
+- 机制与风险见 `../doc/在线更新机制与实现设计.md`。
+
 ## 协议要点
 
 帧格式（8 字节头 + payload）：
@@ -207,6 +215,7 @@ pnpm tauri build  # 打包
 ## 已知限制
 
 - macOS 包只有 ad-hoc 签名（无 Developer ID、不公证）：首次打开需在 系统设置 → 隐私与安全性 里点「仍要打开」。v0.1.27 及更早的包没有整体签名，会提示「“YX.app”已损坏」，先执行 `xattr -cr /Applications/YX.app` 再打开
+- 在线更新在 ad-hoc 签名下理论可用（updater 校验的是更新包自己的 ed25519 签名，不校验 Apple 代码签名），但「替换 → 重启 → 新包可启动」全链路仍需真实设备验证；首次发版前需先把 `TAURI_SIGNING_PRIVATE_KEY` 配成 GitHub Secret
 - 网盘旧的 `/openapi/file/*` 写接口已被服务端以 `app.ex.666` 退役，目录与写操作统一走 `panServerUri /pan/v1`
 - 上传走对象存储 `store/putFile` + `v2/{id}/share/document`（与聊天附件保存到云盘一致），写入文档服务；盘根会合并 `/openapi/file/list` 展示历史文件
 - 回收站、分享、文件属性/版本/标签等入口尚未实现

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "YX",
-  "version": "0.1.33",
+  "version": "0.1.34",
   "identifier": "com.tom.YX",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -25,6 +25,14 @@
     ],
     "security": {
       "csp": "default-src 'self' tauri: asset:; img-src 'self' asset: http://* https://* data: blob:; media-src 'self' asset: blob: http://127.0.0.1:*; connect-src 'self' tauri: ipc: http://ipc.localhost ws://* wss://* http://* https://*; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBDMUYwMkZGRUFDREQ4NDQKUldSRTJNM3Evd0lmRE5qaGdnTTAwa2Zjd1VjR0FEWGNFWHY3aWdFOFlDUkhVWjRwZXl3WHYvOFMK",
+      "endpoints": [
+        "https://github.com/tomkrus007/yue/releases/latest/download/latest.json"
+      ]
     }
   },
   "bundle": {
