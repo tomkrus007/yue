@@ -88,58 +88,6 @@
           </div>
         </section>
 
-        <section class="group">
-          <h4>更新</h4>
-          <label class="row">
-            <span class="row-text">
-              <strong>自动检查更新</strong>
-              <small>启动后自动检查 GitHub Release 上的新版本，只提示、不自动安装。</small>
-            </span>
-            <input
-              type="checkbox"
-              class="toggle"
-              role="switch"
-              :checked="prefs.autoCheckUpdates"
-              @change="toggleAutoCheck"
-            />
-          </label>
-          <div class="row column">
-            <span class="row-text">
-              <strong>版本</strong>
-              <small>当前 {{ appVersion || '读取中…' }}</small>
-            </span>
-            <div class="row-actions">
-              <button
-                class="secondary small"
-                :disabled="updates.state === 'checking' || updates.state === 'downloading' || updates.state === 'installing'"
-                @click="checkUpdates"
-              >检查更新</button>
-            </div>
-            <p v-if="updates.state === 'checking'" class="muted">正在检查更新…</p>
-            <p v-else-if="updates.state === 'up-to-date'" class="muted">已是最新版本。</p>
-            <div v-else-if="updates.state === 'available'" class="update-available">
-              <p>
-                发现新版本 <strong>{{ updates.info?.version }}</strong>
-                <template v-if="updates.info?.date">（{{ updates.info?.date?.slice(0, 10) }}）</template>
-              </p>
-              <p v-if="updates.info?.body" class="update-notes">{{ updates.info.body }}</p>
-              <button class="primary small" @click="installUpdate">下载并安装</button>
-            </div>
-            <div v-else-if="updates.state === 'downloading'" class="muted">
-              正在下载… {{ formatBytes(updates.downloaded) }}<template v-if="updates.total"> / {{ formatBytes(updates.total) }}</template>
-            </div>
-            <p v-else-if="updates.state === 'installing'" class="muted">正在安装，完成后将重启应用…</p>
-            <p v-else-if="updates.state === 'error'" class="status error">{{ updates.error }}</p>
-          </div>
-        </section>
-
-        <section class="group">
-          <h4>关于</h4>
-          <p class="about">
-            YX 是云上越秀桌面端的复刻客户端。提醒记录随账号保存在本机数据库，
-            退出登录会清除当前账号的数据。
-          </p>
-        </section>
       </div>
 
       <p v-if="status" :class="['status', statusKind]">{{ status }}</p>
@@ -149,27 +97,22 @@
 
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
-import { getVersion } from '@tauri-apps/api/app'
 import { open } from '@tauri-apps/plugin-dialog'
 import { usePreferencesStore } from '../stores/preferences'
 import { useUiStore } from '../stores/ui'
-import { useUpdatesStore } from '../stores/updates'
 import { useCapabilities } from '../services/platform'
 
 const prefs = usePreferencesStore()
 const ui = useUiStore()
-const updates = useUpdatesStore()
 const { caps, loadCapabilities } = useCapabilities()
 const panel = ref<HTMLElement | null>(null)
 const status = ref('')
 const statusKind = ref<'ok' | 'error'>('ok')
-const appVersion = ref('')
 
 onMounted(async () => {
   void loadCapabilities()
   await prefs.load()
   if (prefs.error) note(`读取配置失败：${prefs.error}`, 'error')
-  getVersion().then((v) => { appVersion.value = v }).catch(() => {})
   panel.value?.focus()
 })
 
@@ -238,37 +181,6 @@ async function resetDownloadDir() {
     note(`保存失败：${errorText(error)}`, 'error')
   }
 }
-
-async function toggleAutoCheck(event: Event) {
-  const input = event.target as HTMLInputElement
-  try {
-    await prefs.setAutoCheckUpdates(input.checked)
-    note(input.checked ? '已开启自动检查更新' : '已关闭自动检查更新')
-  } catch (error) {
-    input.checked = prefs.autoCheckUpdates
-    note(`保存失败：${errorText(error)}`, 'error')
-  }
-}
-
-function checkUpdates() {
-  void updates.check()
-}
-
-function installUpdate() {
-  void updates.install()
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB']
-  let value = bytes
-  let unit = 0
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024
-    unit += 1
-  }
-  return `${value.toFixed(value >= 10 || unit === 0 ? 0 : 1)} ${units[unit]}`
-}
 </script>
 
 <style scoped>
@@ -301,7 +213,7 @@ header {
 }
 h3 { font-size: 16px; }
 .small { padding: 5px 12px; font-size: 12px; }
-.sub, .about, .muted { color: var(--text-muted); font-size: 12px; }
+.sub, .muted { color: var(--text-muted); font-size: 12px; }
 .sub { margin-top: 4px; }
 .settings-body { flex: 1; overflow-y: auto; min-height: 0; padding: 16px 2px 4px; }
 .group + .group { margin-top: 20px; }
@@ -333,16 +245,6 @@ h4 {
   overflow-wrap: anywhere;
 }
 .row-actions { display: flex; gap: 8px; }
-.update-available { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
-.update-notes {
-  color: var(--text-muted);
-  font-size: 12px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  max-height: 120px;
-  overflow-y: auto;
-}
-.about { line-height: 1.7; }
 .status { padding-top: 12px; font-size: 12px; color: var(--success); }
 .status.error { color: var(--danger); }
 .toggle {

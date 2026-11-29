@@ -83,6 +83,9 @@
       <div v-if="menuOpen" class="nav-menu-backdrop" @click="menuOpen = false"></div>
       <div v-if="menuOpen" class="nav-menu" role="menu" aria-label="更多">
         <button role="menuitem" @click="onSettings">设置</button>
+        <button role="menuitem" @click="onCheckUpdates">
+          检查更新<span v-if="hasUpdate" class="menu-badge">新版本</span>
+        </button>
         <button v-if="active === 'chat'" role="menuitem" @click="onLogs">日志</button>
         <button role="menuitem" class="danger" @click="onLogout">退出</button>
       </div>
@@ -126,6 +129,11 @@ const hasUpdate = computed(() => updates.state === 'available')
 function onSettings() {
   menuOpen.value = false
   ui.openSettings()
+}
+
+function onCheckUpdates() {
+  menuOpen.value = false
+  ui.openUpdate()
 }
 
 function onLogs() {
@@ -203,6 +211,7 @@ function onLogout() {
 }
 .nav-menu button:hover { background: var(--hover); }
 .nav-menu button.danger { color: var(--danger); }
+.nav-menu button .menu-badge { margin-left: 6px; font-size: 11px; color: var(--primary); }
 .nav-dot {
   position: absolute;
   top: 5px;
