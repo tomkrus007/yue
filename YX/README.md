@@ -186,6 +186,8 @@ pnpm tauri build  # 打包
 - 入口：左侧导航「更多 → 设置 → 更新」，可手动「检查更新」；「自动检查更新」开关默认开启，启动时静默检查、只提示不自动安装。
 - 签名：更新包用 ed25519 私钥签名，公钥内嵌在 `tauri.conf.json`；私钥只放 GitHub Secret `TAURI_SIGNING_PRIVATE_KEY`，CI 打包时注入。本地 `pnpm tauri build` 不产出更新包，也不依赖私钥。
 - 更新包本身不含会议组件（TMSDK）：更新会整包替换 `YX.app`，已装组件按既有逻辑从本地缓存离线回装。
+- 发版：CI 先建草稿 Release 传包，`manifest` job 挂完 `latest.json` 才把 Release 转正，所以 `releases/latest` 只会指向「清单已就绪」的版本；打包失败时停在草稿，客户端继续看到上一版。
+- 报错文案：插件的英文原文（如 `Could not fetch a valid release JSON from the remote`）只进控制台，界面显示「暂时无法获取更新信息，请稍后重试」这类可行动提示。
 - 机制与风险见 `../doc/在线更新机制与实现设计.md`。
 
 ## 协议要点
