@@ -11,6 +11,11 @@ name: 打包发布
 # 在线更新：打包时注入 updater 签名私钥（GitHub Secret `TAURI_SIGNING_PRIVATE_KEY`），
 # 用 `--config` 只在 CI 打开 `createUpdaterArtifacts`，本地构建不需要私钥。
 # 产物里的 `.sig` / `.app.tar.gz` 交给 manifest job 生成 `latest.json` 挂到 Release。
+#
+# Release 必须先建草稿、最后发布：build job 只往草稿里传包，manifest job 挂完
+# `latest.json` 才 `draft: false`。否则 release 一公开 `releases/latest/download/latest.json`
+# 就是 404，所有在线客户端「检查更新」都报 Could not fetch a valid release JSON；
+# 若某个平台打包失败导致 manifest 被 skip，公开的 release 会永远缺清单。
 # 详见 doc/在线更新机制与实现设计.md。
 
 on:
@@ -134,10 +139,12 @@ jobs:
             YX/src-tauri/target/release/bundle/macos/*.app.tar.gz.sig
             YX/src-tauri/target/release/bundle/nsis/*.exe.sig
 
-      - name: 挂到 Release
+      # 只进草稿：此刻还没有 latest.json，公开出去就是「最新版没有更新清单」。
+      - name: 挂到 Release（草稿）
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
+          draft: true
           files: |
             YX/src-tauri/target/release/bundle/dmg/*.dmg
             YX/src-tauri/target/release/bundle/nsis/*.exe
@@ -146,6 +153,8 @@ jobs:
             YX/src-tauri/target/release/bundle/nsis/*.exe.sig
 
   # 两个平台都打包完后再拼 latest.json：需要各平台 .sig 的完整内容。
+  # 这个 job 也是 Release 的发布开关（草稿 → 公开）。build 失败时它被 skip，
+  # Release 停在草稿，客户端继续看到上一个版本的清单，不会报错也不会拿到半成品。
   manifest:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
@@ -173,8 +182,11 @@ jobs:
           node scripts/gen-update-manifest.mjs manifest-in latest.json
           cat latest.json
 
-      - name: 挂 latest.json 到 Release
+      # `draft: false` 按 tag 匹配到 build job 建的草稿，挂上清单后一并转正：
+      # 从此 `releases/latest` 只会指向「清单已就绪」的版本。
+      - name: 挂 latest.json 并发布 Release
         uses: softprops/action-gh-release@v3
         with:
+          draft: false
           files: |
             YX/latest.json

@@ -161,3 +161,10 @@
 - **用法**：把 `TGT-...` 当作 `CASTGC` Cookie（domain `sso1.yuexiu.com`、path `/cas/`、Secure、HttpOnly）写进应用窗口，应用跳 CAS 时直接 302 回 `service?ticket=ST`。实测 E-HR 落 `EHR_TOKEN`、主数据落 `mdm` 会话，都不再要密码。
 - **坑**：`#QRCODE#` 前缀是 CAS 登录 webflow 的约定；标准 CAS REST 用同一前缀也能过认证处理器。`/cas/v1/tickets` 用 OAuth JWT 当密码是 400，必须是 `#QRCODE#<idToken>` 或真实密码。Cookie 属性按 CAS 自己下发的写：domain `sso1.yuexiu.com`、path `/cas/`、Secure、HttpOnly。
 - **边界**：系统浏览器写不了 Cookie，只能人工登录；TGT 30 分钟内复用（`app-desk.ts` 的 `casTgt`），过期或换账号后重开窗口会重新换一次。
+
+## 检查更新报「Could not fetch a valid release JSON」先看发版时序，不要先改客户端
+
+- **现象**：设置里点「检查更新」报错 `Could not fetch a valid release JSON from the remote`，但浏览器/curl 能拉到 `releases/latest/download/latest.json`。
+- **原因**：这句是 `tauri-plugin-updater` 的 `Error::ReleaseNotFound`，条件是端点返回**非 2xx**（网络/TLS 失败会另报 reqwest 错误）。Release 一旦被 build job 公开就成了 `releases/latest`，而 `latest.json` 要等 `manifest` job 跑完才挂上去，中间这几分钟端点就是 404；任一平台打包失败导致 `manifest` 被 skip 时，这个 404 会永久存在。
+- **做法**：CI 改「草稿 → 发布」两段式（build job `draft: true`，manifest job 挂完清单再 `draft: false`），`releases/latest` 永远只在清单就绪后才切过去；客户端把该文案译成「暂时无法获取更新信息，请稍后重试」，原文只打控制台。
+- **排查顺序**：先看 `gh run list` / Actions 里 build 与 manifest 的时间差、`releases?per_page=5` 的 asset `created_at`，再看本机网络。curl 通 ≠ 客户端当时通。
