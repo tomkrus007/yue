@@ -45,6 +45,12 @@ fn greet(name: &str) -> String {
     format!("Hello, {}! You've been greeted from Rust!", name)
 }
 
+/// 更新安装完成后重启应用（macOS/Linux 的 updater 不自动重启）。
+#[tauri::command]
+fn restart_app(app: tauri::AppHandle) {
+    app.restart();
+}
+
 #[cfg(not(target_os = "macos"))]
 mod zt_unsupported {
     use serde::Serialize;
@@ -269,8 +275,10 @@ pub fn run() {
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             greet,
+            restart_app,
             capabilities,
             set_tray_unread,
             show_main_window,

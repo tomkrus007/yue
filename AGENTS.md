@@ -20,6 +20,7 @@ pnpm tauri build   # 打包；需要关窗不退出的常驻版用 pnpm tauri bu
 - 不要用 `pnpm dev` 验证业务：它只起 Vite，`@tauri-apps/plugin-http` 等 Tauri API 会失败。
 - 没有测试、lint、formatter 配置；`pnpm build` 的 typecheck 就是当前质量门禁（strict + noUnusedLocals/Params）。
 - `pnpm tauri dev` 下关闭窗口 = 进程正常退出，不是崩溃；重开需重新启动。详见 `LESSONS.md`。
+- 在线更新走 `tauri-plugin-updater` + GitHub Release 静态 `latest.json`；签名私钥只在 CI（Secret `TAURI_SIGNING_PRIVATE_KEY`），本地构建不产出/不需要更新签名。机制与设计见 `doc/在线更新机制与实现设计.md`。
 - Vite 端口固定 1420 且 `strictPort: true`，被占用会直接失败。
 
 ## 代码结构

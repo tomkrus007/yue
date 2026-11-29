@@ -22,8 +22,10 @@ pub const MESSAGE_SOUND: &str = "ui.message_sound";
 pub const MENTION_CENTER: &str = "ui.mention_center";
 /// 应用打开方式：`1` = 系统浏览器；缺省（`0`）= 内嵌窗口。
 pub const APP_OPEN_IN_BROWSER: &str = "ui.app_open_in_browser";
+/// 启动时自动检查更新：缺省（`1`）= 检查；`0` = 关闭。
+pub const AUTO_CHECK_UPDATES: &str = "ui.auto_check_updates";
 
-const KNOWN_KEYS: [&str; 8] = [
+const KNOWN_KEYS: [&str; 9] = [
     COMPONENT_URL,
     COMPONENT_CACHE_DIR,
     DOWNLOAD_DIR,
@@ -32,6 +34,7 @@ const KNOWN_KEYS: [&str; 8] = [
     MESSAGE_SOUND,
     MENTION_CENTER,
     APP_OPEN_IN_BROWSER,
+    AUTO_CHECK_UPDATES,
 ];
 
 /// 数据库位置：系统应用数据目录，不在 `.app` 包内。
@@ -428,6 +431,7 @@ fn platform_default(app: &AppHandle, key: &str) -> Option<String> {
         MESSAGE_SOUND => "1".to_string(),
         MENTION_CENTER => "1".to_string(),
         APP_OPEN_IN_BROWSER => "0".to_string(),
+        AUTO_CHECK_UPDATES => "1".to_string(),
         COMPONENT_URL => default_component_url()?,
         _ => return None,
     })

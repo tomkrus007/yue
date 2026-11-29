@@ -67,6 +67,7 @@ export const usePreferencesStore = defineStore('preferences', () => {
   const downloadDirDefault = computed(() => items.value[SETTING_KEYS.downloadDir]?.default || '')
   const downloadDirCustomized = computed(() => Boolean(items.value[SETTING_KEYS.downloadDir]?.value))
   const appOpenInBrowser = computed(() => effective(SETTING_KEYS.appOpenInBrowser) === '1')
+  const autoCheckUpdates = computed(() => effective(SETTING_KEYS.autoCheckUpdates) !== '0')
 
   function setMentionCenter(enabled: boolean): Promise<void> {
     return update(SETTING_KEYS.mentionCenter, enabled ? '1' : '0')
@@ -84,6 +85,10 @@ export const usePreferencesStore = defineStore('preferences', () => {
     return update(SETTING_KEYS.appOpenInBrowser, enabled ? '1' : '0')
   }
 
+  function setAutoCheckUpdates(enabled: boolean): Promise<void> {
+    return update(SETTING_KEYS.autoCheckUpdates, enabled ? '1' : '0')
+  }
+
   return {
     items,
     loaded,
@@ -95,9 +100,11 @@ export const usePreferencesStore = defineStore('preferences', () => {
     downloadDirDefault,
     downloadDirCustomized,
     appOpenInBrowser,
+    autoCheckUpdates,
     setMentionCenter,
     setMessageSound,
     setDownloadDir,
     setAppOpenInBrowser,
+    setAutoCheckUpdates,
   }
 })

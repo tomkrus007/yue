@@ -13,6 +13,7 @@ import { useImStore } from './stores/im'
 import { useWeMeetStore } from './stores/wemeet'
 import { usePreferencesStore } from './stores/preferences'
 import { useUiStore } from './stores/ui'
+import { useUpdatesStore } from './stores/updates'
 import { authService } from './services/auth'
 import { initNotificationClick, showMainWindow } from './services/notifications'
 import UploadProgress from './components/UploadProgress.vue'
@@ -24,6 +25,7 @@ const im = useImStore()
 const wemeet = useWeMeetStore()
 const prefs = usePreferencesStore()
 const ui = useUiStore()
+const updates = useUpdatesStore()
 const router = useRouter()
 
 onMounted(async () => {
@@ -50,6 +52,10 @@ onMounted(async () => {
   // 本地配置（含 @ 提醒中心开关）必须先就绪，再开始接收离线消息，
   // 否则关闭提醒后仍会把启动瞬间到达的 @ 记成待处理。
   await prefs.load()
+  // 启动时静默检查更新：只更新状态、不自动安装（是否检查由本地配置控制）。
+  if (prefs.autoCheckUpdates) {
+    void updates.check()
+  }
   // IM 连接是全局的：不能随聊天页卸载而断开（否则切到其它页面就显示"未连接"）
   if (auth.isLoggedIn) {
     im.start()

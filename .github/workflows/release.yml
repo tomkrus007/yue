@@ -7,6 +7,11 @@ name: 打包发布
 #
 # 会议组件包不在这里生产（源头是官方客户端），见 YX/scripts/pack-tmsdk.sh 与
 # doc/TMSDK组件化与跨平台设计.md。
+#
+# 在线更新：打包时注入 updater 签名私钥（GitHub Secret `TAURI_SIGNING_PRIVATE_KEY`），
+# 用 `--config` 只在 CI 打开 `createUpdaterArtifacts`，本地构建不需要私钥。
+# 产物里的 `.sig` / `.app.tar.gz` 交给 manifest job 生成 `latest.json` 挂到 Release。
+# 详见 doc/在线更新机制与实现设计.md。
 
 on:
   push:
@@ -25,7 +30,8 @@ jobs:
           # 必须 arm64：组件包只有 macos-arm64（TMSDK 无 x86 slice）。
           # macos-14 镜像已由 GitHub 于 2026-11-02 退役，现在用 macos-15。
           - os: macos-15
-            bundles: dmg
+            # app 目标才会产出 updater 的 .app.tar.gz + .sig；dmg 只管安装包
+            bundles: app,dmg
             artifact: yx-macos
             # 组件包平台键，对应 YX/src-tauri/components.json 的 platforms
             component: macos-arm64
@@ -69,13 +75,15 @@ jobs:
           # indicates they must be present"，下载后 Gatekeeper 直接判「YX.app 已损坏」。
           # Windows 上该变量无意义，置空。
           APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && '-' || '' }}
-        run: pnpm tauri build --bundles ${{ matrix.bundles }}
+          # updater 签名私钥（内容或路径）；丢了就无法再给已装用户发更新。
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: pnpm tauri build --bundles ${{ matrix.bundles }} --config '{"bundle":{"createUpdaterArtifacts":true}}'
 
       - name: 校验 macOS 包不含 TMSDK 且签名完整
         if: runner.os == 'macOS'
         run: |
-          # --bundles dmg 打完后 bundle/macos/YX.app 会被清掉，只能从 dmg 里校验，
-          # 否则下面的检查全是空跑（路径不存在时 if/otool 都不会报错）。
+          # 从 dmg 里校验（用户拿到的就是 dmg）；现在 bundles 含 app，bundle/macos/YX.app
+          # 也保留，但 dmg 才是最终交付形态。
           DMG=$(ls src-tauri/target/release/bundle/dmg/*.dmg)
           MNT=$(mktemp -d)
           hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MNT" -quiet
@@ -104,6 +112,16 @@ jobs:
             exit 1
           fi
 
+      - name: 校验更新包已签名
+        shell: bash
+        run: |
+          SIGS=$(ls src-tauri/target/release/bundle/macos/*.sig src-tauri/target/release/bundle/nsis/*.sig 2>/dev/null || true)
+          if [ -z "$SIGS" ]; then
+            echo "::error::没有生成 updater 签名（.sig），createUpdaterArtifacts 可能没生效"
+            exit 1
+          fi
+          echo "$SIGS"
+
       - name: 上传构建产物
         uses: actions/upload-artifact@v7
         with:
@@ -112,6 +130,9 @@ jobs:
           path: |
             YX/src-tauri/target/release/bundle/dmg/*.dmg
             YX/src-tauri/target/release/bundle/nsis/*.exe
+            YX/src-tauri/target/release/bundle/macos/*.app.tar.gz
+            YX/src-tauri/target/release/bundle/macos/*.app.tar.gz.sig
+            YX/src-tauri/target/release/bundle/nsis/*.exe.sig
 
       - name: 挂到 Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -120,3 +141,40 @@ jobs:
           files: |
             YX/src-tauri/target/release/bundle/dmg/*.dmg
             YX/src-tauri/target/release/bundle/nsis/*.exe
+            YX/src-tauri/target/release/bundle/macos/*.app.tar.gz
+            YX/src-tauri/target/release/bundle/macos/*.app.tar.gz.sig
+            YX/src-tauri/target/release/bundle/nsis/*.exe.sig
+
+  # 两个平台都打包完后再拼 latest.json：需要各平台 .sig 的完整内容。
+  manifest:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: 下载构建产物
+        uses: actions/download-artifact@v7
+        with:
+          path: artifacts
+
+      - name: 生成 latest.json
+        working-directory: YX
+        env:
+          UPDATE_TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p manifest-in
+          # 把两个平台产物平铺到同一个目录，供脚本扫描 .sig
+          find "$GITHUB_WORKSPACE/artifacts" -type f \( -name '*.sig' -o -name '*.app.tar.gz' -o -name '*.exe' \) -exec cp {} manifest-in/ \;
+          node scripts/gen-update-manifest.mjs manifest-in latest.json
+          cat latest.json
+
+      - name: 挂 latest.json 到 Release
+        uses: softprops/action-gh-release@v3
+        with:
+          files: |
+            YX/latest.json
