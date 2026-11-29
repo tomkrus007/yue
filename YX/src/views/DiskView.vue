@@ -27,16 +27,52 @@
       @drop.prevent="onDrop"
     >
       <header class="disk-header" data-tauri-drag-region="deep">
-        <div class="path-bar">
-          <button class="secondary small" @click="disk.back()" :disabled="disk.history.length <= 1">← 返回</button>
-          <button class="secondary small" @click="disk.refresh()">刷新</button>
-          <button v-if="!disk.currentShareId && !isMyShareRoot" class="secondary small" @click="showMkdir = !showMkdir">+ 新建目录</button>
-          <button v-if="!disk.currentShareId && !isMyShareRoot" class="small" :disabled="!disk.currentDirId" @click="pickUpload">上传</button>
-          <input v-if="!disk.currentShareId && !isMyShareRoot" ref="uploadInput" type="file" multiple hidden @change="onUploadChange" />
-          <div class="path">
-            📁 {{ disk.currentDrive?.name }}<template v-if="disk.currentPath !== '/'"> · {{ disk.currentPath }}</template>
+        <!-- 导航区：路径面包屑即是导航，每段可点 -->
+        <div class="nav-bar">
+          <div class="nav-group">
+            <nav ref="crumbBar" class="crumbs" aria-label="目录路径">
+              <template v-for="(c, i) in disk.trail" :key="i">
+                <span v-if="i > 0" class="crumb-sep" aria-hidden="true">›</span>
+                <span
+                  v-if="i === disk.trail.length - 1"
+                  class="crumb current"
+                  aria-current="page"
+                  :title="c.name"
+                >
+                  <span v-if="i === 0" class="crumb-root-icon" aria-hidden="true">📁</span>
+                  <span class="crumb-text">{{ c.name }}</span>
+                </span>
+                <button
+                  v-else
+                  :class="['crumb', { root: i === 0 }]"
+                  :title="`回到「${c.name}」`"
+                  @click="disk.jumpTo(i)"
+                >
+                  <span v-if="i === 0" class="crumb-root-icon" aria-hidden="true">📁</span>
+                  <span class="crumb-text">{{ c.name }}</span>
+                </button>
+              </template>
+            </nav>
           </div>
-          <span v-if="activeUploads" class="upload-note">{{ activeUploads }} 个上传中</span>
+
+          <!-- 操作区：与导航分开，上传是主操作 -->
+          <div class="action-group">
+            <span v-if="activeUploads" class="upload-note">{{ activeUploads }} 个上传中</span>
+            <button class="action-btn" @click="disk.refresh()">刷新</button>
+            <template v-if="canWrite">
+              <button class="action-btn" :disabled="!disk.currentDirId" @click="toggleMkdir">
+                + 新建目录
+              </button>
+              <button
+                class="action-btn primary-action"
+                :disabled="!disk.currentDirId"
+                @click="pickUpload"
+              >
+                上传
+              </button>
+              <input ref="uploadInput" type="file" multiple hidden @change="onUploadChange" />
+            </template>
+          </div>
         </div>
         <div v-if="isShareRoot" class="share-hint">别人分享给我的文件与目录；目录可直接进入浏览。</div>
         <div v-if="isMyShareRoot" class="share-hint">我发出的外链与内部共享；可编辑有效期/权限、复制链接或取消共享。</div>
@@ -48,12 +84,11 @@
           />
           <button v-if="disk.currentDrive?.kind !== 'shared' && disk.currentDrive?.kind !== 'myshare'" class="small" :disabled="!keyword.trim()" @click="onGlobalSearch">全盘搜索</button>
           <button v-if="isMyShareRoot" class="secondary small" :disabled="disk.loading" @click="onClearInvalid">清理失效</button>
-          <button class="secondary small" @click="onOpenDrive(disk.currentDrive!)">回到盘根</button>
         </div>
       </header>
 
-      <div v-if="showMkdir && !disk.currentShareId && !isMyShareRoot" class="mkdir-bar">
-        <input v-model="mkdirName" placeholder="新目录名" @keydown.enter="onMkdir" />
+      <div v-if="showMkdir && canWrite" class="mkdir-bar">
+        <input ref="mkdirInput" v-model="mkdirName" placeholder="新目录名" @keydown.enter="onMkdir" />
         <button class="small" @click="onMkdir">创建</button>
       </div>
 
@@ -250,7 +285,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, nextTick, onMounted } from 'vue'
+import { ref, computed, nextTick, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import SideNav from '../components/SideNav.vue'
 import ShareDialog from '../components/ShareDialog.vue'
@@ -281,6 +316,36 @@ const activeUploads = computed(
 const isMyShareRoot = computed(
   () => disk.currentDrive?.kind === 'myshare' && !disk.currentShareId,
 )
+
+/* ============ 路径导航 ============ */
+
+/** 路径深度：面包屑每段都能跳，根段就是「回到盘根」 */
+/** 只有真实可写目录才提供新建目录/上传：入口列表、共享内容都不行 */
+const canWrite = computed(
+  () =>
+    !!disk.currentDirId &&
+    !disk.currentShareId &&
+    !isShareRoot.value &&
+    !isMyShareRoot.value,
+)
+
+const crumbBar = ref<HTMLElement | null>(null)
+const mkdirInput = ref<HTMLInputElement | null>(null)
+
+/** 路径变长时把面包屑滚到最右侧，保证当前目录可见 */
+watch(
+  () => disk.trail.map((t) => `${t.id}/${t.name}`).join('/'),
+  async () => {
+    await nextTick()
+    const el = crumbBar.value
+    if (el) el.scrollLeft = el.scrollWidth
+  },
+)
+
+function toggleMkdir() {
+  showMkdir.value = !showMkdir.value
+  if (showMkdir.value) nextTick(() => mkdirInput.value?.focus())
+}
 
 /** 当前目录的即时筛选（不区分大小写，匹配名称或扩展名） */
 const hasFilter = computed(() => keyword.value.trim().length > 0)
@@ -723,9 +788,50 @@ function fmtExpire(t?: number | string | null): string {
   border-bottom: 1px solid var(--border);
   display: flex; flex-direction: column; gap: 8px;
 }
-.path-bar { min-height: var(--titlebar-height); align-items: center; }
-.path-bar { display: flex; align-items: center; gap: 8px; }
-.path { flex: 1; color: var(--text-muted); font-size: 13px; }
+/* 导航区：可点击路径面包屑包成一个簇，根段就是回到盘根 */
+.nav-bar { display: flex; align-items: center; gap: 12px; min-height: var(--titlebar-height); }
+.nav-group {
+  flex: 1; min-width: 0;
+  display: flex; align-items: center; gap: 4px;
+  padding: 3px 6px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.crumbs {
+  flex: 1; min-width: 0;
+  display: flex; align-items: center; gap: 2px;
+  overflow-x: auto; overflow-y: hidden; white-space: nowrap;
+  padding: 2px 2px 2px 4px;
+  scrollbar-width: none;
+}
+.crumbs::-webkit-scrollbar { display: none; }
+.crumb {
+  flex: 0 0 auto; max-width: 200px;
+  display: flex; align-items: center; gap: 5px;
+  padding: 3px 7px; border-radius: 5px;
+  background: transparent; color: var(--text-muted); font-size: 13px;
+  overflow: hidden; white-space: nowrap;
+}
+.crumb-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.crumb:not(.current):hover { background: var(--hover); color: var(--text); }
+.crumb.current { color: var(--text); font-weight: 500; }
+/* 根段带上盘图标，平铺看起来仍像「回到盘根」入口 */
+.crumb.root { color: var(--text); }
+.crumb-root-icon { flex: 0 0 auto; font-size: 13px; opacity: 0.85; }
+.crumb-sep { flex: 0 0 auto; color: var(--text-muted); opacity: 0.6; font-size: 12px; }
+
+/* 操作区：与导航簇之间用竖线隔开，上传是主操作 */
+.action-group {
+  flex: 0 0 auto;
+  display: flex; align-items: center; gap: 8px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
+}
+.action-btn { padding: 5px 12px; font-size: 12px; background: var(--surface-2); color: var(--text); }
+.action-btn:hover:not(:disabled) { background: var(--hover); }
+.action-btn.primary-action { background: var(--primary); color: #fff; }
+.action-btn.primary-action:hover:not(:disabled) { background: var(--primary-hover); }
 .upload-note { color: var(--text-muted); font-size: 12px; white-space: nowrap; }
 .drop-mask {
   position: absolute; inset: 8px; z-index: 20;

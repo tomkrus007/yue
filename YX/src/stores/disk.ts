@@ -62,7 +62,7 @@ export const useDiskStore = defineStore('disk', () => {
   const currentPath = computed(
     () => trail.value.slice(1).map((x) => x.name).join(' / ') || '/',
   )
-  /** 模板用 history.length 判断能否返回 */
+  /** 模板里只读用；回退由 jumpTo(更浅的层) 实现 */
   const history = computed(() => trail.value)
   const currentDirId = computed(() =>
     trail.value.length ? trail.value[trail.value.length - 1]!.id : '',
@@ -292,9 +292,13 @@ export const useDiskStore = defineStore('disk', () => {
     await list(team.id)
   }
 
-  async function back() {
-    if (trail.value.length <= 1) return
-    trail.value.pop()
+  /**
+   * 跳到路径中的某一层（0 = 盘根）。面包屑每一段都用它。
+   * 没有可列出的目录的层级（团队/部门入口、共享列表）按各自入口重载。
+   */
+  async function jumpTo(index: number) {
+    if (index < 0 || index >= trail.value.length - 1) return
+    trail.value = trail.value.slice(0, index + 1)
     if (currentShareId.value) {
       if (trail.value.length === 1) await loadShares()
       else await listShared(currentDirId.value)
@@ -506,7 +510,7 @@ export const useDiskStore = defineStore('disk', () => {
     enter,
     enterShare,
     enterTeam,
-    back,
+    jumpTo,
     refresh,
     mkdir,
     remove,
