@@ -15,6 +15,7 @@ mod app_window;
 mod im_store;
 mod mail;
 mod mail_store;
+mod mail_transport;
 use tauri::{menu::{Menu, MenuItem}, Manager, tray::{TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState}};
 
 #[tauri::command]

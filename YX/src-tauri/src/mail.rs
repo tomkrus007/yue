@@ -9,11 +9,8 @@
 //! - 每次命令独立建连（首期不做连接池），命令都在 `spawn_blocking` 里跑，
 //!   不阻塞 Tauri 主线程。
 
-use std::net::TcpStream;
-
 use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart};
-use lettre::transport::smtp::authentication::Credentials;
-use lettre::{Message, SmtpTransport, Transport};
+use lettre::{Message, Transport};
 use mail_parser::DateTime;
 use serde::{Deserialize, Serialize};
 use tauri::async_runtime::spawn_blocking;
@@ -21,6 +18,7 @@ use tauri::State;
 use utf7_imap::decode_utf7_imap;
 
 use crate::mail_store::MailDb;
+use crate::mail_transport::{connect_imap, smtp_transport, ImapSession};
 
 /// 钥匙串里的服务名；账号名用邮箱（小写）。
 const KEYRING_SERVICE: &str = "com.tom.YX.mail";
@@ -28,8 +26,6 @@ const KEYRING_SERVICE: &str = "com.tom.YX.mail";
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// 取附件时允许整封原始邮件的大小（附件包含在原始邮件里）。
 const MAX_ATTACHMENT_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
-
-type ImapSession = imap::Session<native_tls::TlsStream<TcpStream>>;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -196,37 +192,6 @@ pub async fn mail_clear_password(email: String) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------- IMAP
-
-fn connect_imap(account: &MailAccount, password: &str) -> Result<ImapSession, String> {
-    let tls = native_tls::TlsConnector::builder()
-        .build()
-        .map_err(|e| format!("初始化 TLS 失败：{e}"))?;
-    let client = imap::connect(
-        (account.host.as_str(), account.imap_port),
-        account.host.as_str(),
-        &tls,
-    )
-    .map_err(|e| format!("连接 IMAP 失败：{e}"))?;
-    client
-        .login(&account.username, password)
-        .map_err(|(e, _)| format!("IMAP 登录失败：{e}"))
-}
-
-fn smtp_transport(account: &MailAccount, password: &str) -> Result<SmtpTransport, String> {
-    let credentials = Credentials::new(account.username.clone(), password.to_string());
-    let builder = if account.smtp_port == 465 {
-        // 465 = 隐式 TLS
-        SmtpTransport::relay(&account.host)
-    } else {
-        // 587 = STARTTLS
-        SmtpTransport::starttls_relay(&account.host)
-    }
-    .map_err(|e| format!("初始化 SMTP 失败：{e}"))?;
-    Ok(builder
-        .port(account.smtp_port)
-        .credentials(credentials)
-        .build())
-}
 
 fn format_date(date: &DateTime) -> String {
     let sign = if date.tz_before_gmt { '-' } else { '+' };

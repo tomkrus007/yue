@@ -37,7 +37,8 @@ cd YX/src-tauri && cargo test --lib && cargo check
 
 | 工作流 | 分支 | 范围 | 依赖 | 建议 |
 | --- | --- | --- | --- | --- |
-| W0 串行前置 | 直接在 `stage1` 上提交 | 传输层抽取、路由/导航骨架、数据库分库与迁移归属 | 无 | **必须先做**，完成后打 `stage1-ready` 标记 |
+| W0a 分叉前置（Stage 2） | 直接在 `stage1` 上提交 | 抽取 IMAP/SMTP 传输层 `mail_transport.rs` | 无 | **已完成**（2026-11-30），标记 `stage1-ready` |
+| W0b 并行前置（W2/W3） | `stage1-ready` 之后 | 路由/导航骨架、写信组件拆分、数据库分库与迁移登记、通知/搜索接口 | W0a | W2/W3 分叉前完成 |
 | W1 日程 | `feat/stage2-calendar` | CalDAV 增量、本地日程库、月/周视图、事件增删改 → iMIP 收发与 PARTSTAT | W0 | 与 W2、W3 并行 |
 | W2 通讯录 | `feat/stage3-contacts` | `sid` 生命周期、`oab:getDirectories` / `oab:searchEx`、组织树、写信补全 | W0（补全另需 OAB 服务先完成） | 与 W1、W3 并行 |
 | W3 邮件硬化 | `feat/stage4-mail-hard` | 分段取附件、服务端草稿 `APPEND`、连接池、离线发件队列 | W0 | 与 W1、W2 并行 |
@@ -84,7 +85,16 @@ W1 + W2 + W3 ─────────────────────► 
 - 通讯录缓存：独立 `contacts.db`，或明确由 W2 独占 `yx.db` 的迁移；不要与别的线混用同一 `user_version`。
 - 任何跨库查询只在 Rust 侧做，前端不直连数据库。
 
-## 6. W0 串行前置（分叉前必须完成）
+## 6. W0 前置（分批）
+
+### 6.0 状态
+
+- **W0a（已完成）**：`YX/src-tauri/src/mail_transport.rs` 抽出 `connect_imap` / `smtp_transport` / `ImapSession`，
+  `mail.rs` 改为复用；`cargo check`、`cargo test --lib mail` 通过。日程的 iMIP 发信直接复用该层。
+- **W0b（未做，W2/W3 分叉前必须完成）**：第 1～5 条中的路由/导航骨架、写信组件拆分、迁移登记、通知/搜索接口。
+  Stage 2 为单线开发，路由与日历页面直接在 `feat/stage2-calendar` 内落地，不影响其它线。
+
+### 6.1 明细
 
 1. **抽取传输层** `YX/src-tauri/src/mail_transport.rs`
    - 移出 `connect_imap`、SMTP 发送、MIME 基础拼装；
