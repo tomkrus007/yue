@@ -144,7 +144,7 @@ impl CalendarDb {
                    FROM calendar_events
                   WHERE account_id = ?1
                     AND start_at < ?3
-                    AND COALESCE(end_at, start_at) >= ?2
+                    AND (COALESCE(end_at, start_at) >= ?2 OR rrule <> '')
                   ORDER BY start_at, summary",
             )
             .map_err(|e| format!("查询日程失败：{e}"))?;
@@ -166,6 +166,47 @@ impl CalendarDb {
         )
         .optional()
         .map_err(|e| format!("读取日程失败：{e}"))
+    }
+
+    /// 按 UID 找主实例（同一 UID 可能有多条，优先真实 CalDAV href）。
+    pub fn event_by_uid(&self, account: &str, uid: &str) -> Result<Option<CalendarEvent>, String> {
+        let conn = self.conn.lock().map_err(|_| "日程库被锁住".to_string())?;
+        conn.query_row(
+            "SELECT href, collection, etag, uid, summary, location, description,
+                    start_at, end_at, all_day, organizer, status, rrule, attendees, raw_ics
+               FROM calendar_events
+              WHERE account_id = ?1 AND uid = ?2
+              ORDER BY href LIKE 'imip:%', href
+              LIMIT 1",
+            params![account, uid],
+            row_to_event,
+        )
+        .optional()
+        .map_err(|e| format!("读取日程失败：{e}"))
+    }
+
+    /// iMIP CANCEL：把同一 UID 的事件标记为已取消（保留行，UI 灰显）。
+    pub fn set_status_by_uid(&self, account: &str, uid: &str, status: &str) -> Result<u32, String> {
+        let conn = self.conn.lock().map_err(|_| "日程库被锁住".to_string())?;
+        conn.execute(
+            "UPDATE calendar_events SET status = ?3, updated_at = ?4
+              WHERE account_id = ?1 AND uid = ?2",
+            params![account, uid, status, now_seconds()],
+        )
+        .map(|count| count as u32)
+        .map_err(|e| format!("更新日程状态失败：{e}"))
+    }
+
+    /// CalDAV 同步拿到真实 href 后，删掉同一 UID 的本地 iMIP 临时副本。
+    pub fn remove_imip_duplicate(&self, account: &str, uid: &str, href: &str) -> Result<u32, String> {
+        let conn = self.conn.lock().map_err(|_| "日程库被锁住".to_string())?;
+        conn.execute(
+            "DELETE FROM calendar_events
+              WHERE account_id = ?1 AND uid = ?2 AND href LIKE 'imip:%' AND href <> ?3",
+            params![account, uid, href],
+        )
+        .map(|count| count as u32)
+        .map_err(|e| format!("清理日程临时副本失败：{e}"))
     }
 
     pub fn count(&self, account: &str, collection: &str) -> Result<u32, String> {

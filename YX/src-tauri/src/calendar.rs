@@ -6,18 +6,19 @@
 //! `doc/Coremail接入路线决策.md` §6.5）。
 //!
 //! 认证与邮件共用同一把钥匙串密码（`mail::resolve_password`），不新增密码存储。
-//! 首期不做 RRULE 展开：保留原始规则，按主实例展示，UI 明确提示。
+//! 首期展开 `FREQ=DAILY/WEEKLY/MONTHLY` 的 `RRULE`（含 `INTERVAL` / `COUNT` /
+//! `UNTIL` / `BYDAY` / `BYMONTHDAY`）；`RECURRENCE-ID` 覆盖与取消按 UID 对齐。
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use lettre::message::header::ContentType;
 use lettre::message::{Mailbox, MultiPart, SinglePart};
 use lettre::{Message, Transport};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::State;
 use url::Url;
 
@@ -40,6 +41,20 @@ pub struct CalendarVerify {
     pub home: String,
     pub collections: Vec<CalendarCollectionRow>,
     pub default_collection: String,
+}
+
+/// 邮件正文里附带的 iCalendar（iMIP）处理结果，用于在邮件详情里提示用户。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MailCalendar {
+    /// `REQUEST` / `REPLY` / `CANCEL`。
+    pub method: String,
+    pub uid: String,
+    pub summary: String,
+    /// `applied`（已回写）/ `imported`（已导入）/ `existing`（本地已有）/
+    /// `ignored`（无需处理）/ `error`（解析或写库失败）。
+    pub action: String,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone)]
@@ -494,6 +509,7 @@ async fn sync_collection(
                 raw_ics: ics,
             };
             db.upsert_event(&account.email, &event)?;
+            db.remove_imip_duplicate(&account.email, &event.uid, &event.href)?;
             fetched += 1;
         }
     }
@@ -555,7 +571,21 @@ pub async fn calendar_events(
     start: i64,
     end: i64,
 ) -> Result<Vec<CalendarEvent>, String> {
-    db.events_between(&account, start, end)
+    let base = db.events_between(&account, start, end)?;
+    let mut expanded: Vec<CalendarEvent> = Vec::new();
+    for event in &base {
+        expanded.extend(expand_series(event, start, end));
+    }
+    expanded.retain(|event| {
+        let event_end = event.end_at.unwrap_or(event.start_at + 1);
+        event.start_at < end && event_end >= start
+    });
+    expanded.sort_by(|left, right| {
+        left.start_at
+            .cmp(&right.start_at)
+            .then_with(|| left.summary.cmp(&right.summary))
+    });
+    Ok(expanded)
 }
 
 #[tauri::command]
@@ -628,6 +658,9 @@ pub async fn calendar_update(
     let existing = db
         .event_by_href(&account.email, &href)?
         .ok_or_else(|| "本地找不到该日程，请先同步".to_string())?;
+    if existing.href.starts_with("imip:") {
+        return Err("这是邮件邀请的本地副本，等 CalDAV 同步后才能在客户端编辑".into());
+    }
     let client = CaldavClient::new(&account.username, &password)?;
     let sequence = parse_sequence(&existing.raw_ics) + 1;
     let mut event = existing.clone();
@@ -669,6 +702,10 @@ pub async fn calendar_delete(
 ) -> Result<(), String> {
     let password = resolve_password(&account.email, password)?;
     let existing = db.event_by_href(&account.email, &href)?;
+    if href.starts_with("imip:") {
+        db.remove_event(&account.email, &href)?;
+        return Ok(());
+    }
     let client = CaldavClient::new(&account.username, &password)?;
     // 同更新：Coremail 不接受 `If-Match`，删除也不带条件头。
     let response = client
@@ -701,6 +738,9 @@ pub async fn calendar_send_invite(
     let event = db
         .event_by_href(&account.email, &href)?
         .ok_or_else(|| "本地找不到该日程，请先同步".to_string())?;
+    if event.href.starts_with("imip:") {
+        return Err("这是别人发来的邀请，等 CalDAV 同步后再转发".into());
+    }
     let invitees: Vec<String> = to
         .iter()
         .map(|value| value.trim().to_string())
@@ -728,6 +768,138 @@ pub async fn calendar_apply_reply(
 ) -> Result<bool, String> {
     let reply = parse_reply(&ics)?;
     db.update_partstat(&account, &reply.uid, &reply.email, &reply.partstat)
+}
+
+/// 处理邮件正文里附带的 iCalendar（iMIP）。
+///
+/// - `REPLY`：按 UID + 参会人邮箱回写 `PARTSTAT`；
+/// - `CANCEL`：把同一 UID 的本地事件标记为 `CANCELLED`；
+/// - `REQUEST`：本地还没有该 UID 时先落一份临时副本（`href = imip:<uid>`），
+///   等 CalDAV 同步拿到真实 href 后自动清掉临时副本。
+///
+/// 返回 `None` 表示不是可处理的日程邮件（没有 VEVENT 或 METHOD 未知）。
+pub fn ingest_imip(
+    db: &CalendarDb,
+    account: &str,
+    ics: &str,
+) -> Result<Option<MailCalendar>, String> {
+    let events = parse_events(ics);
+    let Some(first) = events.first() else {
+        return Ok(None);
+    };
+    let method = first.method.trim().to_ascii_uppercase();
+    if method.is_empty() {
+        return Ok(None);
+    }
+    let uid = first.uid.clone();
+    let summary = first.summary.clone();
+    match method.as_str() {
+        "REPLY" => {
+            let mut changed = 0u32;
+            for event in &events {
+                for attendee in &event.attendees {
+                    if attendee.email.is_empty() {
+                        continue;
+                    }
+                    if db.update_partstat(
+                        account,
+                        &event.uid,
+                        &attendee.email,
+                        &attendee.partstat,
+                    )? {
+                        changed += 1;
+                    }
+                }
+            }
+            let detail = if changed > 0 {
+                format!("已根据会议回复更新「{summary}」的参会状态")
+            } else {
+                "收到会议回复，但本地没有对应的日程（可能尚未同步）".to_string()
+            };
+            Ok(Some(MailCalendar {
+                method,
+                uid,
+                summary,
+                action: if changed > 0 { "applied" } else { "ignored" }.into(),
+                detail,
+            }))
+        }
+        "CANCEL" => {
+            let mut changed = 0u32;
+            for event in &events {
+                changed += db.set_status_by_uid(account, &event.uid, "CANCELLED")?;
+            }
+            let detail = if changed > 0 {
+                format!("「{summary}」已被组织者取消")
+            } else {
+                "收到会议取消通知，但本地没有对应的日程".to_string()
+            };
+            Ok(Some(MailCalendar {
+                method,
+                uid,
+                summary,
+                action: if changed > 0 { "applied" } else { "ignored" }.into(),
+                detail,
+            }))
+        }
+        "REQUEST" => {
+            let Some(event) = events
+                .iter()
+                .find(|item| !item.recurrence_id && !item.uid.is_empty())
+            else {
+                return Ok(None);
+            };
+            // 自己组织的邀请（抄送给自己）由 CalDAV 同步负责，不建临时副本。
+            if event.organizer.eq_ignore_ascii_case(account) {
+                return Ok(Some(MailCalendar {
+                    method,
+                    uid: event.uid.clone(),
+                    summary: event.summary.clone(),
+                    action: "ignored".into(),
+                    detail: "这是你自己发出的会议邀请".into(),
+                }));
+            }
+            if db.event_by_uid(account, &event.uid)?.is_some() {
+                return Ok(Some(MailCalendar {
+                    method,
+                    uid: event.uid.clone(),
+                    summary: event.summary.clone(),
+                    action: "existing".into(),
+                    detail: format!("「{}」已在本地日程中", event.summary),
+                }));
+            }
+            let row = CalendarEvent {
+                href: format!("imip:{}", event.uid),
+                collection: "imip:".into(),
+                etag: String::new(),
+                uid: event.uid.clone(),
+                summary: event.summary.clone(),
+                location: event.location.clone(),
+                description: event.description.clone(),
+                start_at: event.start_at,
+                end_at: event.end_at,
+                all_day: event.all_day,
+                organizer: event.organizer.clone(),
+                status: if event.status.is_empty() {
+                    "CONFIRMED".into()
+                } else {
+                    event.status.clone()
+                },
+                rrule: event.rrule.clone(),
+                attendees: event.attendees.clone(),
+                raw_ics: ics.to_string(),
+            };
+            db.upsert_event(account, &row)?;
+            Ok(Some(MailCalendar {
+                method,
+                uid: event.uid.clone(),
+                summary: event.summary.clone(),
+                action: "imported".into(),
+                detail: format!("已把会议邀请「{}」加入日程", event.summary),
+            }))
+        }
+        _ => Ok(None),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -814,6 +986,8 @@ struct ParsedEvent {
     rrule: String,
     attendees: Vec<CalendarAttendee>,
     recurrence_id: bool,
+    /// `RECURRENCE-ID` 指向的原实例开始时间（Unix 毫秒）。
+    recurrence_at: Option<i64>,
     has_start: bool,
     method: String,
 }
@@ -1059,6 +1233,7 @@ fn parse_events(ics: &str) -> Vec<ParsedEvent> {
             "RECURRENCE-ID" => {
                 if let Some(event) = current.as_mut() {
                     event.recurrence_id = true;
+                    event.recurrence_at = parse_date(value, &params).ok().map(|(ms, _)| ms);
                 }
             }
             "ATTENDEE" => {
@@ -1083,13 +1258,254 @@ fn parse_events(ics: &str) -> Vec<ParsedEvent> {
     events
 }
 
-/// 每个资源只取主实例（没有 `RECURRENCE-ID` 的那条），系列展开留到后续阶段。
+/// 每个资源只取主实例（没有 `RECURRENCE-ID` 的那条），系列展开在查询时做。
 fn parse_master(ics: &str) -> Option<ParsedEvent> {
     let mut events = parse_events(ics);
     if let Some(index) = events.iter().position(|event| !event.recurrence_id) {
         return Some(events.remove(index));
     }
     events.into_iter().next()
+}
+
+// ---------------------------------------------------------------------------
+// RRULE 展开
+// ---------------------------------------------------------------------------
+
+const MAX_RECURRENCE_ITERATIONS: u32 = 20_000;
+
+#[derive(Debug, Default, Clone)]
+struct RecurrenceRule {
+    freq: String,
+    interval: u32,
+    count: Option<u32>,
+    until: Option<i64>,
+    /// 0 = 周一 … 6 = 周日。
+    byday: Vec<u32>,
+    bymonthday: Vec<u32>,
+}
+
+fn parse_recurrence_rule(value: &str) -> Option<RecurrenceRule> {
+    let mut rule = RecurrenceRule {
+        interval: 1,
+        ..RecurrenceRule::default()
+    };
+    for part in value.split(';') {
+        let Some((key, raw)) = part.split_once('=') else {
+            continue;
+        };
+        let raw = raw.trim();
+        match key.trim().to_ascii_uppercase().as_str() {
+            "FREQ" => rule.freq = raw.to_ascii_uppercase(),
+            "INTERVAL" => rule.interval = raw.parse::<u32>().unwrap_or(1).max(1),
+            "COUNT" => rule.count = raw.parse::<u32>().ok(),
+            "UNTIL" => rule.until = parse_recurrence_until(raw),
+            "BYDAY" => {
+                rule.byday = raw
+                    .split(',')
+                    .filter_map(weekday_index)
+                    .collect::<Vec<_>>();
+                rule.byday.sort_unstable();
+                rule.byday.dedup();
+            }
+            "BYMONTHDAY" => {
+                rule.bymonthday = raw
+                    .split(',')
+                    .filter_map(|day| day.trim().trim_start_matches(['+', '-']).parse::<u32>().ok())
+                    .filter(|day| (1..=31).contains(day))
+                    .collect();
+                rule.bymonthday.sort_unstable();
+                rule.bymonthday.dedup();
+            }
+            _ => {}
+        }
+    }
+    (!rule.freq.is_empty()).then_some(rule)
+}
+
+fn parse_recurrence_until(value: &str) -> Option<i64> {
+    let value = value.trim();
+    if value.len() == 8 {
+        let date = NaiveDate::parse_from_str(value, "%Y%m%d").ok()?;
+        let naive = date.and_hms_opt(23, 59, 59)?;
+        return Local
+            .from_local_datetime(&naive)
+            .earliest()
+            .map(|stamp| stamp.timestamp_millis());
+    }
+    let utc = value.ends_with('Z') || value.ends_with('z');
+    let core = value.trim_end_matches(['Z', 'z']);
+    let naive = NaiveDateTime::parse_from_str(core, "%Y%m%dT%H%M%S").ok()?;
+    Some(if utc {
+        Utc.from_utc_datetime(&naive).timestamp_millis()
+    } else {
+        Local
+            .from_local_datetime(&naive)
+            .earliest()?
+            .timestamp_millis()
+    })
+}
+
+/// `BYDAY` 允许 `MO` 与 `2MO` / `-1FR` 这类带序号的形式；序号展开时忽略。
+fn weekday_index(value: &str) -> Option<u32> {
+    let name = value.trim().trim_start_matches(['+', '-', '0', '1', '2', '3', '4', '5'])
+        .to_ascii_uppercase();
+    match name.as_str() {
+        "MO" => Some(0),
+        "TU" => Some(1),
+        "WE" => Some(2),
+        "TH" => Some(3),
+        "FR" => Some(4),
+        "SA" => Some(5),
+        "SU" => Some(6),
+        _ => None,
+    }
+}
+
+fn add_months(date: NaiveDate, months: u32) -> Option<NaiveDate> {
+    let total = date.year() * 12 + date.month0() as i32 + months as i32;
+    let year = total.div_euclid(12);
+    let month = total.rem_euclid(12) as u32 + 1;
+    NaiveDate::from_ymd_opt(year, month, 1)
+}
+
+/// 用 `raw_ics` 里的 `RECURRENCE-ID` 覆盖/取消单次实例。
+fn recurrence_overrides(ics: &str) -> HashMap<i64, ParsedEvent> {
+    let mut map = HashMap::new();
+    if ics.trim().is_empty() {
+        return map;
+    }
+    for event in parse_events(ics) {
+        if let Some(at) = event.recurrence_at {
+            map.insert(at, event);
+        }
+    }
+    map
+}
+
+/// 把一个事件展开到 `[window_start, window_end)`；无规则时原样返回。
+fn expand_series(event: &CalendarEvent, window_start: i64, window_end: i64) -> Vec<CalendarEvent> {
+    if event.rrule.trim().is_empty() {
+        return vec![event.clone()];
+    }
+    let Some(rule) = parse_recurrence_rule(&event.rrule) else {
+        return vec![event.clone()];
+    };
+    let Some(start_local) = Local.timestamp_millis_opt(event.start_at).single() else {
+        return vec![event.clone()];
+    };
+    let start_date = start_local.date_naive();
+    let start_time = start_local.time();
+    let duration = event
+        .end_at
+        .map(|end| end.saturating_sub(event.start_at))
+        .unwrap_or(0);
+    let overrides = recurrence_overrides(&event.raw_ics);
+    let mut out: Vec<CalendarEvent> = Vec::new();
+    let mut emitted: u32 = 0;
+
+    let mut consider = |date: NaiveDate| -> bool {
+        let Some(local) = Local
+            .from_local_datetime(&date.and_time(start_time))
+            .earliest()
+        else {
+            return true;
+        };
+        let start = local.timestamp_millis();
+        if start > window_end {
+            return false;
+        }
+        if let Some(until) = rule.until {
+            if start > until {
+                return false;
+            }
+        }
+        if let Some(count) = rule.count {
+            if emitted >= count {
+                return false;
+            }
+        }
+        emitted += 1;
+
+        let mut occurrence = event.clone();
+        occurrence.start_at = start;
+        occurrence.end_at = event.end_at.map(|_| start + duration);
+        if let Some(replacement) = overrides.get(&start) {
+            if replacement.status.eq_ignore_ascii_case("CANCELLED") {
+                return true;
+            }
+            occurrence.summary = replacement.summary.clone();
+            occurrence.location = replacement.location.clone();
+            occurrence.description = replacement.description.clone();
+            occurrence.start_at = replacement.start_at;
+            occurrence.end_at = replacement.end_at;
+            occurrence.status = replacement.status.clone();
+            occurrence.attendees = replacement.attendees.clone();
+        }
+        let event_end = occurrence.end_at.unwrap_or(occurrence.start_at + 1);
+        if occurrence.start_at < window_end && event_end >= window_start {
+            out.push(occurrence);
+        }
+        true
+    };
+
+    match rule.freq.as_str() {
+        "DAILY" => {
+            for index in 0..MAX_RECURRENCE_ITERATIONS {
+                let date = start_date + chrono::Duration::days((index * rule.interval) as i64);
+                if !consider(date) {
+                    break;
+                }
+            }
+        }
+        "WEEKLY" => {
+            let week_start =
+                start_date - chrono::Duration::days(start_date.weekday().num_days_from_monday() as i64);
+            let days = if rule.byday.is_empty() {
+                vec![start_date.weekday().num_days_from_monday()]
+            } else {
+                rule.byday.clone()
+            };
+            'weeks: for index in 0..MAX_RECURRENCE_ITERATIONS {
+                let base = week_start
+                    + chrono::Duration::weeks((index * rule.interval) as i64);
+                for day in &days {
+                    let date = base + chrono::Duration::days(*day as i64);
+                    if date < start_date {
+                        continue;
+                    }
+                    if !consider(date) {
+                        break 'weeks;
+                    }
+                }
+            }
+        }
+        "MONTHLY" => {
+            let days = if rule.bymonthday.is_empty() {
+                vec![start_date.day()]
+            } else {
+                rule.bymonthday.clone()
+            };
+            'months: for index in 0..MAX_RECURRENCE_ITERATIONS {
+                let Some(first) = add_months(start_date, index * rule.interval) else {
+                    break;
+                };
+                for day in &days {
+                    let Some(date) = NaiveDate::from_ymd_opt(first.year(), first.month(), *day)
+                    else {
+                        continue;
+                    };
+                    if date < start_date {
+                        continue;
+                    }
+                    if !consider(date) {
+                        break 'months;
+                    }
+                }
+            }
+        }
+        _ => return vec![event.clone()],
+    }
+    out
 }
 
 fn mailbox_email(value: &str) -> String {
@@ -1178,6 +1594,9 @@ fn build_ics(event: &CalendarEvent, sequence: i64) -> String {
         event.status.as_str()
     }));
     lines.push(format!("SEQUENCE:{sequence}"));
+    if !event.rrule.is_empty() {
+        lines.push(format!("RRULE:{}", event.rrule));
+    }
     if !event.organizer.is_empty() {
         lines.push(format!("ORGANIZER:mailto:{}", event.organizer));
     }
@@ -1366,6 +1785,134 @@ END:VCALENDAR\r\n";
     fn parse_reply_rejects_request() {
         let ics = SAMPLE.replace("BEGIN:VEVENT", "METHOD:REQUEST\r\nBEGIN:VEVENT");
         assert!(parse_reply(&ics).is_err());
+    }
+
+    fn series(rule: &str, raw_ics: &str) -> CalendarEvent {
+        let (start, _) = parse_date(
+            "20260105T090000",
+            &HashMap::from([("TZID".to_string(), "Asia/Shanghai".to_string())]),
+        )
+        .unwrap();
+        CalendarEvent {
+            href: "https://example.com/cas/default/s.ics".into(),
+            collection: "https://example.com/cas/default/".into(),
+            etag: String::new(),
+            uid: "series@example.com".into(),
+            summary: "周会".into(),
+            location: String::new(),
+            description: String::new(),
+            start_at: start,
+            end_at: Some(start + 3_600_000),
+            all_day: false,
+            organizer: "me@example.com".into(),
+            status: "CONFIRMED".into(),
+            rrule: rule.into(),
+            attendees: vec![],
+            raw_ics: raw_ics.into(),
+        }
+    }
+
+    fn local_times(events: &[CalendarEvent]) -> Vec<String> {
+        events
+            .iter()
+            .map(|event| {
+                Local
+                    .timestamp_millis_opt(event.start_at)
+                    .unwrap()
+                    .format("%m-%d %H:%M")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn expands_daily_series_with_count() {
+        let event = series("FREQ=DAILY;COUNT=3", "");
+        let start = event.start_at - 86_400_000;
+        let end = event.start_at + 5 * 86_400_000;
+        let got = expand_series(&event, start, end);
+        assert_eq!(local_times(&got), vec!["01-05 09:00", "01-06 09:00", "01-07 09:00"]);
+        assert!(got.iter().all(|item| item.end_at == Some(item.start_at + 3_600_000)));
+    }
+
+    #[test]
+    fn expands_weekly_byday_and_interval() {
+        let event = series("FREQ=WEEKLY;INTERVAL=1;BYDAY=MO,WE;COUNT=3", "");
+        let got = expand_series(&event, event.start_at - 86_400_000, event.start_at + 30 * 86_400_000);
+        assert_eq!(local_times(&got), vec!["01-05 09:00", "01-07 09:00", "01-12 09:00"]);
+    }
+
+    #[test]
+    fn expands_monthly_until() {
+        let event = series("FREQ=MONTHLY;UNTIL=20260305T235959Z", "");
+        let got = expand_series(&event, event.start_at - 86_400_000, event.start_at + 120 * 86_400_000);
+        assert_eq!(local_times(&got), vec!["01-05 09:00", "02-05 09:00", "03-05 09:00"]);
+    }
+
+    #[test]
+    fn recurrence_id_can_cancel_one_occurrence() {
+        let raw = "BEGIN:VCALENDAR\r\n\
+BEGIN:VEVENT\r\n\
+UID:series@example.com\r\n\
+DTSTART;TZID=Asia/Shanghai:20260106T090000\r\n\
+RECURRENCE-ID;TZID=Asia/Shanghai:20260106T090000\r\n\
+STATUS:CANCELLED\r\n\
+SUMMARY:周会（已取消）\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+        let event = series("FREQ=DAILY;COUNT=3", raw);
+        let got = expand_series(&event, event.start_at - 86_400_000, event.start_at + 5 * 86_400_000);
+        assert_eq!(local_times(&got), vec!["01-05 09:00", "01-07 09:00"]);
+    }
+
+    #[test]
+    fn ingest_reply_updates_partstat_and_cancel_marks_status() {
+        let db = CalendarDb::open_memory().unwrap();
+        let account = "me@example.com";
+        let mut event = series("", "");
+        event.status = "CONFIRMED".into();
+        event.attendees = vec![CalendarAttendee {
+            name: "张三".into(),
+            email: "zhangsan@example.com".into(),
+            partstat: "NEEDS-ACTION".into(),
+            role: "REQ-PARTICIPANT".into(),
+        }];
+        db.upsert_event(account, &event).unwrap();
+
+        let reply = "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:series@example.com\r\nDTSTART:20260105T010000Z\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:zhangsan@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let outcome = ingest_imip(&db, account, reply).unwrap().unwrap();
+        assert_eq!(outcome.action, "applied");
+        let stored = db.event_by_uid(account, "series@example.com").unwrap().unwrap();
+        assert_eq!(stored.attendees[0].partstat, "ACCEPTED");
+
+        let cancel = "BEGIN:VCALENDAR\r\nMETHOD:CANCEL\r\nBEGIN:VEVENT\r\nUID:series@example.com\r\nDTSTART:20260105T010000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let outcome = ingest_imip(&db, account, cancel).unwrap().unwrap();
+        assert_eq!(outcome.action, "applied");
+        let stored = db.event_by_uid(account, "series@example.com").unwrap().unwrap();
+        assert_eq!(stored.status, "CANCELLED");
+    }
+
+    #[test]
+    fn ingest_request_creates_temporary_copy_until_caldav_arrives() {
+        let db = CalendarDb::open_memory().unwrap();
+        let account = "me@example.com";
+        let request = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:invite-1@example.com\r\nDTSTART;TZID=Asia/Shanghai:20260201T140000\r\nDTEND;TZID=Asia/Shanghai:20260201T150000\r\nSUMMARY:外部评审\r\nORGANIZER:mailto:boss@example.com\r\nATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let outcome = ingest_imip(&db, account, request).unwrap().unwrap();
+        assert_eq!(outcome.action, "imported");
+        let stored = db.event_by_uid(account, "invite-1@example.com").unwrap().unwrap();
+        assert_eq!(stored.href, "imip:invite-1@example.com");
+        assert_eq!(stored.summary, "外部评审");
+
+        // CalDAV 同步拿到真实 href 后，临时副本应被清掉。
+        let mut remote = stored.clone();
+        remote.href = "https://example.com/cas/default/invite-1.ics".into();
+        db.upsert_event(account, &remote).unwrap();
+        db.remove_imip_duplicate(account, &remote.uid, &remote.href).unwrap();
+        let all = db
+            .events_between(account, remote.start_at - 1, remote.start_at + 1)
+            .unwrap();
+        assert_eq!(all.len(), 1);
+        assert!(all[0].href.starts_with("https://"));
     }
 
     #[test]

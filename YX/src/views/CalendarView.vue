@@ -53,7 +53,7 @@
           </button>
           <button
             v-for="event in shownEvents(cell)"
-            :key="event.href"
+            :key="`${event.href}-${event.startAt}`"
             class="event-chip"
             :class="{ allday: event.allDay, declined: event.status === 'CANCELLED' }"
             :title="`${event.summary}${event.location ? ' @ ' + event.location : ''}`"
@@ -87,7 +87,8 @@
         <p class="when">{{ fullRange(selected) }}</p>
         <p v-if="selected.location" class="line">📍 {{ selected.location }}</p>
         <p v-if="selected.organizer" class="line">组织者：{{ selected.organizer }}</p>
-        <p v-if="selected.rrule" class="line warn">循环日程首期按单次展示</p>
+        <p v-if="selected.rrule" class="line warn">循环日程 · 编辑会应用到整个系列</p>
+        <p v-if="selected.status === 'CANCELLED'" class="line warn">该日程已被组织者取消</p>
         <p v-if="selected.description" class="desc">{{ selected.description }}</p>
         <div v-if="selected.attendees.length" class="attendees">
           <div v-for="person in selected.attendees" :key="person.email" class="attendee">
@@ -98,7 +99,7 @@
 
         <div class="invite">
           <label>邀请参会人</label>
-          <input v-model="inviteTo" placeholder="多个邮箱用逗号分隔" />
+          <RecipientField v-model="inviteTo" placeholder="输入姓名或邮箱联想" :limit="6" />
           <input v-model="inviteMessage" placeholder="附言（可选）" />
           <button class="ghost" :disabled="sending || !inviteTo.trim()" @click="sendInvite">
             {{ sending ? '发送中…' : '发送邀请' }}
@@ -143,7 +144,7 @@
         <label>说明</label>
         <textarea v-model="form.description" rows="3"></textarea>
         <label>参会人</label>
-        <input v-model="form.attendees" placeholder="多个邮箱用逗号分隔" />
+        <RecipientField v-model="form.attendees" placeholder="输入姓名或邮箱联想" :limit="6" />
         <label v-if="form.attendees.trim()" class="check">
           <input v-model="form.invite" type="checkbox" />
           保存后发送会议邀请（iMIP）
@@ -163,6 +164,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import SideNav from '../components/SideNav.vue'
+import RecipientField from '../components/RecipientField.vue'
 import { loadAccount, type MailAccount } from '../services/mail'
 import {
   calendarCreate,
@@ -365,7 +367,13 @@ async function load(): Promise<void> {
   try {
     events.value = await calendarEvents(account.value.email, start, end)
     if (selected.value) {
-      selected.value = events.value.find((item) => item.href === selected.value?.href) || null
+      const current = selected.value
+      selected.value =
+        events.value.find(
+          (item) => item.href === current.href && item.startAt === current.startAt,
+        ) ||
+        events.value.find((item) => item.href === current.href) ||
+        null
     }
   } catch (e) {
     error.value = messageOf(e)

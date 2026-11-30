@@ -17,6 +17,8 @@ use tauri::async_runtime::spawn_blocking;
 use tauri::State;
 use utf7_imap::decode_utf7_imap;
 
+use crate::calendar::MailCalendar;
+use crate::calendar_store::CalendarDb;
 use crate::mail_store::MailDb;
 use crate::mail_transport::{connect_imap, smtp_transport, ImapSession};
 
@@ -117,6 +119,9 @@ pub struct MailBody {
     pub message_id: Option<String>,
     /// `References` 链；回复时把原 `Message-ID` 追加到末尾。
     pub references: Vec<String>,
+    /// 邮件里附带的 iCalendar（iMIP）处理结果。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calendar: Option<MailCalendar>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -777,12 +782,14 @@ fn trash_mailbox(session: &mut ImapSession) -> Option<String> {
 #[tauri::command]
 pub async fn mail_body(
     db: State<'_, MailDb>,
+    calendar_db: State<'_, CalendarDb>,
     account: MailAccount,
     password: Option<String>,
     mailbox: String,
     uid: u32,
 ) -> Result<MailBody, String> {
     let db = db.inner().clone();
+    let calendar_db = calendar_db.inner().clone();
     let password = resolve_password(&account.email, password)?;
     spawn_blocking(move || {
         let mut session = connect_imap(&account, &password)?;
@@ -842,6 +849,18 @@ pub async fn mail_body(
                 .references()
                 .map(|list| list.iter().map(str::to_string).collect())
                 .unwrap_or_default(),
+            calendar: calendar_invite(&parsed).and_then(|ics| {
+                match crate::calendar::ingest_imip(&calendar_db, &account.email, &ics) {
+                    Ok(result) => result,
+                    Err(error) => Some(MailCalendar {
+                        method: String::new(),
+                        uid: String::new(),
+                        summary: String::new(),
+                        action: "error".into(),
+                        detail: format!("日程处理失败：{error}"),
+                    }),
+                }
+            }),
         };
         db.save_body(&account.email, &mailbox, &body)?;
         Ok(body)
@@ -925,6 +944,25 @@ fn attachments_of(parsed: &mail_parser::Message) -> Vec<MailAttachment> {
             }
         })
         .collect()
+}
+
+/// 取邮件里的 `text/calendar`，兼容「作为附件」和「整封就是日历」两种形态。
+fn calendar_invite(parsed: &mail_parser::Message) -> Option<String> {
+    let from_attachment = parsed.attachments().find_map(|part| {
+        let content_type = part.content_type()?;
+        let is_calendar = content_type.ctype().eq_ignore_ascii_case("text")
+            && content_type
+                .subtype()
+                .map(|subtype| subtype.eq_ignore_ascii_case("calendar"))
+                .unwrap_or(false);
+        is_calendar.then(|| String::from_utf8_lossy(part.decoded().as_ref()).to_string())
+    });
+    from_attachment.or_else(|| {
+        parsed
+            .text_bodies()
+            .find(|body| body.trim_start().starts_with("BEGIN:VCALENDAR"))
+            .map(|body| body.to_string())
+    })
 }
 
 #[tauri::command]
@@ -1305,5 +1343,42 @@ mod tests {
         confirm.delete(&source).unwrap();
         confirm.delete(&target).unwrap();
         confirm.logout().ok();
+    }
+
+    #[test]
+    fn finds_text_calendar_part_in_alternative_message() {
+        let raw = "From: boss@example.com\r\n\
+To: me@example.com\r\n\
+Subject: 邀请\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: multipart/alternative; boundary=\"b\"\r\n\
+\r\n\
+--b\r\n\
+Content-Type: text/plain; charset=utf-8\r\n\
+\r\n\
+会议邀请\r\n\
+--b\r\n\
+Content-Type: text/calendar; method=REPLY; charset=utf-8\r\n\
+\r\n\
+BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTART:20260105T010000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n\
+--b--\r\n";
+        let parsed = mail_parser::MessageParser::default().parse(raw).unwrap();
+        let ics = calendar_invite(&parsed).expect("应找到 text/calendar");
+        assert!(ics.contains("METHOD:REPLY"), "{ics}");
+        assert!(!ics.contains("会议邀请"));
+    }
+
+    #[test]
+    fn finds_text_calendar_as_whole_body() {
+        let raw = "From: boss@example.com\r\n\
+To: me@example.com\r\n\
+Subject: 邀请\r\n\
+MIME-Version: 1.0\r\n\
+Content-Type: text/calendar; method=REQUEST; charset=utf-8\r\n\
+\r\n\
+BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u2\r\nDTSTART:20260105T010000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let parsed = mail_parser::MessageParser::default().parse(raw).unwrap();
+        let ics = calendar_invite(&parsed).expect("整封日历也应识别");
+        assert!(ics.contains("UID:u2"), "{ics}");
     }
 }

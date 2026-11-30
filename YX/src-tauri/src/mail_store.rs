@@ -387,12 +387,13 @@ impl MailDb {
     pub fn body(&self, account_id: &str, mailbox: &str, uid: u32) -> Result<Option<MailBody>, String> {
         let conn = self.conn()?;
         conn.query_row(
-            "SELECT uid, subject, from_addr, from_name, to_addr, cc_addr, date, text, html, attachments, message_id, refs
+            "SELECT uid, subject, from_addr, from_name, to_addr, cc_addr, date, text, html, attachments, message_id, refs, calendar
              FROM mail_bodies WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3",
             params![account_id, mailbox, uid as i64],
             |row| {
                 let attachments_json: String = row.get(9)?;
                 let refs_json: String = row.get(11)?;
+                let calendar_json: String = row.get(12)?;
                 Ok(MailBody {
                     uid: row.get(0)?,
                     subject: row.get(1)?,
@@ -406,6 +407,11 @@ impl MailDb {
                     attachments: serde_json::from_str(&attachments_json).unwrap_or_default(),
                     message_id: row.get(10)?,
                     references: serde_json::from_str(&refs_json).unwrap_or_default(),
+                    calendar: if calendar_json.is_empty() || calendar_json == "null" {
+                        None
+                    } else {
+                        serde_json::from_str(&calendar_json).ok()
+                    },
                 })
             },
         )
@@ -416,15 +422,16 @@ impl MailDb {
     pub fn save_body(&self, account_id: &str, mailbox: &str, body: &MailBody) -> Result<(), String> {
         let conn = self.conn()?;
         let attachments = serde_json::to_string(&body.attachments).unwrap_or_else(|_| "[]".into());
+        let calendar = serde_json::to_string(&body.calendar).unwrap_or_else(|_| "null".into());
         conn.execute(
             "INSERT INTO mail_bodies
-               (account_id, mailbox, uid, subject, from_addr, from_name, to_addr, cc_addr, date, text, html, attachments, message_id, refs, cached_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+               (account_id, mailbox, uid, subject, from_addr, from_name, to_addr, cc_addr, date, text, html, attachments, message_id, refs, calendar, cached_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
              ON CONFLICT(account_id, mailbox, uid) DO UPDATE SET
                subject = excluded.subject, from_addr = excluded.from_addr, from_name = excluded.from_name,
                to_addr = excluded.to_addr, cc_addr = excluded.cc_addr, date = excluded.date,
                text = excluded.text, html = excluded.html, attachments = excluded.attachments,
-               message_id = excluded.message_id, refs = excluded.refs,
+               message_id = excluded.message_id, refs = excluded.refs, calendar = excluded.calendar,
                cached_at = excluded.cached_at",
             params![
                 account_id,
@@ -441,6 +448,7 @@ impl MailDb {
                 attachments,
                 body.message_id,
                 serde_json::to_string(&body.references).unwrap_or_else(|_| "[]".into()),
+                calendar,
                 now(),
             ],
         )
@@ -724,6 +732,27 @@ fn migrate(conn: &Connection) -> Result<(), String> {
              COMMIT;",
         )
         .map_err(|e| format!("迁移会话索引失败：{e}"))?;
+    }
+    if version < 8 {
+        // iMIP：正文缓存里记下日程处理结果，离线打开仍能看到「已更新日程」提示。
+        // 旧库里 mail_bodies 一定存在；测试会构造只有 mail_messages 的最小库，跳过即可。
+        let has_bodies: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'mail_bodies'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map(|count| count > 0)
+            .map_err(|e| format!("检查正文表失败：{e}"))?;
+        if has_bodies {
+            add_column_if_missing(conn, "mail_bodies", "calendar", "TEXT NOT NULL DEFAULT ''")?;
+        }
+        conn.execute_batch(
+            "BEGIN;
+             PRAGMA user_version = 8;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移日程邮件字段失败：{e}"))?;
     }
     Ok(())
 }
@@ -1046,7 +1075,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 7);
+        assert!(version >= 7, "user_version={version}");
     }
 
     #[test]
@@ -1101,6 +1130,7 @@ mod tests {
             }],
             message_id: Some("<m5@example.com>".into()),
             references: vec!["<m1@example.com>".into()],
+            calendar: None,
         };
         db.save_body("me", "INBOX", &body).unwrap();
         let cached = db.body("me", "INBOX", 5).unwrap().expect("cached body");

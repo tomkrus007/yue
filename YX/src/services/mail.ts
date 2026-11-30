@@ -69,6 +69,17 @@ export interface MailBody {
   messageId: string | null
   /** References 链 */
   references: string[]
+  /** 邮件附带的 iCalendar（iMIP）处理结果 */
+  calendar?: MailCalendar
+}
+
+export interface MailCalendar {
+  method: string
+  uid: string
+  summary: string
+  /** applied / imported / existing / ignored / error */
+  action: string
+  detail: string
 }
 
 export interface VerifyResult {

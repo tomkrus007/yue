@@ -139,6 +139,9 @@
             {{ deleteArmed ? '确认删除' : '删除' }}
           </button>
         </div>
+        <div v-if="selected.calendar" class="mail-calendar-note" :class="{ error: selected.calendar.action === 'error' }">
+          {{ selected.calendar.detail }}
+        </div>
         <div v-if="selected.attachments.length" class="attach-bar">
           <button
             v-for="attachment in selected.attachments"
@@ -1306,6 +1309,12 @@ onUnmounted(() => {
 }
 .ghost.danger { color: var(--danger, #c0392b); }
 .ghost:disabled { opacity: 0.5; cursor: default; }
+.mail-calendar-note {
+  margin: 8px 16px 0; padding: 7px 10px; border-radius: 8px;
+  background: var(--hover); border: 1px solid var(--border);
+  font-size: 12px; color: var(--text);
+}
+.mail-calendar-note.error { border-color: #c0392b; color: #c0392b; }
 .attach-bar {
   display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 16px;
   border-bottom: 1px solid var(--divider); flex-shrink: 0;
