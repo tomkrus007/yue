@@ -223,20 +223,19 @@
 
 已完成：CalDAV 发现与 `ctag`/`etag` 增量、`calendar-multiget`、独立 `calendar.db`、
 月/周看板、事件详情与新建/编辑/删除（二次确认）、iMIP `REQUEST` 发送、
-`REPLY` 解析与 `PARTSTAT` 回写命令。真实账号 737 个事件同步通过，写入/删除在服务端复核。
+`REPLY`/`CANCEL`/`REQUEST` 入站自动处理、`RRULE` 常用子集展开、参会人补全。
+真实账号 737 个事件同步通过，写入/删除在服务端复核。
 
 待续（不阻塞主线）：
 
-- 邮件正文中的 `text/calendar` 自动接入（`REPLY`/`CANCEL` 目前需手工调用命令）；
-- `RRULE` 展开（当前按主实例展示，UI 已明示）；
 - 周视图小时网格与拖拽改期；
-- 参会人补全依赖 Stage 3 通讯录。
+- `RRULE` 补 `YEARLY` / `BYMONTH` / `BYSETPOS` 与单次改期的系列语义。
 
 范围：
 
 - CalDAV：`ctag`/`etag` 增量、本地日程库、月/周视图、事件详情、增删改；
 - iMIP：`REQUEST` 发送、`REPLY`/`CANCEL` 解析、按 UID + `PARTSTAT` 更新本地状态；
-- 循环会议按“单实例”处理并在 UI 说明，不承诺系列语义。
+- 循环会议在查询窗口内展开实例；编辑/删除作用于整个系列，单次改期暂不承诺。
 
 验收：
 
@@ -246,9 +245,12 @@
 
 ### Stage 3：企业通讯录
 
+状态：代码已完成，真机会话待人工登录后复验（`doc/Coremail-Stage3验收报告.md`）。
+
 范围：
 
 - `oab:getDirectories` 组织树 + `oab:searchEx` 搜索 + 本地缓存 + 写信收件人补全；
+- 部门成员按 `listEx` 翻页取全（上限 5000 人）；
 - `sid` 生命周期：内嵌 WebView 登录一次、定期续期、过期提示重登；失败时降级为“在网页版中搜索”；
 - 明确不存主密码，只用专用密码/会话。
 

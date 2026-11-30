@@ -110,8 +110,8 @@ cd YX/src-tauri && cargo check      # 无 error
    落到已登录的邮箱首页，`ready` 只需一两秒。没有做「无窗口读 Cookie」是因为 Tauri 的
    `cookies()` 挂在 webview 上，绕开它就得自己解析 WebKit 的 `binarycookies`（探测脚本
    里做了，但那是验收工具，不该进产品）。
-2. **成员只列直属成员**：`listEx` 不递归，深部门要一层层展开；单部门一次最多 200 人，
-   超出时界面提示「用搜索查其他人」。
+2. **成员只列直属成员**：`listEx` 不递归，深部门要一层层展开；单页 200 人已改为按
+   `start` 自动翻页，最多取 5000 人，超过才提示「用搜索查其他人」。
 3. **部门没有成员列表时不能全公司拉人**：`getDirectories` 只给部门，成员必须按 `dn` 拉
    或搜索，所以首次全量「所有人」视图没做（会退化成 3865 次请求）。
 4. **私有接口无版本承诺**：整套能力只挂在通讯录页与写信补全，失败只降级不阻塞邮件；
@@ -142,18 +142,27 @@ python3 scripts/coremail-probe/oab_rpc_probe.py --from-app
 4. 过期路径：等会话自然过期（或退出会话后直接点搜索），横幅应变「网页会话已过期」，
    组织树仍可浏览，点「重新登录」恢复。
 
+## 6.1 合并回 stage1 后补齐（2026-11-30）
+
+- **部门成员翻页**：`oab_members` 原来只取 `listEx` 第一页（200 人），现在按 `start` 翻页、
+  按邮箱去重，`total` 取服务端返回值；服务端忽略 `start` 时靠去重结果为空立即停止，
+  上限 5000 人，避免异常 `total` 拖死请求。
+- **日程参会人补全**：Stage 2 的新建/邀请表单已复用 `RecipientField`，与本线共用
+  `oab:autoMatch`；没有新增会话或缓存入口。
+- **未补齐**：`MailComposer.vue` 拆分（W0b 第 3 条）仍未做。本次合并没有 UI 自动化，
+  拆分只能靠人眼回归写信/草稿/附件/发送四条主路径，风险高于收益；留到 W3（邮件硬化）
+  起手第一件事，届时一并做离线队列与附件 UI。`notify`/`search` 接口占位仍随 W4 统一设计，
+  暂不引入空实现。
+
 ## 7. 偏差与后续
 
-- **W0b 未完成的三项**（规划 §6.1 第 2/3/5 条）：`/calendar` 路由与导航占位、`MailView`
-  写信区拆成 `MailComposer.vue`、`notify`/`search` 接口空实现，本轮都没做。
-  理由与影响：
-  - 本轮只碰了写信表单的**输入行**（`RecipientField`），没有动 `MailView.vue` 的其余
-    逻辑，冲突面比整体拆分小得多；而拆分本身是一次无法在本轮点验的高风险重构
-    （没有 UI 自动化，改完只能靠人眼回归写信/草稿/附件/发送四条主路径）。
-  - 代价是 W3（离线队列/附件 UI）真开工时，仍要和 `MailView.vue` 抢同一个文件——
-    建议 W3 起手第一件事就是完成这次拆分，再做自己的功能。
-  - 日历占位路由同理：W1（`feat/stage2-calendar` worktree）已经在自己分支里改了
-    `main.ts` / `SideNav.vue` 落 `/calendar`，本分支再插一个占位路由只会增加合并噪音。
+- **W0b 三项现状**（规划 §6.1 第 2/3/5 条）：
+  - `/calendar` 路由与导航：已由 Stage 2 分支落地，合并后生效；
+  - `MailComposer.vue` 拆分：仍未做。本轮只碰了写信表单的**输入行**（`RecipientField`），
+    没有动 `MailView.vue` 的其余逻辑；拆分本身缺 UI 自动化，改完只能靠人眼回归
+    写信/草稿/附件/发送四条主路径，留到 W3 起手第一件事做。
+  - `notify`/`search` 接口空实现：暂不引入。通知与搜索的入口 UI 同时服务邮件/日程/通讯录，
+    等 W4 统一设计后再定签名，避免先写空壳后返工。
 - **写邮件入口**新增了 `/mail?to=<邮箱>` 约定（`MailView.onMounted` 读 query 后立即
   `router.replace` 清掉参数），后续「日程邀请参会人 → 写邮件」可以复用。
 - **未做的降级**：「在网页版中搜索」的按钮没加，因为同一窗口已经在那儿了（横幅里
@@ -163,9 +172,9 @@ python3 scripts/coremail-probe/oab_rpc_probe.py --from-app
 
 | 库 | 版本 | 归属 | 内容 |
 | --- | --- | --- | --- |
-| `mail.db` | 1…7（已发布） | W1 / W3 | 不得修改已发布版本，只增 |
+| `mail.db` | 1…8（v8 = iMIP 正文缓存列） | W1 / W3 | 不得修改已发布版本，只增 |
 | `contacts.db` | **v1 / W2** | W2 独占 | `oab_meta`、`oab_directory`、`oab_member_meta`、`oab_member` |
 | `yx.db` | 现状 | IM / 配置 | W2 不碰 |
-| `calendar.db` | 未创建 | W1 | 由 W1 自行登记 |
+| `calendar.db` | **v1 / W1** | W1 独占 | `calendar_events`、`calendar_sync` |
 
 下一个可用的 `contacts.db` 版本号：**v2**（W2 内需要改表时新开，不改 v1）。

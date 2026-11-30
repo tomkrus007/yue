@@ -8,8 +8,8 @@
 ## 1. 结论
 
 Stage 2 的 CalDAV 主体已落地并在真实账号上完成创建 / 读取 / 更新 / 删除与 iMIP
-`REQUEST` 发信验证；**iMIP `REPLY` 的自动入站处理尚未接入邮件正文**，Round-Trip
-（收件人接受/拒绝后回写）目前只提供解析与 `calendar_apply_reply` 命令，留作下一步。
+`REQUEST` 发信验证；合并回 `stage1` 后又补齐了 **iMIP 入站自动处理**、**RRULE 展开**、
+**参会人补全**，Round-Trip（收件人接受/拒绝后回写）已在打开邮件时自动完成。
 
 | 能力 | 状态 | 证据 |
 | --- | --- | --- |
@@ -20,10 +20,9 @@ Stage 2 的 CalDAV 主体已落地并在真实账号上完成创建 / 读取 / �
 | 月视图 / 周视图 | 完成（周视图为看板式，非小时网格） | 真机切换、事件渲染 |
 | 新建 / 编辑 / 删除事件 | 完成 | UI 操作 + 服务端 200/204/404 复核 |
 | iMIP `REQUEST` 发送 | 完成 | Sent Items 收到 `text/calendar; method=REQUEST` |
-| iMIP `REPLY` 解析 + PARTSTAT 更新 | 完成（命令级） | 单测覆盖；尚未自动从收件箱触发 |
-| RRULE 系列展开 | 未做 | 保留 RRULE，按主实例展示，UI 明示 |
-| CANCEL / 更新邀请的收件人侧处理 | 未做 | 下一阶段 |
-| 参会人补全（企业通讯录） | 未做 | 依赖 Stage 3 `oab` |
+| iMIP 入站自动处理 | 完成 | 打开邮件时识别 `text/calendar`：`REPLY` 回写 PARTSTAT、`CANCEL` 标记取消、`REQUEST` 导入本地 |
+| RRULE 系列展开 | 完成（常用子集） | `DAILY`/`WEEKLY`/`MONTHLY` + `INTERVAL`/`COUNT`/`UNTIL`/`BYDAY`/`BYMONTHDAY`；`RECURRENCE-ID` 覆盖与单次取消 |
+| 参会人补全（企业通讯录） | 完成 | 新建/邀请表单复用 `RecipientField`（`oab:autoMatch`） |
 
 ## 2. 实现
 
@@ -55,6 +54,16 @@ Stage 2 的 CalDAV 主体已落地并在真实账号上完成创建 / 读取 / �
 
 账号与密码完全复用邮件：`mail.account` 的邮箱/服务器 + 系统钥匙串
 （`com.tom.YX.mail`）。没有新增密码落盘位置。
+
+### 2.3 合并后补齐（2026-11-30）
+
+| 缺口 | 实现 |
+| --- | --- |
+| iMIP 入站 | `mail_body` 解析 `text/calendar`（附件或整封正文两种形态），调用 `calendar::ingest_imip`：`REPLY` 按 UID + 邮箱回写 `PARTSTAT`；`CANCEL` 把同 UID 事件标为 `CANCELLED`；`REQUEST` 在本地没有该 UID 时先落 `href = imip:<uid>` 临时副本，CalDAV 同步拿到真实 href 后自动清理 |
+| 邮件侧提示 | `MailBody.calendar` 随正文返回，邮件详情显示「已根据会议回复更新…」；正文缓存新增 `calendar` 列（`mail.db` 迁移 v8，只增不改） |
+| RRULE 展开 | `calendar_events` 查询时按窗口展开；支持 `FREQ=DAILY/WEEKLY/MONTHLY`、`INTERVAL`、`COUNT`、`UNTIL`、`BYDAY`、`BYMONTHDAY`，并读取 `raw_ics` 里的 `RECURRENCE-ID` 做单次覆盖/取消 |
+| 编辑保留系列 | `build_ics` 回写 `RRULE`，避免编辑一次循环会议后系列规则丢失 |
+| 参会人补全 | 日程新建与邀请输入框改用 `RecipientField`，联想走 `oab:autoMatch`；通讯录不可用时自动退回普通输入框 |
 
 ## 3. Coremail 实测结论（2026-11-30）
 
@@ -107,21 +116,19 @@ CM_USER=... CM_PASSWORD=... cargo test --lib calendar::tests::live_caldav_write_
 
 ## 5. 已知限制
 
-- **iMIP 入站未自动处理**：邮件正文中的 `text/calendar` 附件目前仍按普通附件展示；
-  `calendar_apply_reply` 已具备解析能力，下一步在 `mail_body` 命中 `METHOD:REPLY`
-  时调用它，并处理 `CANCEL`。
-- **RRULE 只显示主实例**：重复会议不展开，UI 已提示；日历视图点开只看到首次时间。
+- **RRULE 子集**：只支持 `DAILY`/`WEEKLY`/`MONTHLY` 及常见参数；`YEARLY`、`BYSETPOS`、
+  `BYMONTH` 等不展开，仍按主实例展示。单次改期（`RECURRENCE-ID` 带新时间）会按覆盖实例显示，
+  但编辑仍作用于整个系列。
 - **周视图是看板式**：7 列按天罗列事件，没有小时刻度网格；月视图是主视图。
 - **冲突策略**：更新不带 `If-Match`，多端同时编辑是最后写入胜出。
 - **列表缓存**：新建事件在 600 秒内即使服务端列表暂时看不到也不会被本地删除；
   远端删除也需要等下一轮同步超过宽限期才消失。
 - **附件/大日程**：`calendar-data` 整条拉取，未做单事件分段；737 条约 5 MB，首轮可接受。
+- **iMIP 只在打开邮件时处理**：同步列表不预取正文，所以入站回执要等用户在 YX 里打开该邮件
+  （网页版/其他客户端处理过的回执不会提前反映到本地）。
 
 ## 6. 下一步
 
-1. 把 `text/calendar` 接入邮件正文解析：`REPLY` → `calendar_apply_reply`，
-   `CANCEL` → 标记事件取消，`REQUEST` → 导入本地；
-2. 重复会议：按 `RRULE` 展开当前视图窗口（先支持 `FREQ=DAILY/WEEKLY/MONTHLY`）；
-3. 周视图小时网格与拖拽改期；
-4. 参会人补全接 Stage 3 `oab:searchEx`；
-5. 提醒/通知接 Stage 4 通知中心。
+1. 周视图小时网格与拖拽改期；
+2. `RRULE` 补 `YEARLY` / `BYMONTH` / `BYSETPOS`，以及单次改期的系列语义；
+3. 提醒/通知接 Stage 4 通知中心。

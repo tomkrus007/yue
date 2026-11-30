@@ -61,16 +61,17 @@
 - 发现走 `PROPFIND /.well-known/caldav` → principal → `calendar-home-set` → 日历集合；Coremail 的 `cas/default` 实测可读
 - 增量同步：集合级 `ctag` 相同直接复用缓存；变化时 `PROPFIND Depth:1` 取每事件 `etag`，只对变化项发 `calendar-multiget`
 - 本地库独立 `calendar.db`（`calendar_store.rs`，v1），与 `mail.db` / `yx.db` 分开，便于并行开发
-- 月视图 + 周看板；点日期数字新建、事件详情可编辑/删除（3 秒内二次确认）；参会人状态显示「已接受/待回复」等
-- iMIP：可把事件作为 `text/calendar; method=REQUEST` 邀请发给参会人；`REPLY` 解析与 `PARTSTAT` 回写已有命令（`calendar_apply_reply`）
-- 已知限制：`If-Match` 在 Coremail 上返回 412，更新/删除不带条件头（最后写入胜出）；集合列表有缓存，新建事件 600 秒内不会被同步误删；`RRULE` 循环会议只展示主实例；周视图为看板式而非小时网格；邮件正文里的 `text/calendar` 尚未自动接入
+- 月视图 + 周看板；点日期数字新建、事件详情可编辑/删除（3 秒内二次确认）；参会人状态显示「已接受/待回复」等；参会人输入复用企业通讯录联想
+- iMIP：可把事件作为 `text/calendar; method=REQUEST` 邀请发给参会人；打开邮件时自动识别 `text/calendar`，`REPLY` 回写 `PARTSTAT`、`CANCEL` 标记取消、`REQUEST` 导入本地日程
+- 循环会议：查询窗口内展开 `DAILY`/`WEEKLY`/`MONTHLY`（含 `INTERVAL`/`COUNT`/`UNTIL`/`BYDAY`/`BYMONTHDAY`），`RECURRENCE-ID` 可覆盖或取消单次实例；编辑仍作用于整个系列
+- 已知限制：`If-Match` 在 Coremail 上返回 412，更新/删除不带条件头（最后写入胜出）；集合列表有缓存，新建事件 600 秒内不会被同步误删；周视图为看板式而非小时网格；`YEARLY/BYMONTH/BYSETPOS` 未展开
 - 实施与真机证据：`doc/Coremail-Stage2实施记录.md`
 
 ### 企业通讯录（Coremail OAB）
 - 入口：通讯录页顶部「企业通讯录」分栏（`components/EnterpriseContacts.vue`），组织树 + 全公司搜索 + 成员详情
 - 会话：不自己收密码，点「登录」弹出内嵌窗口登录**网页版邮箱**，Rust 侧用 `WebviewWindow::cookies()` 取整份会话 Cookie（`Coremail.sid` / `uid` / `JSESSIONID` 等），之后所有 `oab:*` 请求在 Rust 里直发（`src-tauri/src/oab.rs`）；`sid` 只存内存，不落盘、不回传前端、不进日志
 - 窗口「关闭」= 隐藏：WebView 一销毁 Cookie 就读不到，所以 `CloseRequested` 里 `prevent_close()` + `hide()`，并关掉后台节流让页面保活；真正的退出是「退出会话」（销毁窗口 + 清内存 + 清缓存）
-- 组织树：`oab:getDirectories`（`recursive` + `needChildCount` + `depth:6`，3 个根目录约 3865 个节点）；节点懒加载成员走 `oab:listEx`（不递归，单部门 200 人上限）
+- 组织树：`oab:getDirectories`（`recursive` + `needChildCount` + `depth:6`，3 个根目录约 3865 个节点）；节点懒加载成员走 `oab:listEx`（不递归，按 `start` 自动翻页，单部门上限 5000 人）
 - 搜索：`oab:searchEx` 必须带 `dn` + `recursive`（`searchKey` 是无效参数），按组织树全部根目录逐个查再按邮箱去重
 - 写信补全：`oab:autoMatch`（单数 `attrId`）+ `components/RecipientField.vue`，键盘 ↑↓/Enter/Tab 选择、退格删标签、粘贴自动拆分；补全不可用时静默降级成普通输入框，不阻塞写信
 - 缓存：独立 `contacts.db`（`contacts_store.rs`，schema v1），组织树 7 天、部门成员 24 小时；会话过期不清缓存，树照常可看

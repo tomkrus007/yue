@@ -249,3 +249,21 @@
   是复数 `attrIds`。
 - 会话失效时常返回整张 HTML 登录页（HTTP 200/202 都可能）：非 JSON 响应一律按服务端错误报，
   并把状态码和片段带上，否则只会得到「未知错误」。
+- 部门成员 `listEx` 单页上限 200，但 `start` 可用：要按 `start += 200` 翻页并**按邮箱去重**。
+  服务端一旦忽略 `start`，翻页会原地返回同一页；用“去重后没有新增”作为停止条件，
+  不要只靠 `total`，异常 `total` 会把请求拖死（本项目上限 5000 人）。
+
+## iMIP 入站与 RRULE 展开
+
+- `mail-parser` 的 `attachments()` 会包含 `text/calendar`，但“整封就是日历”的邮件会落在
+  `text_bodies()` 里；两个入口都要看，且只把 `trim_start()` 后以 `BEGIN:VCALENDAR` 开头的
+  文本当日历，避免把正文里引用的邀请当成入站回执。
+- 入站处理放在打开邮件（`mail_body`）时最省事：同步列表只拉 `BODY.PEEK[HEADER]`，不预取正文；
+  要在同步时自动处理就必须额外拉全信，成本和阻塞都更高。
+- `REQUEST` 导入本地用 `href = imip:<uid>` 临时副本，CalDAV 同步拿到真实 href 后按 UID 清理；
+  否则会跟服务端事件重复显示。
+- `build_ics` 必须回写 `RRULE`，否则“编辑一次循环会议”就会把系列规则悄悄删掉。
+- `RECURRENCE-ID` 的原实例时间要用同一套 TZID 解析，才能和展开出来的实例对齐；
+  单次取消（`STATUS:CANCELLED`）应跳过该实例，不能把整条系列标成取消。
+- 展开必须同时受 `COUNT`/`UNTIL`/查询窗口约束，并设迭代上限；否则无 `COUNT`/`UNTIL` 的
+  系列会把查询拖成死循环。
