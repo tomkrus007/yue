@@ -8,6 +8,7 @@ import ContactsView from './views/ContactsView.vue'
 import ContactDetailView from './views/ContactDetailView.vue'
 import DiskView from './views/DiskView.vue'
 import MailView from './views/MailView.vue'
+import CalendarView from './views/CalendarView.vue'
 import AppsView from './views/AppsView.vue'
 import ZtView from './views/ZtView.vue'
 import WemeetView from './views/WemeetView.vue'
@@ -24,6 +25,7 @@ const router = createRouter({
     { path: '/login', component: LoginView },
     { path: '/chat', component: ChatView, meta: { requiresAuth: true } },
     { path: '/mail', component: MailView, meta: { requiresAuth: true } },
+    { path: '/calendar', component: CalendarView, meta: { requiresAuth: true } },
     { path: '/contacts', component: ContactsView, meta: { requiresAuth: true } },
     {
       path: '/contact/:kind/:id',

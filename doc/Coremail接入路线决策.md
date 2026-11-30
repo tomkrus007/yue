@@ -217,7 +217,20 @@
 - Sent 由服务端自动保存；大附件只在 Rust 读取，不进 WebView；
 - 断线回落缓存、UIDVALIDITY 变化重建、发送结果未知提示先查「已发送」且不自动重试。
 
-### Stage 2：日程 + 邀请
+### Stage 2：日程 + 邀请（MVP 已完成，2026-11-30）
+
+实施记录：`doc/Coremail-Stage2实施记录.md`（协议结论 → 实现 → 真机证据）。
+
+已完成：CalDAV 发现与 `ctag`/`etag` 增量、`calendar-multiget`、独立 `calendar.db`、
+月/周看板、事件详情与新建/编辑/删除（二次确认）、iMIP `REQUEST` 发送、
+`REPLY` 解析与 `PARTSTAT` 回写命令。真实账号 737 个事件同步通过，写入/删除在服务端复核。
+
+待续（不阻塞主线）：
+
+- 邮件正文中的 `text/calendar` 自动接入（`REPLY`/`CANCEL` 目前需手工调用命令）；
+- `RRULE` 展开（当前按主实例展示，UI 已明示）；
+- 周视图小时网格与拖拽改期；
+- 参会人补全依赖 Stage 3 通讯录。
 
 范围：
 
@@ -434,5 +447,5 @@ python3 scripts/coremail-probe/oab_rpc_probe.py
 2. ~~吊销测试专用密码~~ —— Stage 0 结束后由账号本人在网页版「设置 → 客户端/安全」吊销（脚本侧不再使用）。
 3. ~~Stage 1：邮件 MVP~~ —— **已完成并验收**（`doc/Coremail-Stage1验收报告.md`，含真机 UI 六项点验）：账号 + 钥匙串密码、文件夹、分页、正文、发信、本地缓存/离线、未读聚合、草稿、附件、回复线程头、会话折叠、跨页会话回查、已读/未读、移动、删除（含 `\Trash` 与 3 秒二次确认）、重启回到上次页面/文件夹。`mail.db` 为 v7，新增 `mail_set_seen` / `mail_move` / `mail_delete`。
 4. Stage 4（硬化）待办，不阻塞主线：IMAP 分段取附件、服务端草稿 `APPEND`、桌面通知、连接池、离线发件队列、附件拖拽/图片内联预览。
-5. 并行开发按 `doc/Coremail并行开发规划.md` 执行：Stage 2 与 Stage 3 并行，Stage 4 先开「邮件专属硬化」；**分叉前必须先完成 W0 前置**（传输层抽取、路由/导航骨架、写信组件拆分、数据库归属登记），完成后在 `stage1` 打 `stage1-ready` 标记。
-6. 下一阶段进入 Stage 2（日历 + iMIP），同时可由另一条线推进 Stage 3（`oab` 通讯录）；任何一项失败按 §8 改判，不硬推。
+5. 并行开发按 `doc/Coremail并行开发规划.md` 执行：Stage 2 与 Stage 3 并行，Stage 4 先开「邮件专属硬化」；W0a（传输层）已完成并打 `stage1-ready`，W2/W3 分叉前还需完成 W0b（路由骨架、写信组件拆分、分库登记）。
+6. Stage 2 MVP 已在 `feat/stage2-calendar` 完成（见 `doc/Coremail-Stage2实施记录.md`）；下一步补 iMIP 入站自动处理与 `RRULE` 展开，同时可由另一条线推进 Stage 3（`oab` 通讯录）。任何一项失败按 §8 改判，不硬推。
