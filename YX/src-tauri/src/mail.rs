@@ -1,0 +1,1344 @@
+//! 邮件收发（IMAP / SMTP）。
+//!
+//! 为什么放在 Rust：IMAP 993 与 SMTP 465 是裸 TCP/TLS，WebView 的 `fetch` 只能发
+//! HTTP，做不了；MIME 解析也统一在 Rust 侧做，前端只拿结构化结果。
+//!
+//! 约定：
+//! - 只读操作统一用 `BODY.PEEK[...]`，避免看一封邮件就把它标记成已读；
+//! - 密码只进系统钥匙串（`keyring`），前端不落盘、不打印；
+//! - 每次命令独立建连（首期不做连接池），命令都在 `spawn_blocking` 里跑，
+//!   不阻塞 Tauri 主线程。
+
+use std::net::TcpStream;
+
+use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::{Message, SmtpTransport, Transport};
+use mail_parser::DateTime;
+use serde::{Deserialize, Serialize};
+use tauri::async_runtime::spawn_blocking;
+use tauri::State;
+use utf7_imap::decode_utf7_imap;
+
+use crate::mail_store::MailDb;
+
+/// 钥匙串里的服务名；账号名用邮箱（小写）。
+const KEYRING_SERVICE: &str = "com.tom.YX.mail";
+/// 单封正文上限，避免超大邮件把 WebView 顶爆。
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// 取附件时允许整封原始邮件的大小（附件包含在原始邮件里）。
+const MAX_ATTACHMENT_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+type ImapSession = imap::Session<native_tls::TlsStream<TcpStream>>;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailAccount {
+    pub email: String,
+    pub username: String,
+    pub host: String,
+    pub imap_port: u16,
+    pub smtp_port: u16,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailFolder {
+    /// IMAP 原始名（modified UTF-7），select/fetch 必须用它。
+    pub name: String,
+    /// 给人看的中文名。
+    pub display: String,
+    pub attributes: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifyResult {
+    pub folders: Vec<MailFolder>,
+    pub smtp_ok: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageSummary {
+    pub uid: u32,
+    pub subject: String,
+    pub from: String,
+    pub from_name: String,
+    pub date: Option<String>,
+    pub flags: Vec<String>,
+    pub seen: bool,
+    /// 会话根（归一化后的 Message-ID）；用于列表聚合。
+    pub thread_id: Option<String>,
+    /// 会话根是否来自 `References`/`In-Reply-To`。
+    /// `false` 表示只有自身 `Message-ID`（转发常属于这种：换了新 id、不带引用链）。
+    pub threaded: bool,
+    /// Exchange `Thread-Index` 的会话 id（前 22 个字符）。
+    /// 转发通常不带 `References`，但会继承该值，可据此把转发并回原会话。
+    pub thread_index: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessagePage {
+    pub total: u32,
+    pub items: Vec<MessageSummary>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncResult {
+    pub added: u32,
+    pub uid_validity: u32,
+    pub total: u32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailAttachment {
+    /// 在 `Message::attachments()` 中的序号，保存时按同序取回。
+    pub index: usize,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub inline: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailBody {
+    pub uid: u32,
+    pub subject: String,
+    pub from: String,
+    pub from_name: String,
+    pub to: String,
+    pub cc: String,
+    pub date: Option<String>,
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub attachments: Vec<MailAttachment>,
+    /// RFC 5322 `Message-ID`；回复时写进 `In-Reply-To`。
+    pub message_id: Option<String>,
+    /// `References` 链；回复时把原 `Message-ID` 追加到末尾。
+    pub references: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendRequest {
+    pub account: MailAccount,
+    pub password: Option<String>,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub in_reply_to: Option<String>,
+    /// `References` 链（不含本条 `In-Reply-To` 的父消息 id）。
+    #[serde(default)]
+    pub references: Vec<String>,
+    /// 本地文件路径；Rust 直接读文件拼 MIME，前端不读字节。
+    #[serde(default)]
+    pub attachments: Vec<String>,
+}
+
+// ---------------------------------------------------------------- 密码
+
+fn keyring_entry(email: &str) -> Result<keyring::Entry, String> {
+    keyring::Entry::new(KEYRING_SERVICE, &email.to_lowercase())
+        .map_err(|e| format!("打开系统钥匙串失败：{e}"))
+}
+
+/// 入参密码优先；否则从钥匙串取。返回的字符串只活在本次命令里。
+fn resolve_password(email: &str, password: Option<String>) -> Result<String, String> {
+    if let Some(value) = password.filter(|p| !p.is_empty()) {
+        return Ok(value);
+    }
+    match keyring_entry(email)?.get_password() {
+        Ok(value) => Ok(value),
+        Err(keyring::Error::NoEntry) => Err("没有已保存的密码，请重新输入".into()),
+        Err(e) => Err(format!("读取系统钥匙串失败：{e}")),
+    }
+}
+
+#[tauri::command]
+pub async fn mail_save_password(email: String, password: String) -> Result<(), String> {
+    spawn_blocking(move || {
+        if password.is_empty() {
+            return Err("密码不能为空".to_string());
+        }
+        keyring_entry(&email)?
+            .set_password(&password)
+            .map_err(|e| format!("写入系统钥匙串失败：{e}"))
+    })
+    .await
+    .map_err(|e| format!("保存密码失败：{e}"))?
+}
+
+#[tauri::command]
+pub async fn mail_password_saved(email: String) -> Result<bool, String> {
+    spawn_blocking(move || match keyring_entry(&email)?.get_password() {
+        Ok(_) => Ok(true),
+        Err(keyring::Error::NoEntry) => Ok(false),
+        Err(e) => Err(format!("读取系统钥匙串失败：{e}")),
+    })
+    .await
+    .map_err(|e| format!("检查密码失败：{e}"))?
+}
+
+#[tauri::command]
+pub async fn mail_clear_password(email: String) -> Result<(), String> {
+    spawn_blocking(move || match keyring_entry(&email)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("清除系统钥匙串失败：{e}")),
+    })
+    .await
+    .map_err(|e| format!("清除密码失败：{e}"))?
+}
+
+// ---------------------------------------------------------------- IMAP
+
+fn connect_imap(account: &MailAccount, password: &str) -> Result<ImapSession, String> {
+    let tls = native_tls::TlsConnector::builder()
+        .build()
+        .map_err(|e| format!("初始化 TLS 失败：{e}"))?;
+    let client = imap::connect(
+        (account.host.as_str(), account.imap_port),
+        account.host.as_str(),
+        &tls,
+    )
+    .map_err(|e| format!("连接 IMAP 失败：{e}"))?;
+    client
+        .login(&account.username, password)
+        .map_err(|(e, _)| format!("IMAP 登录失败：{e}"))
+}
+
+fn smtp_transport(account: &MailAccount, password: &str) -> Result<SmtpTransport, String> {
+    let credentials = Credentials::new(account.username.clone(), password.to_string());
+    let builder = if account.smtp_port == 465 {
+        // 465 = 隐式 TLS
+        SmtpTransport::relay(&account.host)
+    } else {
+        // 587 = STARTTLS
+        SmtpTransport::starttls_relay(&account.host)
+    }
+    .map_err(|e| format!("初始化 SMTP 失败：{e}"))?;
+    Ok(builder
+        .port(account.smtp_port)
+        .credentials(credentials)
+        .build())
+}
+
+fn format_date(date: &DateTime) -> String {
+    let sign = if date.tz_before_gmt { '-' } else { '+' };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}{:02}:{:02}",
+        date.year, date.month, date.day, date.hour, date.minute, date.second, sign, date.tz_hour, date.tz_minute
+    )
+}
+
+fn address_text(list: Option<mail_parser::AddressList<'_>>) -> String {
+    list.and_then(|list| list.first())
+        .map(|mailbox| {
+            let email = mailbox.address().unwrap_or("");
+            match mailbox.name() {
+                Some(name) if !name.is_empty() => format!("{name} <{email}>"),
+                _ => email.to_string(),
+            }
+        })
+        .unwrap_or_default()
+}
+
+fn first_name(list: Option<mail_parser::AddressList<'_>>) -> String {
+    list.and_then(|list| list.first())
+        .and_then(|mailbox| mailbox.name())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn ok_or_empty(value: Option<&str>) -> String {
+    value.unwrap_or("").to_string()
+}
+
+fn attributes(name: &imap::types::Name) -> Vec<String> {
+    name.attributes()
+        .iter()
+        .map(|attribute| format!("{attribute:?}"))
+        .collect()
+}
+
+fn flag_names(flags: &[imap::types::Flag]) -> Vec<String> {
+    flags
+        .iter()
+        .map(|flag| match flag {
+            imap::types::Flag::Seen => "seen",
+            imap::types::Flag::Answered => "answered",
+            imap::types::Flag::Flagged => "flagged",
+            imap::types::Flag::Deleted => "deleted",
+            imap::types::Flag::Draft => "draft",
+            imap::types::Flag::Recent => "recent",
+            other => return format!("{other:?}").to_lowercase(),
+        }
+        .to_string())
+        .collect()
+}
+
+fn summary_from(uid: u32, flags: Vec<String>, raw: &[u8], seen: bool) -> MessageSummary {
+    let parsed = mail_parser::MessageParser::default().parse(raw);
+    MessageSummary {
+        uid,
+        subject: parsed
+            .as_ref()
+            .and_then(|m| m.subject())
+            .map(str::to_string)
+            .unwrap_or_else(|| "(无主题)".to_string()),
+        from: parsed
+            .as_ref()
+            .map(|m| address_text(m.from()))
+            .unwrap_or_default(),
+        from_name: parsed
+            .as_ref()
+            .map(|m| first_name(m.from()))
+            .unwrap_or_default(),
+        date: parsed.as_ref().and_then(|m| m.date()).map(|d| format_date(&d)),
+        flags,
+        seen,
+        thread_id: parsed.as_ref().and_then(thread_root),
+        threaded: parsed.as_ref().is_some_and(has_thread_headers),
+        thread_index: parsed.as_ref().and_then(thread_index_of),
+    }
+}
+
+/// Exchange/Outlook 的 `Thread-Index`：前 22 个 base64 字符在同一会话内一致，
+/// 转发也继承该值。Coremail 侧没有这个头时返回 `None`。
+fn thread_index_of(parsed: &mail_parser::Message) -> Option<String> {
+    let header = parsed.headers().get("Thread-Index")?;
+    let text = header
+        .value()
+        .as_text()
+        .map(str::to_string)
+        .unwrap_or_else(|| String::from_utf8_lossy(header.raw_value()).to_string());
+    let value = text.trim();
+    // 用字符而不是字节切，避免头部被篡改成非 ASCII 时 panic。
+    let prefix: String = value.chars().take(22).collect();
+    if prefix.chars().count() < 22 {
+        return None;
+    }
+    Some(prefix.to_ascii_lowercase())
+}
+
+/// 是否带了能直接串会话的头（转发不一定带）。
+fn has_thread_headers(parsed: &mail_parser::Message) -> bool {
+    parsed
+        .references()
+        .is_some_and(|list| !list.is_empty())
+        || parsed
+            .in_reply_to()
+            .is_some_and(|list| !list.is_empty())
+}
+
+/// 把一次 FETCH 结果转成列表项；UID FETCH 的返回顺序是升序，这里反转成新邮件在前。
+fn collect_summaries(fetched: &[imap::types::Fetch], out: &mut Vec<MessageSummary>) {
+    for message in fetched.iter().rev() {
+        let uid = message.uid.unwrap_or(0);
+        let flags = flag_names(message.flags());
+        let seen = flags.iter().any(|f| f == "seen");
+        out.push(summary_from(uid, flags, message.header().unwrap_or(&[]), seen));
+    }
+}
+
+/// 会话根：优先 `References` 第一个，其次 `In-Reply-To`，最后自身 `Message-ID`。
+fn thread_root(parsed: &mail_parser::Message) -> Option<String> {
+    parsed
+        .references()
+        .and_then(|list| list.first())
+        .or_else(|| parsed.in_reply_to().and_then(|list| list.first()))
+        .or_else(|| parsed.message_id())
+        .map(normalize_message_id)
+}
+
+/// Message-ID 归一化：去尖括号、去空白、转小写，用来做分组键。
+fn normalize_message_id(value: &str) -> String {
+    value
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn wrapped_html(html: &str) -> String {
+    // 默认阻断远程图片与脚本；样式内联保留。sandbox 在 iframe 上再兜一层。
+    format!(
+        "<!doctype html><html><head><meta charset=\"utf-8\">\
+<meta http-equiv=\"Content-Security-Policy\" \
+content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline';\">\
+<base target=\"_blank\"></head>\
+<body style=\"margin:0;padding:12px;font:14px/1.6 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;color:#171717;\">{html}</body></html>"
+    )
+}
+
+// ---------------------------------------------------------------- 命令
+
+#[tauri::command]
+pub async fn mail_verify(
+    account: MailAccount,
+    password: Option<String>,
+) -> Result<VerifyResult, String> {
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        let mut session = connect_imap(&account, &password)?;
+        let names = session
+            .list(None, Some("*"))
+            .map_err(|e| format!("读取文件夹失败：{e}"))?;
+        let folders: Vec<MailFolder> = names
+            .iter()
+            .map(|name| MailFolder {
+                display: decode_utf7_imap(name.name().to_string()),
+                name: name.name().to_string(),
+                attributes: attributes(name),
+            })
+            .collect();
+        session.logout().ok();
+
+        let smtp_ok = match smtp_transport(&account, &password) {
+            Ok(transport) => transport.test_connection().unwrap_or(false),
+            Err(_) => false,
+        };
+        Ok(VerifyResult { folders, smtp_ok })
+    })
+    .await
+    .map_err(|e| format!("校验邮箱失败：{e}"))?
+}
+
+/// 从 IMAP 拉一页列表头（最新在前）。`offset` 按服务端序列号倒推。
+fn fetch_page(
+    session: &mut ImapSession,
+    mailbox: &str,
+    offset: u32,
+    limit: u32,
+) -> Result<(u32, MessagePage), String> {
+    let selected = session
+        .select(mailbox)
+        .map_err(|e| format!("打开文件夹失败：{e}"))?;
+    let uidvalidity = selected.uid_validity.unwrap_or(0);
+    let total = selected.exists;
+    if total == 0 || offset >= total {
+        return Ok((
+            uidvalidity,
+            MessagePage {
+                total,
+                items: Vec::new(),
+            },
+        ));
+    }
+    let end = total - offset; // 序列号从 1 开始，offset=0 时取最新
+    let start = end.saturating_sub(limit - 1).max(1);
+    let fetched = session
+        .fetch(format!("{start}:{end}"), "(UID FLAGS BODY.PEEK[HEADER])")
+        .map_err(|e| format!("读取邮件列表失败：{e}"))?;
+
+    let mut items = Vec::with_capacity(fetched.len());
+    for message in fetched.iter().rev() {
+        let uid = message.uid.unwrap_or(0);
+        let flags = flag_names(message.flags());
+        let seen = flags.iter().any(|f| f == "seen");
+        items.push(summary_from(uid, flags, message.header().unwrap_or(&[]), seen));
+    }
+    Ok((uidvalidity, MessagePage { total, items }))
+}
+
+#[tauri::command]
+pub async fn mail_list(
+    db: State<'_, MailDb>,
+    account: MailAccount,
+    password: Option<String>,
+    mailbox: String,
+    offset: u32,
+    limit: u32,
+) -> Result<MessagePage, String> {
+    let db = db.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    let limit = limit.clamp(1, 200);
+    spawn_blocking(move || {
+        let mut session = connect_imap(&account, &password)?;
+        let (uidvalidity, page) = fetch_page(&mut session, &mailbox, offset, limit)?;
+        session.logout().ok();
+
+        // UIDVALIDITY 变了说明服务端重建过邮箱，旧缓存全部作废。
+        if let Some((cached, _)) = db.sync_state(&account.email, &mailbox)? {
+            if cached != uidvalidity {
+                db.clear_mailbox(&account.email, &mailbox)?;
+            }
+        }
+        db.upsert_summaries(&account.email, &mailbox, uidvalidity, &page.items)?;
+        if let Some(max_uid) = page.items.iter().map(|item| item.uid).max() {
+            let last = db
+                .sync_state(&account.email, &mailbox)?
+                .map(|(_, uid)| uid)
+                .unwrap_or(0);
+            db.set_sync_state(&account.email, &mailbox, uidvalidity, last.max(max_uid))?;
+        }
+        Ok(page)
+    })
+    .await
+    .map_err(|e| format!("读取邮件列表失败：{e}"))?
+}
+
+/// 增量同步：只拉 `last_uid` 之后的新邮件并写缓存，不返回正文。
+#[tauri::command]
+pub async fn mail_sync(
+    db: State<'_, MailDb>,
+    account: MailAccount,
+    password: Option<String>,
+    mailbox: String,
+    limit: u32,
+) -> Result<SyncResult, String> {
+    let db = db.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    let limit = limit.clamp(1, 500);
+    spawn_blocking(move || {
+        let mut session = connect_imap(&account, &password)?;
+        let selected = session
+            .select(&mailbox)
+            .map_err(|e| format!("打开文件夹失败：{e}"))?;
+        let uidvalidity = selected.uid_validity.unwrap_or(0);
+        let exists = selected.exists;
+        if exists == 0 {
+            db.clear_mailbox(&account.email, &mailbox)?;
+            session.logout().ok();
+            return Ok(SyncResult {
+                added: 0,
+                uid_validity: uidvalidity,
+                total: 0,
+            });
+        }
+
+        let last_uid = match db.sync_state(&account.email, &mailbox)? {
+            Some((cached, uid)) if cached == uidvalidity => uid,
+            _ => {
+                db.clear_mailbox(&account.email, &mailbox)?;
+                0
+            }
+        };
+
+        let mut items = Vec::new();
+        if last_uid == 0 {
+            let end = exists;
+            let start = end.saturating_sub(limit - 1).max(1);
+            let fetched = session
+                .fetch(format!("{start}:{end}"), "(UID FLAGS BODY.PEEK[HEADER])")
+                .map_err(|e| format!("读取新邮件失败：{e}"))?;
+            for message in fetched.iter().rev() {
+                let uid = message.uid.unwrap_or(0);
+                let flags = flag_names(message.flags());
+                let seen = flags.iter().any(|f| f == "seen");
+                items.push(summary_from(uid, flags, message.header().unwrap_or(&[]), seen));
+            }
+        } else {
+            let found = session
+                .uid_search(format!("UID {}:*", last_uid.saturating_add(1)))
+                .map_err(|e| format!("查询新邮件失败：{e}"))?;
+            let mut fresh: Vec<u32> = found.into_iter().filter(|uid| *uid > last_uid).collect();
+            fresh.sort_unstable();
+            if fresh.len() > limit as usize {
+                fresh = fresh[fresh.len() - limit as usize..].to_vec();
+            }
+            if !fresh.is_empty() {
+                let spec = fresh
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let fetched = session
+                    .uid_fetch(spec, "(UID FLAGS BODY.PEEK[HEADER])")
+                    .map_err(|e| format!("读取新邮件失败：{e}"))?;
+                for message in fetched.iter().rev() {
+                    let uid = message.uid.unwrap_or(0);
+                    let flags = flag_names(message.flags());
+                    let seen = flags.iter().any(|f| f == "seen");
+                    items.push(summary_from(uid, flags, message.header().unwrap_or(&[]), seen));
+                }
+            }
+        }
+        let added = items.len() as u32;
+
+        // 回填旧缓存缺失的会话根（thread_id/threaded 是后加的字段）。
+        // 循环取空会话根的行，直到没有新行或达到上限，避免一次同步卡太久。
+        let mut attempted: std::collections::HashSet<u32> =
+            items.iter().map(|item| item.uid).collect();
+        for _ in 0..10 {
+            let stale: Vec<u32> = db
+                .stale_thread_uids(&account.email, &mailbox, 300)?
+                .into_iter()
+                .filter(|uid| !attempted.contains(uid))
+                .collect();
+            if stale.is_empty() {
+                break;
+            }
+            attempted.extend(stale.iter().copied());
+            let spec = stale
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut batch = Vec::new();
+            match session.uid_fetch(&spec, "(UID FLAGS BODY.PEEK[HEADER])") {
+                Ok(fetched) => collect_summaries(&fetched, &mut batch),
+                Err(_) => {
+                    // 整批失败常见于某封已被服务端删除；退化为逐封重试，
+                    // 仍取不到的直接用 uid 占位，避免这一批每轮都失败。
+                    for uid in &stale {
+                        match session.uid_fetch(uid.to_string(), "(UID FLAGS BODY.PEEK[HEADER])") {
+                            Ok(fetched) => collect_summaries(&fetched, &mut batch),
+                            Err(_) => db.mark_thread_placeholder(&account.email, &mailbox, *uid)?,
+                        }
+                    }
+                }
+            }
+            if batch.is_empty() {
+                break;
+            }
+            // 立即落库，下一轮 stale 查询才能看到已补的行。
+            db.upsert_summaries(&account.email, &mailbox, uidvalidity, &batch)?;
+            items.extend(batch);
+        }
+        session.logout().ok();
+
+        db.upsert_summaries(&account.email, &mailbox, uidvalidity, &items)?;
+        let max_uid = items
+            .iter()
+            .map(|item| item.uid)
+            .max()
+            .unwrap_or(last_uid)
+            .max(last_uid);
+        db.set_sync_state(&account.email, &mailbox, uidvalidity, max_uid)?;
+        let total = db.total(&account.email, &mailbox)?;
+        Ok(SyncResult {
+            added,
+            uid_validity: uidvalidity,
+            total,
+        })
+    })
+    .await
+    .map_err(|e| format!("同步邮件失败：{e}"))?
+}
+
+/// 打开邮件时把服务端旗标置为已读（本地缓存同步更新）。
+#[tauri::command]
+pub async fn mail_mark_seen(
+    db: State<'_, MailDb>,
+    account: MailAccount,
+    password: Option<String>,
+    mailbox: String,
+    uid: u32,
+) -> Result<(), String> {
+    let db = db.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        apply_seen(&account, &password, &mailbox, uid, true)?;
+        db.mark_seen(&account.email, &mailbox, uid, true)
+    })
+    .await
+    .map_err(|e| format!("标记已读失败：{e}"))?
+}
+
+/// 标记已读 / 未读。
+#[tauri::command]
+pub async fn mail_set_seen(
+    db: State<'_, MailDb>,
+    account: MailAccount,
+    password: Option<String>,
+    mailbox: String,
+    uid: u32,
+    seen: bool,
+) -> Result<(), String> {
+    let db = db.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        apply_seen(&account, &password, &mailbox, uid, seen)?;
+        db.mark_seen(&account.email, &mailbox, uid, seen)
+    })
+    .await
+    .map_err(|e| format!("更新已读状态失败：{e}"))?
+}
+
+fn apply_seen(
+    account: &MailAccount,
+    password: &str,
+    mailbox: &str,
+    uid: u32,
+    seen: bool,
+) -> Result<(), String> {
+    let mut session = connect_imap(account, password)?;
+    session
+        .select(mailbox)
+        .map_err(|e| format!("打开文件夹失败：{e}"))?;
+    let flags = if seen { "+FLAGS (\\Seen)" } else { "-FLAGS (\\Seen)" };
+    session
+        .uid_store(uid.to_string(), flags)
+        .map_err(|e| format!("{}失败：{e}", if seen { "标记已读" } else { "标记未读" }))?;
+    session.logout().ok();
+    Ok(())
+}
+
+/// 把邮件移动到另一个文件夹。
+///
+/// 优先用 RFC 6851 `UID MOVE`（单条原子操作）；只有服务端明确回 `BAD`
+/// （不认识 MOVE）时才退化成 COPY + `\Deleted` + `UID EXPUNGE`。
+/// `NO` 或网络错误不重试，避免结果未知时复制出第二封。
+#[tauri::command]
+pub async fn mail_move(
+    db: State<'_, MailDb>,
+    account: MailAccount,
+    password: Option<String>,
+    mailbox: String,
+    uid: u32,
+    target: String,
+) -> Result<(), String> {
+    let db = db.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        if mailbox == target {
+            return Ok(());
+        }
+        let mut session = connect_imap(&account, &password)?;
+        session
+            .select(&mailbox)
+            .map_err(|e| format!("打开文件夹失败：{e}"))?;
+        move_remote(&mut session, uid, &target)?;
+        session.logout().ok();
+        db.remove_messages(&account.email, &mailbox, &[uid])
+    })
+    .await
+    .map_err(|e| format!("移动邮件失败：{e}"))?
+}
+
+fn move_remote(session: &mut ImapSession, uid: u32, target: &str) -> Result<(), String> {
+    let supports_move = session
+        .capabilities()
+        .map(|caps| caps.has_str("MOVE"))
+        .unwrap_or(false);
+    if supports_move {
+        match session.uid_mv(uid.to_string(), target) {
+            Ok(()) => return Ok(()),
+            Err(imap::Error::Bad(_)) => {
+                // 广告了 MOVE 却不认：继续走 COPY 降级。
+            }
+            Err(e) => return Err(format!("移动邮件失败：{e}")),
+        }
+    }
+    copy_then_delete(session, uid, target)
+}
+
+/// 不支持 MOVE 时的降级：COPY 到目标，再只清理这一封。
+///
+/// 注意：COPY 成功后若清理失败，源邮件会保留、目标多一份，调用方会报错；
+/// 不做自动重试，避免结果未知时再复制一次。
+fn copy_then_delete(session: &mut ImapSession, uid: u32, target: &str) -> Result<(), String> {
+    session
+        .uid_copy(uid.to_string(), target)
+        .map_err(|e| format!("复制到目标文件夹失败：{e}"))?;
+    session
+        .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
+        .map_err(|e| format!("标记删除失败：{e}"))?;
+    session
+        .uid_expunge(uid.to_string())
+        .or_else(|_| session.expunge())
+        .map(|_| ())
+        .map_err(|e| format!("清理源邮件失败：{e}"))
+}
+
+/// 删除邮件：有「已删除」文件夹就移进去，否则原地打 `\Deleted` 并清理。
+#[tauri::command]
+pub async fn mail_delete(
+    db: State<'_, MailDb>,
+    account: MailAccount,
+    password: Option<String>,
+    mailbox: String,
+    uid: u32,
+) -> Result<(), String> {
+    let db = db.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        let mut session = connect_imap(&account, &password)?;
+        session
+            .select(&mailbox)
+            .map_err(|e| format!("打开文件夹失败：{e}"))?;
+        match trash_mailbox(&mut session).filter(|trash| *trash != mailbox) {
+            Some(trash) => move_remote(&mut session, uid, &trash)?,
+            None => {
+                session
+                    .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
+                    .map_err(|e| format!("标记删除失败：{e}"))?;
+                // UID EXPUNGE 只清理这一封；不支持时退回全文件夹 EXPUNGE。
+                session
+                    .uid_expunge(uid.to_string())
+                    .or_else(|_| session.expunge())
+                    .map(|_| ())
+                    .map_err(|e| format!("清理已删除邮件失败：{e}"))?;
+            }
+        }
+        session.logout().ok();
+        db.remove_messages(&account.email, &mailbox, &[uid])
+    })
+    .await
+    .map_err(|e| format!("删除邮件失败：{e}"))?
+}
+
+/// 找「已删除」文件夹：优先特殊用途 `\Trash`，再按常见名称匹配。
+fn trash_mailbox(session: &mut ImapSession) -> Option<String> {
+    let names = session.list(None, Some("*")).ok()?;
+    for name in &names {
+        let is_trash = name.attributes().iter().any(|attribute| {
+            matches!(attribute, imap::types::NameAttribute::Custom(value)
+                if value.eq_ignore_ascii_case("\\Trash"))
+        });
+        if is_trash {
+            return Some(name.name().to_string());
+        }
+    }
+    names
+        .iter()
+        .find(|name| {
+            let display = decode_utf7_imap(name.name().to_string()).to_lowercase();
+            matches!(
+                display.as_str(),
+                "trash" | "deleted messages" | "deleted items" | "已删除" | "已删除邮件"
+            )
+        })
+        .map(|name| name.name().to_string())
+}
+
+#[tauri::command]
+pub async fn mail_body(
+    db: State<'_, MailDb>,
+    account: MailAccount,
+    password: Option<String>,
+    mailbox: String,
+    uid: u32,
+) -> Result<MailBody, String> {
+    let db = db.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        let mut session = connect_imap(&account, &password)?;
+        session
+            .select(&mailbox)
+            .map_err(|e| format!("打开文件夹失败：{e}"))?;
+        let messages = session
+            .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
+            .map_err(|e| format!("读取邮件失败：{e}"))?;
+        let raw = messages
+            .iter()
+            .find_map(|message| message.body())
+            .ok_or_else(|| "邮件正文不存在或已被删除".to_string())?;
+        if raw.len() > MAX_BODY_BYTES {
+            session.logout().ok();
+            return Err(format!(
+                "邮件过大（{:.1} MB），首期暂不支持在客户端内打开",
+                raw.len() as f64 / 1024.0 / 1024.0
+            ));
+        }
+        let parsed =
+            mail_parser::MessageParser::default().parse(raw).ok_or_else(|| "邮件解析失败".to_string())?;
+        session.logout().ok();
+
+        let to = parsed
+            .to()
+            .map(|list| {
+                list.mailboxes()
+                    .filter_map(|mailbox| mailbox.address().map(str::to_string))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let cc = parsed
+            .cc()
+            .map(|list| {
+                list.mailboxes()
+                    .filter_map(|mailbox| mailbox.address().map(str::to_string))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+
+        let body = MailBody {
+            uid,
+            subject: ok_or_empty(parsed.subject()),
+            from: address_text(parsed.from()),
+            from_name: first_name(parsed.from()),
+            to,
+            cc,
+            date: parsed.date().map(|d| format_date(&d)),
+            text: parsed.body_text(0).map(|s| s.to_string()),
+            html: parsed.body_html(0).map(|s| wrapped_html(&s)),
+            attachments: attachments_of(&parsed),
+            message_id: parsed.message_id().map(str::to_string),
+            references: parsed
+                .references()
+                .map(|list| list.iter().map(str::to_string).collect())
+                .unwrap_or_default(),
+        };
+        db.save_body(&account.email, &mailbox, &body)?;
+        Ok(body)
+    })
+    .await
+    .map_err(|e| format!("读取邮件失败：{e}"))?
+}
+
+/// 保存附件到指定路径。索引与 `MailBody.attachments[].index` 一致。
+#[tauri::command]
+pub async fn mail_attachment_save(
+    account: MailAccount,
+    password: Option<String>,
+    mailbox: String,
+    uid: u32,
+    index: usize,
+    path: String,
+) -> Result<u64, String> {
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        let mut session = connect_imap(&account, &password)?;
+        session
+            .select(&mailbox)
+            .map_err(|e| format!("打开文件夹失败：{e}"))?;
+        let messages = session
+            .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
+            .map_err(|e| format!("读取邮件失败：{e}"))?;
+        let raw = messages
+            .iter()
+            .find_map(|message| message.body())
+            .ok_or_else(|| "邮件正文不存在或已被删除".to_string())?;
+        if raw.len() > MAX_ATTACHMENT_MESSAGE_BYTES {
+            session.logout().ok();
+            return Err(format!(
+                "邮件过大（{:.1} MB），暂不支持保存其中的附件",
+                raw.len() as f64 / 1024.0 / 1024.0
+            ));
+        }
+        let parsed =
+            mail_parser::MessageParser::default().parse(raw).ok_or_else(|| "邮件解析失败".to_string())?;
+        session.logout().ok();
+
+        let part = parsed
+            .attachments()
+            .nth(index)
+            .ok_or_else(|| "附件不存在或已被删除".to_string())?;
+        let bytes = part.decoded();
+        let target = std::path::PathBuf::from(&path);
+        if let Some(dir) = target.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
+        }
+        std::fs::write(&target, bytes.as_ref()).map_err(|e| format!("写入附件失败：{e}"))?;
+        Ok(bytes.len() as u64)
+    })
+    .await
+    .map_err(|e| format!("保存附件失败：{e}"))?
+}
+
+fn attachments_of(parsed: &mail_parser::Message) -> Vec<MailAttachment> {
+    parsed
+        .attachments()
+        .enumerate()
+        .map(|(index, part)| {
+            let mime = part
+                .content_type()
+                .map(|ct| match ct.subtype() {
+                    Some(subtype) => format!("{}/{}", ct.ctype(), subtype),
+                    None => ct.ctype().to_string(),
+                })
+                .unwrap_or_else(|| "application/octet-stream".to_string());
+            MailAttachment {
+                index,
+                name: part
+                    .attachment_name()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("附件")
+                    .to_string(),
+                mime,
+                size: part.decoded_len() as u64,
+                inline: part.is_inline(),
+            }
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn mail_send(request: SendRequest) -> Result<(), String> {
+    if request.to.is_empty() {
+        return Err("收件人不能为空".into());
+    }
+    let password = resolve_password(&request.account.email, request.password.clone())?;
+    spawn_blocking(move || {
+        let email = build_message(&request)?;
+        let transport = smtp_transport(&request.account, &password)?;
+        transport.send(&email).map(|_| ()).map_err(|e| {
+            // 结果未知（4xx/超时/连接中断）时明确提示先查「已发送」，
+            // 避免用户以为没发出去又点一次造成重复投递。
+            if e.is_permanent() {
+                format!("服务器拒绝发送：{e}")
+            } else if e.is_transient() || e.is_timeout() || e.is_transport_shutdown() {
+                format!("发送结果未知：{e}；可能已发出，请先到「已发送」确认再决定是否重发")
+            } else {
+                format!("发送失败：{e}")
+            }
+        })
+    })
+    .await
+    .map_err(|e| format!("发送邮件失败：{e}"))?
+}
+
+/// 组装完整邮件（头 + 正文 + 附件），与 SMTP 连接解耦，便于单测会话头。
+fn build_message(request: &SendRequest) -> Result<Message, String> {
+    let from: Mailbox = request
+        .account
+        .email
+        .parse()
+        .map_err(|e| format!("发件地址无效：{e}"))?;
+    let mut builder = Message::builder().from(from).subject(&request.subject);
+    for address in &request.to {
+        builder = builder.to(address
+            .parse::<Mailbox>()
+            .map_err(|e| format!("收件地址无效（{address}）：{e}"))?);
+    }
+    for address in &request.cc {
+        builder = builder.cc(address
+            .parse::<Mailbox>()
+            .map_err(|e| format!("抄送地址无效（{address}）：{e}"))?);
+    }
+    if let Some(message_id) = request.in_reply_to.clone() {
+        if !message_id.trim().is_empty() {
+            builder = builder.in_reply_to(message_id);
+        }
+    }
+    if !request.references.is_empty() {
+        // References 是空格分隔的 `<id>` 列表，一次写进同一个头。
+        builder = builder.references(request.references.join(" "));
+    }
+    if request.attachments.is_empty() {
+        // 必须显式给 text/plain; charset=utf-8：`builder.body(String)` 只写
+        // Content-Transfer-Encoding，不写 Content-Type，接收端会按 us-ascii 解码而乱码。
+        return builder
+            .singlepart(SinglePart::plain(request.body.clone()))
+            .map_err(|e| format!("构造邮件失败：{e}"));
+    }
+    let mut multipart = MultiPart::mixed().singlepart(SinglePart::plain(request.body.clone()));
+    for path in &request.attachments {
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map(|value| value.to_string_lossy().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| format!("附件文件名无效：{path}"))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("读取附件失败（{name}）：{e}"))?;
+        let mime = guess_mime(&name)
+            .parse::<ContentType>()
+            .unwrap_or(ContentType::parse("application/octet-stream").expect("常量 MIME"));
+        multipart = multipart.singlepart(Attachment::new(name).body(bytes, mime));
+    }
+    builder
+        .multipart(multipart)
+        .map_err(|e| format!("构造邮件失败：{e}"))
+}
+
+/// 只按扩展名猜常见类型；猜不到用 `application/octet-stream`，交给客户端按文件名处理。
+fn guess_mime(name: &str) -> &'static str {
+    let ext = std::path::Path::new(name)
+        .extension()
+        .map(|value| value.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "txt" | "log" | "csv" => "text/plain; charset=utf-8",
+        "htm" | "html" => "text/html; charset=utf-8",
+        "pdf" => "application/pdf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "zip" => "application/zip",
+        "rar" => "application/vnd.rar",
+        "7z" => "application/x-7z-compressed",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "webp" => "image/webp",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        "ics" => "text/calendar; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn date_is_iso8601() {
+        let date = DateTime {
+            year: 2026,
+            month: 11,
+            day: 30,
+            hour: 16,
+            minute: 5,
+            second: 9,
+            tz_before_gmt: false,
+            tz_hour: 8,
+            tz_minute: 0,
+        };
+        assert_eq!(format_date(&date), "2026-11-30T16:05:09+08:00");
+    }
+
+    #[test]
+    fn html_wrapper_blocks_remote_content() {
+        let html = wrapped_html("<p>hi</p>");
+        assert!(html.contains("default-src 'none'"));
+        assert!(html.contains("img-src data:"));
+        assert!(html.contains("<p>hi</p>"));
+    }
+
+    #[test]
+    fn reply_headers_are_written() {
+        let request = SendRequest {
+            account: MailAccount {
+                email: "me@example.com".into(),
+                username: "me@example.com".into(),
+                host: "mail.example.com".into(),
+                imap_port: 993,
+                smtp_port: 465,
+            },
+            password: None,
+            to: vec!["you@example.com".into()],
+            cc: vec![],
+            subject: "Re: 测试".into(),
+            body: "hi".into(),
+            in_reply_to: Some("<parent@example.com>".into()),
+            references: vec!["<root@example.com>".into(), "<parent@example.com>".into()],
+            attachments: vec![],
+        };
+        let message = build_message(&request).unwrap();
+        let raw = String::from_utf8_lossy(&message.formatted()).to_string();
+        assert!(raw.contains("In-Reply-To: <parent@example.com>"), "{raw}");
+        assert!(
+            raw.contains("References: <root@example.com> <parent@example.com>"),
+            "{raw}"
+        );
+    }
+
+    #[test]
+    fn plain_body_declares_utf8_charset() {
+        let request = SendRequest {
+            account: MailAccount {
+                email: "me@example.com".into(),
+                username: "me@example.com".into(),
+                host: "mail.example.com".into(),
+                imap_port: 993,
+                smtp_port: 465,
+            },
+            password: None,
+            to: vec!["you@example.com".into()],
+            cc: vec![],
+            subject: "Re: 测试".into(),
+            body: "在 2026-11-30 写道：\n> QQQ".into(),
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+        };
+        let message = build_message(&request).unwrap();
+        let raw = String::from_utf8_lossy(&message.formatted()).to_string();
+        assert!(
+            raw.to_ascii_lowercase()
+                .contains("content-type: text/plain; charset=utf-8"),
+            "{raw}"
+        );
+        assert!(!raw.contains("Content-Type: text/plain\r\n"), "{raw}");
+    }
+
+    #[test]
+    fn normalizes_message_ids_for_grouping() {
+        assert_eq!(normalize_message_id(" <ABC@Example.COM> "), "abc@example.com");
+    }
+
+    #[test]
+    fn thread_root_prefers_references_then_in_reply_to() {
+        let raw = b"References: <b@x>\r\nMessage-ID: <c@x>\r\n\r\n";
+        let parsed = mail_parser::MessageParser::default().parse(&raw[..]).unwrap();
+        assert_eq!(thread_root(&parsed).as_deref(), Some("b@x"));
+
+        let raw = b"In-Reply-To: <a@x>\r\nMessage-ID: <c@x>\r\n\r\n";
+        let parsed = mail_parser::MessageParser::default().parse(&raw[..]).unwrap();
+        assert_eq!(thread_root(&parsed).as_deref(), Some("a@x"));
+
+        let raw = b"Message-ID: <solo@x>\r\n\r\n";
+        let parsed = mail_parser::MessageParser::default().parse(&raw[..]).unwrap();
+        assert_eq!(thread_root(&parsed).as_deref(), Some("solo@x"));
+    }
+
+    #[test]
+    fn thread_index_uses_first_22_chars() {
+        let raw = b"Thread-Index: Adv0hbkflmh4trpgto2npeAAAAdg==\r\n\r\n";
+        let parsed = mail_parser::MessageParser::default().parse(&raw[..]).unwrap();
+        assert_eq!(thread_index_of(&parsed).as_deref(), Some("adv0hbkflmh4trpgto2npe"));
+
+        let raw = b"Thread-Index: short\r\n\r\n";
+        let parsed = mail_parser::MessageParser::default().parse(&raw[..]).unwrap();
+        assert_eq!(thread_index_of(&parsed), None);
+    }
+
+    #[test]
+    fn guesses_mime_from_extension() {
+        assert_eq!(guess_mime("报表.xlsx"), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+        assert_eq!(guess_mime("photo.JPG"), "image/jpeg");
+        assert_eq!(guess_mime("日程.ics"), "text/calendar; charset=utf-8");
+        assert_eq!(guess_mime("unknown.bin"), "application/octet-stream");
+    }
+
+    /// 真实服务器上的移动/删除演练：只在临时文件夹里操作，不动真实邮件。
+    ///
+    /// Coremail 不支持 `MOVE`（CAPABILITY 里没有），所以这里验证的是 COPY +
+    /// `\Deleted` + `UID EXPUNGE` 降级路径；另外该服务器在同一会话里 EXPUNGE 后
+    /// 用 UID SEARCH 仍能看到刚删的邮件，必须重连才能确认，测试据此分阶段校验。
+    ///
+    /// 默认忽略；手动跑：
+    /// `CM_USER=you@example.com CM_PASSWORD=... cargo test --lib live_move_delete -- --ignored --nocapture`
+    #[test]
+    #[ignore = "需要真实 IMAP 账号与网络（CM_USER / CM_PASSWORD）"]
+    fn live_move_delete_in_temp_mailbox() {
+        let Ok(user) = std::env::var("CM_USER") else {
+            eprintln!("skip: CM_USER 未设置");
+            return;
+        };
+        let Ok(password) = std::env::var("CM_PASSWORD") else {
+            eprintln!("skip: CM_PASSWORD 未设置");
+            return;
+        };
+        let account = MailAccount {
+            email: user.clone(),
+            username: user,
+            host: "mail.yuexiu-finance.com".into(),
+            imap_port: 993,
+            smtp_port: 465,
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let source = format!("YX-Test-A-{stamp}");
+        let target = format!("YX-Test-B-{stamp}");
+
+        struct Cleanup {
+            account: MailAccount,
+            password: String,
+            folders: Vec<String>,
+        }
+        impl Cleanup {
+            fn wipe(&self) {
+                let Ok(mut session) = connect_imap(&self.account, &self.password) else {
+                    return;
+                };
+                for folder in &self.folders {
+                    if session.select(folder).is_ok() {
+                        if let Ok(uids) = session.uid_search("ALL") {
+                            if !uids.is_empty() {
+                                let set = uids
+                                    .iter()
+                                    .map(u32::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                let _ = session.uid_store(&set, "+FLAGS (\\Deleted)");
+                                let _ = session.uid_expunge(&set);
+                            }
+                        }
+                    }
+                }
+                session.logout().ok();
+                // 同一会话里 EXPUNGE 的可见性有延迟，重连后再删文件夹。
+                let Ok(mut session) = connect_imap(&self.account, &self.password) else {
+                    return;
+                };
+                let _ = session.select("INBOX");
+                for folder in &self.folders {
+                    let _ = session.delete(folder);
+                }
+                session.logout().ok();
+            }
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                self.wipe();
+            }
+        }
+        let _cleanup = Cleanup {
+            account: account.clone(),
+            password: password.clone(),
+            folders: vec![source.clone(), target.clone()],
+        };
+
+        // 阶段 1：复制一封 INBOX 邮件到临时文件夹，再移动到另一个临时文件夹。
+        let mut session = connect_imap(&account, &password).unwrap();
+        let capabilities = session.capabilities().unwrap();
+        assert!(!capabilities.has_str("MOVE"), "该用例按无 MOVE 的降级路径设计");
+        assert_eq!(
+            trash_mailbox(&mut session).as_deref(),
+            Some("Trash"),
+            "应能识别 \\Trash 特殊文件夹"
+        );
+        session.create(&source).unwrap();
+        session.create(&target).unwrap();
+        session.select("INBOX").unwrap();
+        let inbox = session.uid_search("ALL").unwrap();
+        let uid = *inbox.iter().max().expect("INBOX 为空，无法演练");
+        session.uid_copy(uid.to_string(), &source).unwrap();
+        session.select(&source).unwrap();
+        let copied = session.uid_search("ALL").unwrap();
+        let moved_uid = *copied.iter().next().expect("临时文件夹没有复制成功");
+        // 标记已读再标记未读，验证 mail_set_seen 两条分支。
+        apply_seen(&account, &password, &source, moved_uid, true).unwrap();
+        apply_seen(&account, &password, &source, moved_uid, false).unwrap();
+        move_remote(&mut session, moved_uid, &target).unwrap();
+        session.logout().ok();
+
+        // 阶段 2：新会话确认源已清空、目标有一封，并永久删除它。
+        let mut verify = connect_imap(&account, &password).unwrap();
+        verify.select(&source).unwrap();
+        assert!(
+            verify.uid_search("ALL").unwrap().is_empty(),
+            "源文件夹应已清空"
+        );
+        // Coremail 对刚 COPY 过的文件夹 SELECT EXISTS 会报 0，但 UID SEARCH 正常，
+        // 所以这里用 UID SEARCH 校验。
+        verify.select(&target).unwrap();
+        let arrived = verify.uid_search("ALL").unwrap();
+        assert_eq!(arrived.len(), 1, "目标文件夹应有一封");
+        let arrived_uid = *arrived.iter().next().unwrap();
+        let flags = verify
+            .uid_fetch(arrived_uid.to_string(), "(FLAGS)")
+            .unwrap();
+        assert!(
+            !flags
+                .iter()
+                .flat_map(|fetch| fetch.flags().iter())
+                .any(|flag| matches!(flag, imap::types::Flag::Seen)),
+            "标记未读应随移动保留"
+        );
+        verify
+            .uid_store(arrived_uid.to_string(), "+FLAGS (\\Deleted)")
+            .unwrap();
+        verify.uid_expunge(arrived_uid.to_string()).unwrap();
+        verify.logout().ok();
+
+        // 阶段 3：新会话确认永久删除已生效，并清理临时文件夹。
+        let mut confirm = connect_imap(&account, &password).unwrap();
+        confirm.select(&target).unwrap();
+        assert!(
+            confirm.uid_search("ALL").unwrap().is_empty(),
+            "删除后文件夹应为空"
+        );
+        confirm.select("INBOX").unwrap();
+        confirm.delete(&source).unwrap();
+        confirm.delete(&target).unwrap();
+        confirm.logout().ok();
+    }
+}

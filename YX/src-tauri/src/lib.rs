@@ -13,6 +13,8 @@ mod db;
 mod component;
 mod app_window;
 mod im_store;
+mod mail;
+mod mail_store;
 use tauri::{menu::{Menu, MenuItem}, Manager, tray::{TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState}};
 
 #[tauri::command]
@@ -240,6 +242,7 @@ pub fn run() {
             let download_dir = store_download::download_dir(app.handle(), &db);
             store_download::cleanup_stale(&download_dir);
             app.manage(db);
+            app.manage(mail_store::MailDb::open(app.handle())?);
             app.manage(component::InstallState::default());
             app.manage(store_upload::UploadSpool::default());
             app.manage(store_download::Downloads::default());
@@ -299,6 +302,26 @@ pub fn run() {
             im_store::im_state_delete,
             im_store::im_state_clear,
             im_store::im_state_trim,
+            mail::mail_verify,
+            mail::mail_list,
+            mail::mail_sync,
+            mail::mail_mark_seen,
+            mail::mail_set_seen,
+            mail::mail_move,
+            mail::mail_delete,
+            mail::mail_body,
+            mail::mail_attachment_save,
+            mail_store::mail_cached_page,
+            mail_store::mail_thread,
+            mail_store::mail_cached_body,
+            mail_store::mail_unread,
+            mail_store::mail_drafts,
+            mail_store::mail_draft_save,
+            mail_store::mail_draft_delete,
+            mail::mail_send,
+            mail::mail_save_password,
+            mail::mail_password_saved,
+            mail::mail_clear_password,
             zt_sdk_status,
             zt_sdk_login,
             zt_sdk_logout,

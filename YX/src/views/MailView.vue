@@ -1,0 +1,1347 @@
+<template>
+  <div class="mail-layout">
+    <SideNav active="mail" />
+
+    <!-- 文件夹 -->
+    <aside class="folder-panel">
+      <div class="panel-header" data-tauri-drag-region="deep">
+        <h3>邮件</h3>
+        <button class="icon-btn" title="写信" :disabled="!folders.length" @click="openCompose">✎</button>
+      </div>
+      <ul class="folder-list">
+        <li
+          v-for="folder in folders"
+          :key="folder.name"
+          :class="{ active: folder.name === mailbox }"
+          @click="openFolder(folder.name)"
+        >
+          <span class="folder-name">{{ folder.display }}</span>
+          <span v-if="unreadOf(folder.name)" class="folder-badge">{{ unreadOf(folder.name) }}</span>
+        </li>
+        <li v-if="!folders.length" class="empty">尚未连接</li>
+      </ul>
+      <div v-if="drafts.length" class="draft-section">
+        <div class="draft-head">
+          <span>草稿</span>
+          <span class="draft-count">{{ drafts.length }}</span>
+        </div>
+        <ul class="draft-list">
+          <li v-for="draft in drafts" :key="draft.id" @click="openDraft(draft)">
+            <span class="draft-subject">{{ draft.subject || '(无主题)' }}</span>
+            <button class="draft-remove" title="删除草稿" @click.stop="removeDraft(draft.id)">✕</button>
+          </li>
+        </ul>
+      </div>
+      <div class="folder-footer">
+        <span class="account" :title="account?.email">{{ account?.email || '未配置账号' }}</span>
+        <button class="link" @click="openSetup()">设置</button>
+      </div>
+    </aside>
+
+    <main class="mail-main">
+      <header class="mail-header" data-tauri-drag-region="deep">
+        <template v-if="selected">
+          <button class="back" @click="selected = null">‹ 列表</button>
+          <h4>{{ selected.subject || '(无主题)' }}</h4>
+        </template>
+        <template v-else>
+          <h4>{{ currentFolderLabel }}</h4>
+          <span class="count">{{ total }} 封</span>
+          <span class="spacer"></span>
+          <button class="ghost" :disabled="loading || !mailbox" @click="reload">刷新</button>
+        </template>
+      </header>
+
+      <p v-if="error" class="banner error">{{ error }}</p>
+      <p v-else-if="offline" class="banner offline">离线：显示本地缓存，恢复网络后自动刷新</p>
+      <p v-else-if="notice" class="banner notice">{{ notice }}</p>
+
+      <!-- 列表 -->
+      <div v-if="!selected" class="list-wrap">
+        <ul class="msg-list">
+          <li v-for="group in conversations" :key="group.key" class="thread">
+            <div
+              class="msg-row"
+              :class="{ unread: groupHasUnread(group) }"
+              @click="group.items.length > 1 ? toggleThread(group.key) : openMessage(group.items[0])"
+            >
+              <span class="dot" aria-hidden="true"></span>
+              <div class="msg-main">
+                <div class="row">
+                  <span class="from">{{ latestOf(group).fromName || latestOf(group).from }}</span>
+                  <span class="date">{{ shortDate(latestOf(group).date) }}</span>
+                </div>
+                <div class="subject">
+                  {{ latestOf(group).subject }}
+                  <span v-if="group.items.length > 1" class="thread-count">{{ group.items.length }}</span>
+                </div>
+              </div>
+              <span v-if="group.items.length > 1" class="chevron" :class="{ open: isExpanded(group.key) }">›</span>
+            </div>
+            <ul v-if="group.items.length > 1 && isExpanded(group.key)" class="thread-items">
+              <li
+                v-for="item in group.items"
+                :key="itemKeyOf(item)"
+                :class="{ unread: !item.seen }"
+                @click="openMessage(item)"
+              >
+                <span class="dot" aria-hidden="true"></span>
+                <div class="msg-main">
+                  <div class="row">
+                    <span class="from">{{ item.fromName || item.from }}</span>
+                    <span class="date">{{ shortDate(item.date) }}</span>
+                  </div>
+                  <div class="subject">
+                    {{ item.subject }}
+                    <span v-if="item.mailbox && item.mailbox !== mailbox" class="thread-mailbox">
+                      {{ folderLabel(item.mailbox) }}
+                    </span>
+                  </div>
+                </div>
+              </li>
+            </ul>
+          </li>
+        </ul>
+        <p v-if="!messages.length && !loading" class="empty">这里还没有邮件</p>
+        <p v-if="loading" class="empty">加载中…</p>
+        <button
+          v-if="messages.length < total"
+          class="more"
+          :disabled="loading"
+          @click="loadMore"
+        >
+          加载更多
+        </button>
+      </div>
+
+      <!-- 正文 -->
+      <article v-else class="reader">
+        <div class="reader-meta">
+          <strong>{{ selected.fromName || selected.from }}</strong>
+          <span class="muted">{{ selected.date ? friendlyDate(selected.date) : '' }}</span>
+          <span v-if="selected.to" class="muted">收件人：{{ selected.to }}</span>
+          <span v-if="selected.cc" class="muted">抄送：{{ selected.cc }}</span>
+          <button class="ghost" @click="forwardOf(selected)">转发</button>
+          <button class="ghost reply" @click="replyTo(selected)">回复</button>
+        </div>
+        <div class="reader-actions">
+          <button class="ghost" :disabled="operating" @click="toggleSelectedSeen">
+            {{ selectedSeen ? '标记未读' : '标记已读' }}
+          </button>
+          <select v-model="moveTarget" class="move-select" :disabled="operating">
+            <option value="" disabled>移动到…</option>
+            <option v-for="folder in moveTargets" :key="folder.name" :value="folder.name">
+              {{ folder.display }}
+            </option>
+          </select>
+          <button class="ghost" :disabled="operating || !moveTarget" @click="moveSelected">移动</button>
+          <button class="ghost danger" :disabled="operating" @click="deleteSelected">
+            {{ deleteArmed ? '确认删除' : '删除' }}
+          </button>
+        </div>
+        <div v-if="selected.attachments.length" class="attach-bar">
+          <button
+            v-for="attachment in selected.attachments"
+            :key="attachment.index"
+            class="attach-chip"
+            :title="`${attachment.mime} · ${formatSize(attachment.size)}`"
+            @click="saveAttachment(attachment)"
+          >
+            <span class="attach-name">{{ attachment.name }}</span>
+            <span class="attach-size">{{ formatSize(attachment.size) }}</span>
+          </button>
+        </div>
+        <iframe
+          v-if="selected.html"
+          class="mail-html"
+          sandbox=""
+          referrerpolicy="no-referrer"
+          :srcdoc="selected.html"
+        ></iframe>
+        <pre v-else class="mail-text">{{ selected.text || '（无正文）' }}</pre>
+      </article>
+    </main>
+
+    <!-- 账号设置 -->
+    <div v-if="setup.open" class="modal-backdrop" @click.self="setup.open = false">
+      <form class="modal" @submit.prevent="submitSetup">
+        <h3>邮箱账号</h3>
+        <p class="hint">
+          邮箱与云上越秀共用同一套账号密码，登录云上越秀后自动同步，无需单独填写密码。
+        </p>
+        <label>
+          邮箱
+          <input v-model.trim="setup.email" type="email" required placeholder="you@yuexiu-finance.com" />
+        </label>
+        <details class="advanced">
+          <summary>服务器设置</summary>
+          <div class="grid-2">
+            <label>
+              服务器
+              <input v-model.trim="setup.host" required />
+            </label>
+            <label>
+              IMAP 端口
+              <input v-model.number="setup.imapPort" type="number" min="1" max="65535" required />
+            </label>
+            <label>
+              SMTP 端口
+              <input v-model.number="setup.smtpPort" type="number" min="1" max="65535" required />
+            </label>
+          </div>
+        </details>
+        <div class="actions">
+          <button type="button" class="ghost" @click="setup.open = false">取消</button>
+          <button type="submit" class="primary" :disabled="busy">
+            {{ busy ? '连接中…' : '连接' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <!-- 写信 -->
+    <div v-if="compose.open" class="modal-backdrop" @click.self="closeCompose">
+      <form class="modal compose" @submit.prevent="submitSend">
+        <h3>{{ compose.draftId ? '编辑草稿' : '写信' }}</h3>
+        <label>
+          收件人
+          <input v-model.trim="compose.to" required placeholder="多个地址用逗号分隔" />
+        </label>
+        <label>
+          抄送
+          <input v-model.trim="compose.cc" placeholder="可留空" />
+        </label>
+        <label>
+          主题
+          <input v-model.trim="compose.subject" placeholder="可留空" />
+        </label>
+        <label class="grow">
+          正文
+          <textarea v-model="compose.body" rows="10" placeholder="纯文本正文"></textarea>
+        </label>
+        <div class="attach-edit">
+          <button type="button" class="ghost" @click="pickAttachments">添加附件</button>
+          <ul v-if="compose.attachments.length" class="attach-edit-list">
+            <li v-for="(path, index) in compose.attachments" :key="path">
+              <span class="attach-name">{{ baseName(path) }}</span>
+              <button type="button" class="draft-remove" @click="compose.attachments.splice(index, 1)">✕</button>
+            </li>
+          </ul>
+        </div>
+        <p class="hint">
+          {{ compose.savedHint || '草稿自动保存在本地，发送成功后自动清除' }}
+        </p>
+        <div class="actions">
+          <button type="button" class="ghost" @click="closeCompose">取消</button>
+          <button type="button" class="ghost" :disabled="busy" @click="saveDraftNow">存草稿</button>
+          <button type="submit" class="primary" :disabled="busy">
+            {{ busy ? '发送中…' : '发送' }}
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { open, save } from '@tauri-apps/plugin-dialog'
+import SideNav from '../components/SideNav.vue'
+import {
+  MAIL_DEFAULTS,
+  deriveMailAccount,
+  loadAccount,
+  mailAttachmentSave,
+  mailBody,
+  mailCachedBody,
+  mailCachedPage,
+  mailDelete,
+  mailDraftDelete,
+  mailDraftSave,
+  mailDrafts,
+  mailList,
+  mailMarkSeen,
+  mailMove,
+  mailSend,
+  mailSetSeen,
+  mailSync,
+  mailThread,
+  mailVerify,
+  pickInbox,
+  saveAccount,
+  type MailAccount,
+  type MailAttachment,
+  type MailBody,
+  type MailDraft,
+  type MailFolder,
+  type MailSummary,
+} from '../services/mail'
+import { loadCreds } from '../services/credentials'
+import {
+  refreshMailUnread,
+  setMailPageActive,
+  startMailBadge,
+  unreadOf,
+} from '../stores/mailUnread'
+
+const account = ref<MailAccount | null>(loadAccount())
+const folders = ref<MailFolder[]>([])
+const mailbox = ref('')
+const messages = ref<MailSummary[]>([])
+const total = ref(0)
+const loading = ref(false)
+const busy = ref(false)
+const error = ref('')
+const notice = ref('')
+const selected = ref<MailBody | null>(null)
+/** 当前正文所在文件夹（跨文件夹会话里的邮件不一定等于 `mailbox`）。 */
+const selectedMailbox = ref('')
+/** 当前正文的已读状态（`MailBody` 不带 flags，打开时记下）。 */
+const selectedSeen = ref(true)
+/** 移动目标与操作互斥标记。 */
+const moveTarget = ref('')
+const operating = ref(false)
+const deleteArmed = ref(false)
+let deleteTimer: ReturnType<typeof setTimeout> | undefined
+/** 离线：同步失败但缓存里有内容时只读展示。 */
+const offline = ref(false)
+const drafts = ref<MailDraft[]>([])
+let pollTimer: ReturnType<typeof setInterval> | undefined
+let draftTimer: ReturnType<typeof setTimeout> | undefined
+
+const setup = reactive({
+  open: false,
+  email: account.value?.email ?? '',
+  username: account.value?.username ?? '',
+  host: account.value?.host ?? MAIL_DEFAULTS.host,
+  imapPort: account.value?.imapPort ?? MAIL_DEFAULTS.imapPort,
+  smtpPort: account.value?.smtpPort ?? MAIL_DEFAULTS.smtpPort,
+})
+
+const compose = reactive({
+  open: false,
+  draftId: '' as string,
+  to: '',
+  cc: '',
+  subject: '',
+  body: '',
+  attachments: [] as string[],
+  inReplyTo: '' as string,
+  references: [] as string[],
+  savedHint: '',
+})
+const PAGE_SIZE = 30
+
+const currentFolderLabel = computed(() => {
+  const folder = folders.value.find((item) => item.name === mailbox.value)
+  return folder?.display || '邮件'
+})
+
+interface MailThread {
+  key: string
+  items: MailSummary[]
+}
+
+/**
+ * 列表按会话聚合。三组键任一相同即视为同一会话：
+ * - `m:` Message-ID 根（References/In-Reply-To/自身 id）；
+ * - `ti:` Exchange `Thread-Index` 前 22 位（转发会继承原会话）；
+ * - `subj:` 去掉 Re:/Fwd:/答复:/转发: 后的主题，仅当页内存在无引用链的转发时启用，
+ *   避免把同名的独立会话盲目合并。
+ */
+const conversations = computed<MailThread[]>(() => {
+  // 页内邮件 + 按会话键从缓存里补齐的其它页/其它文件夹邮件，按 mailbox + uid 去重。
+  const seen = new Set<string>(messages.value.map(itemKeyOf))
+  const items: MailSummary[] = [...messages.value]
+  for (const item of extraMessages.value) {
+    const key = itemKeyOf(item)
+    if (seen.has(key)) continue
+    seen.add(key)
+    items.push(item)
+  }
+  const parent = new Map<string, string>()
+
+  const ensure = (key: string) => {
+    if (!parent.has(key)) parent.set(key, key)
+    return key
+  }
+  const find = (key: string): string => {
+    let root = ensure(key)
+    while (parent.get(root) !== root) root = parent.get(root) as string
+    // 路径压缩，长链也只走一次。
+    let cursor = key
+    while (parent.get(cursor) !== root) {
+      const next = parent.get(cursor) as string
+      parent.set(cursor, root)
+      cursor = next
+    }
+    return root
+  }
+  const union = (a: string, b: string) => {
+    const rootA = find(a)
+    const rootB = find(b)
+    if (rootA !== rootB) parent.set(rootA, rootB)
+  }
+
+  // 只有页内确实出现「无引用链的转发」时，才把该主题纳入合并，收敛误并范围。
+  const subjectBases = new Set<string>()
+  for (const item of items) {
+    if (item.threaded || item.threadIndex) continue
+    const base = baseSubject(item.subject)
+    if (base !== item.subject.trim()) subjectBases.add(base)
+  }
+
+  // 先算好每封邮件的键并合并（两趟：合并完再分组，避免中途换了根导致重复组）。
+  const keysOf: string[][] = []
+  for (const item of items) {
+    const keys: string[] = []
+    if (item.threadId) keys.push(`m:${item.threadId}`)
+    if (item.threadIndex) keys.push(`ti:${item.threadIndex}`)
+    if (subjectBases.has(baseSubject(item.subject))) keys.push(`subj:${baseSubject(item.subject)}`)
+    if (!keys.length) keys.push(`uid:${itemKeyOf(item)}`)
+    for (let index = 1; index < keys.length; index += 1) union(keys[0], keys[index])
+    keysOf.push(keys)
+  }
+
+  const grouped = new Map<string, MailThread>()
+  items.forEach((item, index) => {
+    const root = find(keysOf[index][0])
+    const group = grouped.get(root) ?? { key: root, items: [] }
+    group.items.push(item)
+    grouped.set(root, group)
+  })
+
+  // 合并了跨页/跨文件夹邮件后，条数徽标反映的是本地缓存里能看到的整条会话。
+  const result = [...grouped.values()]
+  for (const group of result) group.items.sort(byNewest)
+  result.sort((a, b) => compareNewest(a.items[0], b.items[0]))
+  return result
+})
+
+/** 邮件在列表里的唯一键：uid 只在单个文件夹内唯一。 */
+function itemKeyOf(item: MailSummary): string {
+  return `${item.mailbox || mailbox.value}:${item.uid}`
+}
+
+/** 跨文件夹时 uid 不可比，按日期排序，缺失日期回落到 uid。 */
+function compareNewest(a: MailSummary, b: MailSummary): number {
+  const left = a.date ? Date.parse(a.date) : 0
+  const right = b.date ? Date.parse(b.date) : 0
+  if (left !== right) return right - left
+  return b.uid - a.uid
+}
+
+function byNewest(a: MailSummary, b: MailSummary): number {
+  return compareNewest(a, b)
+}
+
+const THREAD_PREFIX = /^\s*(?:(?:re|fw|fwd|答复|回复|转发)\s*[:：]\s*)+/i
+
+/** 去掉一或多层 Re:/Fwd:/答复:/转发: 前缀。 */
+function baseSubject(subject: string): string {
+  const trimmed = subject.trim()
+  let value = trimmed
+  let previous = ''
+  while (value !== previous) {
+    previous = value
+    value = value.replace(THREAD_PREFIX, '')
+  }
+  const result = value.trim()
+  return result || trimmed
+}
+
+const expandedThreads = ref<Set<string>>(new Set())
+/** 按当前页邮件的会话键从本地缓存补齐的其它页/其它文件夹邮件。 */
+const extraMessages = ref<MailSummary[]>([])
+/** 回查请求序号：切换文件夹后旧请求的结果必须丢弃。 */
+let threadRequest = 0
+
+function isExpanded(key: string): boolean {
+  return expandedThreads.value.has(key)
+}
+
+function toggleThread(key: string) {
+  const next = new Set(expandedThreads.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  expandedThreads.value = next
+}
+
+/**
+ * 用当前页的会话键回查本地缓存：同一会话在更早的页、或「已发送」等其它文件夹的邮件。
+ * 只查本地库；没同步过的文件夹自然查不到，下一次翻页/刷新会再查一遍。
+ */
+async function loadRelatedThreads() {
+  const request = ++threadRequest
+  if (!account.value || !messages.value.length) {
+    extraMessages.value = []
+    return
+  }
+  const threadIds = [...new Set(messages.value.map((item) => item.threadId).filter(Boolean))] as string[]
+  const threadIndexes = [
+    ...new Set(messages.value.map((item) => item.threadIndex).filter(Boolean)),
+  ] as string[]
+  if (!threadIds.length && !threadIndexes.length) {
+    extraMessages.value = []
+    return
+  }
+  try {
+    const rows = await mailThread(account.value.email, threadIds, threadIndexes)
+    if (request !== threadRequest) return
+    extraMessages.value = rows.map((row) => ({ ...row.message, mailbox: row.mailbox }))
+  } catch {
+    // 查询失败维持页内聚合，不打断列表
+  }
+}
+
+/** 文件夹显示名：没加载过文件夹列表时退回原始名。 */
+function folderLabel(name: string): string {
+  return folders.value.find((folder) => folder.name === name)?.display || name
+}
+
+function latestOf(group: MailThread): MailSummary {
+  return group.items[0]
+}
+
+function groupHasUnread(group: MailThread): boolean {
+  return group.items.some((item) => !item.seen)
+}
+
+function messageOf(value: unknown): string {
+  if (typeof value === 'string') return value
+  if (value instanceof Error) return value.message
+  return String(value)
+}
+
+function clearTips() {
+  error.value = ''
+  notice.value = ''
+}
+
+function openSetup() {
+  setup.open = true
+  setup.email = account.value?.email ?? setup.email
+  setup.username = account.value?.username ?? setup.username
+  setup.host = account.value?.host ?? setup.host
+  setup.imapPort = account.value?.imapPort ?? setup.imapPort
+  setup.smtpPort = account.value?.smtpPort ?? setup.smtpPort
+}
+
+async function submitSetup() {
+  clearTips()
+  const email = setup.email.trim()
+  if (!email) return
+  busy.value = true
+  try {
+    const next: MailAccount = {
+      email,
+      username: setup.username.trim() || email,
+      host: setup.host.trim(),
+      imapPort: setup.imapPort,
+      smtpPort: setup.smtpPort,
+    }
+    const result = await mailVerify(next)
+    account.value = next
+    saveAccount(next)
+    folders.value = result.folders
+    setup.open = false
+    // 账号变更后重启全局角标轮询，立刻按新账号统计未读。
+    startMailBadge()
+    await refreshDrafts()
+    const inbox = pickInbox(result.folders)
+    if (inbox) await openFolder(inbox.name)
+    startPolling()
+    notice.value = result.smtpOk ? '账号已连接' : 'IMAP 已连接，但 SMTP 认证失败，发信可能不可用'
+  } catch (e) {
+    error.value = messageOf(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+/** 已保存账号的静默连接（密码从钥匙串取）。 */
+async function connectSaved() {
+  if (!account.value) return
+  loading.value = true
+  try {
+    const result = await mailVerify(account.value)
+    folders.value = result.folders
+    await refreshDrafts()
+    const saved = localStorage.getItem(`yx.mail.mailbox.${account.value.email.toLowerCase()}`)
+    const target = result.folders.find((folder) => folder.name === saved) ?? pickInbox(result.folders)
+    if (target) await openFolder(target.name)
+  } catch (e) {
+    const message = messageOf(e)
+    error.value = message.includes('没有已保存的密码')
+      ? '邮箱密码尚未同步：请退出后重新登录云上越秀，登录时会自动同步邮箱密码。'
+      : message
+    openSetup()
+  } finally {
+    loading.value = false
+  }
+}
+
+/** 缓存优先：先立刻显示本地内容，再增量同步后刷新。 */
+async function openFolder(name: string) {
+  mailbox.value = name
+  // 记住当前账号停留的文件夹，重启后优先恢复。
+  if (account.value) {
+    localStorage.setItem(`yx.mail.mailbox.${account.value.email.toLowerCase()}`, name)
+  }
+  selected.value = null
+  messages.value = []
+  total.value = 0
+  offline.value = false
+  // 换文件夹后旧的跨文件夹补齐结果不能复用（键虽然相同，但用户预期重新展开再取）。
+  extraMessages.value = []
+  threadRequest += 1
+  clearTips()
+  await loadCachedFirst()
+  await refresh()
+}
+
+async function loadCachedFirst() {
+  if (!account.value || !mailbox.value) return
+  try {
+    const page = await mailCachedPage(account.value.email, mailbox.value, 0, PAGE_SIZE)
+    if (page.items.length || page.total) {
+      mergePage(page.items)
+      total.value = Math.max(total.value, page.total)
+      void loadRelatedThreads()
+    }
+  } catch {
+    // 缓存不可用不影响在线流程
+  }
+}
+
+/** 增量同步 + 重新读缓存。 */
+async function refresh() {
+  if (!account.value || !mailbox.value) return
+  const current = account.value
+  const mailboxName = mailbox.value
+  loading.value = true
+  clearTips()
+  try {
+    await mailSync(current, mailboxName, 100)
+    const page = await mailCachedPage(current.email, mailboxName, 0, PAGE_SIZE)
+    messages.value = page.items.map((item) => ({ ...item, mailbox: mailboxName }))
+    total.value = page.total
+    offline.value = false
+    void loadRelatedThreads()
+    await refreshUnread()
+    void refreshDrafts()
+  } catch (e) {
+    offline.value = true
+    if (!messages.value.length) {
+      const message = messageOf(e)
+      await loadCachedFirst()
+      if (messages.value.length) error.value = ''
+      else error.value = message
+    }
+  } finally {
+    loading.value = false
+  }
+}
+
+async function loadMore() {
+  if (!account.value || !mailbox.value) return
+  const current = account.value
+  const mailboxName = mailbox.value
+  loading.value = true
+  clearTips()
+  try {
+    const page = await mailList(current, mailboxName, messages.value.length, PAGE_SIZE)
+    total.value = page.total
+    mergePage(page.items)
+    offline.value = false
+    void loadRelatedThreads()
+  } catch (e) {
+    const page = await mailCachedPage(current.email, mailboxName, messages.value.length, PAGE_SIZE)
+    mergePage(page.items)
+    offline.value = true
+    if (!page.items.length) error.value = messageOf(e)
+  } finally {
+    loading.value = false
+  }
+}
+
+/** 合并去重：翻页结果与已显示内容可能有重叠。 */
+function mergePage(items: MailSummary[]) {
+  const seen = new Set(messages.value.map(itemKeyOf))
+  const box = mailbox.value
+  for (const raw of items) {
+    const item = raw.mailbox ? raw : { ...raw, mailbox: box }
+    const key = itemKeyOf(item)
+    if (!seen.has(key)) {
+      messages.value.push(item)
+      seen.add(key)
+    }
+  }
+}
+
+function reload() {
+  void refresh()
+}
+
+async function openMessage(item: MailSummary) {
+  if (!account.value) return
+  const current = account.value
+  // 跨文件夹补齐的邮件要按它自己的文件夹打开，不能用当前选中的文件夹。
+  const mailboxName = item.mailbox || mailbox.value
+  selectedMailbox.value = mailboxName
+  selectedSeen.value = item.seen
+  moveTarget.value = ''
+  deleteArmed.value = false
+  clearTips()
+  loading.value = true
+  try {
+    selected.value = await mailBody(current, mailboxName, item.uid)
+  } catch (e) {
+    const cached = await mailCachedBody(current.email, mailboxName, item.uid).catch(() => null)
+    if (cached) {
+      selected.value = cached
+      offline.value = true
+    } else {
+      error.value = messageOf(e)
+      return
+    }
+  } finally {
+    loading.value = false
+  }
+  if (!item.seen) {
+    item.seen = true
+    selectedSeen.value = true
+    // 交给全局未读统计重算，避免本地增减与服务端/库里的值漂移。
+    void mailMarkSeen(current, mailboxName, item.uid)
+      .catch(() => {})
+      .then(() => refreshMailUnread())
+  }
+}
+
+/** 可移动到的文件夹：排除当前文件夹与不可选中的虚拟节点。 */
+const moveTargets = computed(() =>
+  folders.value.filter(
+    (folder) =>
+      folder.name !== selectedMailbox.value && !folder.attributes.includes('NoSelect'),
+  ),
+)
+
+function markLocalSeen(mailboxName: string, uid: number, seen: boolean) {
+  for (const item of [...messages.value, ...extraMessages.value]) {
+    if (item.uid === uid && (item.mailbox || mailbox.value) === mailboxName) item.seen = seen
+  }
+}
+
+/** 从列表与正文缓存移除被移动/删除的邮件。 */
+function dropLocalMessage(mailboxName: string, uid: number) {
+  const key = `${mailboxName}:${uid}`
+  messages.value = messages.value.filter((item) => itemKeyOf(item) !== key)
+  extraMessages.value = extraMessages.value.filter((item) => itemKeyOf(item) !== key)
+  // 只有当前文件夹的列表总数才需要同步减一；跨文件夹条目不影响当前页总数。
+  if (mailboxName === mailbox.value) total.value = Math.max(0, total.value - 1)
+}
+
+async function toggleSelectedSeen() {
+  if (!account.value || !selected.value || operating.value) return
+  const current = account.value
+  const box = selectedMailbox.value
+  const uid = selected.value.uid
+  const next = !selectedSeen.value
+  operating.value = true
+  clearTips()
+  try {
+    await mailSetSeen(current, box, uid, next)
+    selectedSeen.value = next
+    markLocalSeen(box, uid, next)
+    await refreshMailUnread()
+  } catch (e) {
+    error.value = messageOf(e)
+  } finally {
+    operating.value = false
+  }
+}
+
+async function moveSelected() {
+  if (!account.value || !selected.value || !moveTarget.value || operating.value) return
+  const current = account.value
+  const box = selectedMailbox.value
+  const uid = selected.value.uid
+  const target = moveTarget.value
+  operating.value = true
+  clearTips()
+  try {
+    await mailMove(current, box, uid, target)
+    dropLocalMessage(box, uid)
+    selected.value = null
+    moveTarget.value = ''
+    notice.value = `已移动到「${folderLabel(target)}」`
+    await refreshMailUnread()
+  } catch (e) {
+    error.value = messageOf(e)
+  } finally {
+    operating.value = false
+  }
+}
+
+/** 删除需要点两次（3 秒内确认），避免 macOS WebView 不支持原生 confirm 时误删。 */
+async function deleteSelected() {
+  if (!account.value || !selected.value || operating.value) return
+  if (!deleteArmed.value) {
+    deleteArmed.value = true
+    if (deleteTimer) clearTimeout(deleteTimer)
+    deleteTimer = setTimeout(() => {
+      deleteArmed.value = false
+      deleteTimer = undefined
+    }, 3000)
+    return
+  }
+  if (deleteTimer) clearTimeout(deleteTimer)
+  deleteTimer = undefined
+  const current = account.value
+  const box = selectedMailbox.value
+  const uid = selected.value.uid
+  operating.value = true
+  clearTips()
+  try {
+    await mailDelete(current, box, uid)
+    dropLocalMessage(box, uid)
+    selected.value = null
+    deleteArmed.value = false
+    notice.value = '已删除'
+    await refreshMailUnread()
+  } catch (e) {
+    error.value = messageOf(e)
+  } finally {
+    operating.value = false
+  }
+}
+
+async function refreshUnread() {
+  await refreshMailUnread()
+}
+
+/** 页面打开期间每 60 秒增量同步一次（有正文打开时不打扰）。 */
+function startPolling() {
+  if (pollTimer) return
+  pollTimer = setInterval(() => {
+    if (!selected.value && mailbox.value) void refresh()
+  }, 60000)
+}
+
+function openCompose() {
+  clearTips()
+  compose.open = true
+  compose.draftId = ''
+  compose.to = ''
+  compose.cc = ''
+  compose.subject = ''
+  compose.body = ''
+  compose.attachments = []
+  compose.inReplyTo = ''
+  compose.references = []
+  compose.savedHint = ''
+}
+
+/** 打开本地草稿继续写。 */
+function openDraft(draft: MailDraft) {
+  clearTips()
+  compose.open = true
+  compose.draftId = draft.id
+  compose.to = draft.to
+  compose.cc = draft.cc
+  compose.subject = draft.subject
+  compose.body = draft.body
+  compose.attachments = [...draft.attachments]
+  compose.inReplyTo = draft.inReplyTo ?? ''
+  compose.references = [...draft.references]
+  compose.savedHint = `草稿更新于 ${friendlyDate(new Date(draft.updatedAt).toISOString())}`
+  selected.value = null
+}
+
+function replyTo(body: MailBody) {
+  clearTips()
+  compose.open = true
+  compose.draftId = ''
+  compose.to = extractEmail(body.from)
+  compose.cc = ''
+  compose.subject = withPrefix(body.subject, /^(re|回复)\s*[:：]/i, 'Re: ')
+  compose.body = `\n\n在 ${body.date ? friendlyDate(body.date) : '此前'}，${body.fromName || body.from} 写道：\n${quotePlain(body)}`
+  compose.attachments = []
+  compose.inReplyTo = body.messageId ?? ''
+  compose.references = threadReferences(body)
+  compose.savedHint = ''
+}
+
+/** 转发不带线程头，避免被归到原会话。 */
+function forwardOf(body: MailBody) {
+  clearTips()
+  compose.open = true
+  compose.draftId = ''
+  compose.to = ''
+  compose.cc = ''
+  compose.subject = withPrefix(body.subject, /^(fwd|fw|转发)\s*[:：]/i, 'Fwd: ')
+  const header = [
+    '---------- 转发邮件 ----------',
+    `发件人：${body.fromName ? `${body.fromName} <${body.from}>` : body.from}`,
+    `日期：${body.date ? friendlyDate(body.date) : '未知'}`,
+    `主题：${body.subject || '(无主题)'}`,
+    `收件人：${body.to || '(未知)'}`,
+  ]
+  if (body.cc) header.push(`抄送：${body.cc}`)
+  compose.body = `\n\n${header.join('\n')}\n\n${plainBody(body)}`
+  compose.attachments = []
+  compose.inReplyTo = ''
+  compose.references = []
+  compose.savedHint = ''
+}
+
+function withPrefix(subject: string, pattern: RegExp, prefix: string): string {
+  return pattern.test(subject) ? subject : `${prefix}${subject || '(无主题)'}`
+}
+
+/** References 只保留最近 20 个，避免头部无限增长。 */
+function threadReferences(body: MailBody): string[] {
+  const list = [...body.references]
+  if (body.messageId) list.push(body.messageId)
+  return list.filter(Boolean).slice(-20)
+}
+
+/** 纯文本正文优先；只有 HTML 时做保守去标签。 */
+function plainBody(body: MailBody): string {
+  if (body.text) return body.text
+  if (!body.html) return ''
+  return body.html
+    .replace(/<style[\s\S]*?<\/style>/gi, '')
+    .replace(/<script[\s\S]*?<\/script>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|tr|li|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, '&')
+}
+
+function quotePlain(body: MailBody): string {
+  return plainBody(body)
+    .split('\n')
+    .map((line) => `> ${line}`)
+    .join('\n')
+}
+
+function extractEmail(value: string): string {
+  const match = value.match(/<([^>]+)>/)
+  return (match ? match[1] : value).trim()
+}
+
+function splitAddresses(value: string): string[] {
+  return value
+    .split(/[,;，；\s]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
+async function pickAttachments() {
+  if (!compose.open) return
+  try {
+    const picked = await open({ multiple: true, title: '选择附件' })
+    const paths = Array.isArray(picked) ? picked : picked ? [picked] : []
+    for (const path of paths) {
+      if (path && !compose.attachments.includes(path)) compose.attachments.push(path)
+    }
+  } catch (e) {
+    error.value = messageOf(e)
+  }
+}
+
+function baseName(path: string): string {
+  const parts = path.split(/[/\\]/)
+  return parts[parts.length - 1] || path
+}
+
+async function saveAttachment(attachment: MailAttachment) {
+  if (!account.value || !selected.value) return
+  const path = await save({ defaultPath: attachment.name })
+  if (!path) return
+  loading.value = true
+  clearTips()
+  try {
+    const size = await mailAttachmentSave(
+      account.value,
+      mailbox.value,
+      selected.value.uid,
+      attachment.index,
+      path,
+    )
+    notice.value = `已保存附件（${formatSize(size)}）：${path}`
+  } catch (e) {
+    error.value = messageOf(e)
+  } finally {
+    loading.value = false
+  }
+}
+
+function formatSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+}
+
+function composeHasContent(): boolean {
+  return Boolean(
+    compose.to || compose.cc || compose.subject || compose.body || compose.attachments.length,
+  )
+}
+
+/** 保存草稿（自动与手动共用）；内容全空则删掉已有草稿。 */
+async function persistDraft(): Promise<void> {
+  if (!account.value || !compose.open) return
+  const accountId = account.value.email
+  if (!composeHasContent()) {
+    if (compose.draftId) {
+      await mailDraftDelete(accountId, compose.draftId).catch(() => {})
+      compose.draftId = ''
+    }
+    return
+  }
+  try {
+    compose.draftId = await mailDraftSave(accountId, {
+      id: compose.draftId || undefined,
+      to: compose.to,
+      cc: compose.cc,
+      subject: compose.subject,
+      body: compose.body,
+      attachments: [...compose.attachments],
+      inReplyTo: compose.inReplyTo || null,
+      references: [...compose.references],
+    })
+    compose.savedHint = '草稿已保存到本地'
+    await refreshDrafts()
+  } catch {
+    compose.savedHint = '草稿暂时无法保存'
+  }
+}
+
+async function saveDraftNow() {
+  if (draftTimer) clearTimeout(draftTimer)
+  draftTimer = undefined
+  await persistDraft()
+}
+
+async function closeCompose() {
+  await saveDraftNow()
+  compose.open = false
+}
+
+async function removeDraft(id: string) {
+  if (!account.value) return
+  await mailDraftDelete(account.value.email, id).catch(() => {})
+  if (compose.draftId === id) compose.draftId = ''
+  await refreshDrafts()
+}
+
+async function refreshDrafts() {
+  if (!account.value) return
+  try {
+    drafts.value = await mailDrafts(account.value.email)
+  } catch {
+    // 草稿读取失败不打断主流程
+  }
+}
+
+async function submitSend() {
+  if (!account.value || busy.value) return
+  const to = splitAddresses(compose.to)
+  if (!to.length) {
+    error.value = '请填写收件人'
+    return
+  }
+  busy.value = true
+  clearTips()
+  const draftId = compose.draftId
+  try {
+    await mailSend({
+      account: account.value,
+      to,
+      cc: splitAddresses(compose.cc),
+      subject: compose.subject,
+      body: compose.body,
+      attachments: [...compose.attachments],
+      inReplyTo: compose.inReplyTo || undefined,
+      references: [...compose.references],
+    })
+    if (draftId) await mailDraftDelete(account.value.email, draftId).catch(() => {})
+    compose.open = false
+    compose.draftId = ''
+    await refreshDrafts()
+    notice.value = '已发送；服务端约 20 秒后写入「已发送」'
+  } catch (e) {
+    error.value = messageOf(e)
+  } finally {
+    busy.value = false
+  }
+}
+
+function shortDate(value: string | null): string {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value.slice(0, 10)
+  const now = new Date()
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate()
+  const time = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+  return sameDay ? time : `${date.getMonth() + 1}-${date.getDate()}`
+}
+
+function friendlyDate(value: string): string {
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return value
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+/** 写信内容变动后 1.5 秒自动存草稿。 */
+watch(
+  () => [compose.open, compose.to, compose.cc, compose.subject, compose.body, compose.attachments.join('|')],
+  () => {
+    if (!compose.open) return
+    if (draftTimer) clearTimeout(draftTimer)
+    draftTimer = setTimeout(() => {
+      draftTimer = undefined
+      void persistDraft()
+    }, 1500)
+  },
+)
+
+// 回到列表时收起正文相关的临时状态，避免「确认删除」残留到下一封。
+watch(selected, (value) => {
+  if (value) return
+  moveTarget.value = ''
+  deleteArmed.value = false
+  if (deleteTimer) clearTimeout(deleteTimer)
+  deleteTimer = undefined
+})
+
+onMounted(async () => {
+  // 邮件页自己的 60 秒轮询负责同步，后台角标轮询让位。
+  setMailPageActive(true)
+  if (!account.value) {
+    // 正常情况下登录云上越秀时已写入邮箱账号；这里仅兜底旧数据/未登录的场景。
+    const fromLogin = loadCreds()?.username
+    if (fromLogin) {
+      const derived = deriveMailAccount(fromLogin)
+      account.value = derived
+      saveAccount(derived)
+    } else {
+      openSetup()
+      return
+    }
+  }
+  startMailBadge()
+  await connectSaved()
+  startPolling()
+})
+
+onUnmounted(() => {
+  setMailPageActive(false)
+  if (pollTimer) clearInterval(pollTimer)
+  pollTimer = undefined
+  if (draftTimer) clearTimeout(draftTimer)
+  draftTimer = undefined
+  if (deleteTimer) clearTimeout(deleteTimer)
+  deleteTimer = undefined
+})
+</script>
+
+<style scoped>
+.mail-layout {
+  display: grid;
+  grid-template-columns: 56px 200px 1fr;
+  height: 100%;
+  min-height: 0;
+}
+.folder-panel {
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.panel-header {
+  height: var(--titlebar-height);
+  padding: 0 12px 0 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--border);
+}
+.panel-header h3 { font-size: 15px; font-weight: 600; }
+.icon-btn {
+  width: 26px; height: 26px; border-radius: 6px;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 15px; color: var(--text-muted);
+}
+.icon-btn:hover { background: var(--hover); color: var(--text); }
+.folder-list { list-style: none; flex: 1; overflow-y: auto; padding: 4px 0; }
+.folder-list li {
+  padding: 8px 14px 8px 18px; font-size: 13px; cursor: pointer;
+  display: flex; align-items: center; gap: 8px;
+}
+.folder-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-badge {
+  min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px;
+  background: var(--primary); color: #fff; font-size: 10px; line-height: 16px;
+  text-align: center; flex-shrink: 0;
+}
+.folder-list li:hover { background: var(--hover); }
+.folder-list li.active { background: var(--primary-soft); color: var(--primary-soft-text); font-weight: 600; }
+.folder-list li.empty { color: var(--text-muted); cursor: default; font-size: 12px; }
+.draft-section {
+  border-top: 1px solid var(--border);
+  max-height: 32vh; display: flex; flex-direction: column; flex-shrink: 0;
+}
+.draft-head {
+  display: flex; align-items: center; gap: 6px;
+  padding: 8px 18px 4px; font-size: 11px; color: var(--text-muted);
+}
+.draft-count { color: var(--primary); font-weight: 600; }
+.draft-list { list-style: none; overflow-y: auto; padding-bottom: 4px; }
+.draft-list li {
+  display: flex; align-items: center; gap: 6px;
+  padding: 5px 12px 5px 18px; font-size: 12px; cursor: pointer;
+}
+.draft-list li:hover { background: var(--hover); }
+.draft-subject { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.draft-remove {
+  width: 16px; height: 16px; border-radius: 4px; flex-shrink: 0;
+  font-size: 10px; color: var(--text-muted);
+}
+.draft-remove:hover { background: var(--danger-soft); color: var(--danger); }
+.folder-footer {
+  border-top: 1px solid var(--border);
+  padding: 8px 12px; display: flex; align-items: center; gap: 8px;
+}
+.account { flex: 1; font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.link { font-size: 12px; color: var(--link); }
+.mail-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
+.mail-header {
+  height: var(--titlebar-height); flex-shrink: 0;
+  display: flex; align-items: center; gap: 10px;
+  padding: 0 16px; border-bottom: 1px solid var(--border);
+}
+.mail-header h4 { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.count { font-size: 12px; color: var(--text-muted); }
+.spacer { flex: 1; }
+.banner { margin: 0; padding: 8px 16px; font-size: 12px; }
+.banner.error { background: var(--danger-soft); color: var(--danger); }
+.banner.notice { background: var(--success-soft); color: var(--success); }
+.banner.offline { background: var(--warning-soft); color: var(--warning-text); }
+.list-wrap { flex: 1; overflow-y: auto; display: flex; flex-direction: column; }
+.msg-list { list-style: none; }
+.msg-row, .thread-items li {
+  display: flex; gap: 10px; padding: 10px 16px;
+  border-bottom: 1px solid var(--divider); cursor: pointer;
+}
+.msg-row:hover, .thread-items li:hover { background: var(--hover); }
+.msg-row.unread .subject, .thread-items li.unread .subject { font-weight: 600; }
+.msg-row.unread .from, .thread-items li.unread .from { color: var(--text); }
+.thread-items { list-style: none; background: var(--panel); }
+.thread-items li { padding-left: 38px; border-bottom-color: transparent; }
+.thread-count {
+  display: inline-block; margin-left: 6px; padding: 0 5px;
+  min-width: 16px; height: 15px; line-height: 15px; border-radius: 8px;
+  background: var(--primary-soft); color: var(--primary-soft-text);
+  font-size: 10px; font-weight: 600; text-align: center; vertical-align: 1px;
+}
+.thread-mailbox {
+  display: inline-block; margin-left: 6px; padding: 0 5px;
+  border-radius: 7px; background: var(--hover); color: var(--text-muted);
+  font-size: 10px; vertical-align: 1px;
+}
+.chevron {
+  align-self: center; flex-shrink: 0; color: var(--text-muted);
+  font-size: 15px; transition: transform 0.15s;
+}
+.chevron.open { transform: rotate(90deg); }
+.dot { width: 6px; height: 6px; border-radius: 50%; margin-top: 7px; flex-shrink: 0; background: transparent; }
+.msg-row.unread .dot, .thread-items li.unread .dot { background: var(--primary); }
+.msg-main { min-width: 0; flex: 1; }
+.msg-main .row { display: flex; align-items: baseline; gap: 8px; }
+.from { font-size: 13px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.date { margin-left: auto; font-size: 11px; color: var(--text-muted); flex-shrink: 0; }
+.subject { font-size: 13px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.empty { padding: 24px 16px; font-size: 13px; color: var(--text-muted); text-align: center; }
+.more { margin: 12px auto 20px; padding: 6px 16px; font-size: 12px; border: 1px solid var(--border); border-radius: 14px; color: var(--text-muted); }
+.more:hover { background: var(--hover); }
+.reader { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+.reader-meta {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px;
+  padding: 10px 16px; border-bottom: 1px solid var(--divider); font-size: 12px;
+}.reader-meta .muted { color: var(--text-muted); }
+.reply { margin-left: auto; }
+.reader-actions {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 6px 16px; border-bottom: 1px solid var(--divider);
+}
+.move-select {
+  padding: 3px 6px; font-size: 12px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--surface); color: var(--text);
+  max-width: 160px;
+}
+.ghost.danger { color: var(--danger, #c0392b); }
+.ghost:disabled { opacity: 0.5; cursor: default; }
+.attach-bar {
+  display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 16px;
+  border-bottom: 1px solid var(--divider); flex-shrink: 0;
+}
+.attach-chip {
+  display: flex; align-items: center; gap: 6px; max-width: 260px;
+  padding: 5px 10px; border: 1px solid var(--border); border-radius: 14px;
+  font-size: 12px; color: var(--text);
+}
+.attach-chip:hover { background: var(--hover); }
+.attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.attach-size { color: var(--text-muted); font-size: 11px; flex-shrink: 0; }
+.attach-edit { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.attach-edit-list { list-style: none; display: flex; flex-direction: column; gap: 4px; width: 100%; }
+.attach-edit-list li { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.mail-html { flex: 1; width: 100%; border: 0; background: #fff; }
+.mail-text {
+  flex: 1; margin: 0; padding: 16px; overflow: auto;
+  font: 13px/1.7 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif;
+  white-space: pre-wrap; word-break: break-word;
+}
+.back { font-size: 13px; color: var(--link); flex-shrink: 0; }
+.ghost { padding: 4px 10px; font-size: 12px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); }
+.ghost:hover { background: var(--hover); }
+.primary { padding: 6px 16px; font-size: 13px; border-radius: 6px; background: var(--primary); color: #fff; }
+.primary:hover { background: var(--primary-hover); }
+.modal-backdrop {
+  position: fixed; inset: 0; z-index: 80; background: var(--overlay);
+  display: flex; align-items: center; justify-content: center;
+}
+.modal {
+  width: 380px; max-height: 86vh; overflow-y: auto; background: var(--surface);
+  border-radius: 12px; box-shadow: var(--shadow-2); padding: 18px 20px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.modal.compose { width: 520px; }
+.modal h3 { font-size: 15px; font-weight: 600; }
+.modal label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-muted); }
+.modal input, .modal textarea {
+  border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px;
+  font-size: 13px; color: var(--text); background: var(--surface);
+}
+.modal input:focus, .modal textarea:focus { border-color: var(--primary); outline: none; }
+.modal textarea { resize: vertical; font-family: inherit; }
+.hint { font-size: 11px; color: var(--text-muted); line-height: 1.5; }
+.advanced summary { font-size: 12px; color: var(--text-muted); cursor: pointer; }
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
+.actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.grow { flex: 1; }
+</style>

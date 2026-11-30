@@ -1,0 +1,1180 @@
+//! 邮件本地缓存（独立 `mail.db`）。
+//!
+//! 与 `yx.db` 分开（见 `doc/Coremail接入路线决策.md` §4）：邮件数据量、清理策略和
+//! 迁移节奏都与 IM 不同，混在一个库里会让两边升级互相牵连。
+//!
+//! 只存列表头、正文与同步游标；不做 SQL 直通，前端一律走命令。
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, State};
+
+use crate::mail::{MailBody, MessagePage, MessageSummary};
+
+#[derive(Clone)]
+pub struct MailDb {
+    conn: Arc<Mutex<Connection>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailboxUnread {
+    pub mailbox: String,
+    pub unread: u32,
+}
+
+/// 跨文件夹会话查询的一行：邮件本体 + 所在文件夹。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailThreadItem {
+    pub mailbox: String,
+    pub message: MessageSummary,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailDraft {
+    pub id: String,
+    pub to: String,
+    pub cc: String,
+    pub subject: String,
+    pub body: String,
+    /// 本地附件路径（草稿只记路径，不复制文件）。
+    pub attachments: Vec<String>,
+    /// 回复时带上的线程头，续写草稿后仍能正确串会话。
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftInput {
+    pub id: Option<String>,
+    pub to: String,
+    pub cc: String,
+    pub subject: String,
+    pub body: String,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub in_reply_to: Option<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+}
+
+fn database_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("取应用数据目录失败：{e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建应用数据目录失败：{e}"))?;
+    Ok(dir.join("mail.db"))
+}
+
+impl MailDb {
+    pub fn open(app: &AppHandle) -> Result<Self, String> {
+        let path = database_path(app)?;
+        let conn = Connection::open(&path).map_err(|e| format!("打开邮件库失败：{e}"))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| format!("初始化邮件库失败：{e}"))?;
+        migrate(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory().map_err(|e| format!("打开内存库失败：{e}"))?;
+        migrate(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// 测试用：按文件路径打开，验证重启后数据仍在。
+    #[cfg(test)]
+    pub(crate) fn from_path(path: &std::path::Path) -> Result<Self, String> {
+        let conn = Connection::open(path).map_err(|e| format!("打开邮件库失败：{e}"))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| format!("初始化邮件库失败：{e}"))?;
+        migrate(&conn)?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
+        self.conn.lock().map_err(|_| "邮件库不可用".to_string())
+    }
+
+    pub fn page(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        offset: u32,
+        limit: u32,
+    ) -> Result<MessagePage, String> {
+        let conn = self.conn()?;
+        let total: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM mail_messages WHERE account_id = ?1 AND mailbox = ?2",
+                params![account_id, mailbox],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计邮件失败：{e}"))?;
+        let mut statement = conn
+            .prepare(
+                "SELECT uid, subject, from_addr, from_name, date, flags, seen, thread_id, threaded, thread_index
+                 FROM mail_messages
+                 WHERE account_id = ?1 AND mailbox = ?2
+                 ORDER BY uid DESC LIMIT ?3 OFFSET ?4",
+            )
+            .map_err(|e| format!("准备查询失败：{e}"))?;
+        let items = statement
+            .query_map(
+                params![account_id, mailbox, limit as i64, offset as i64],
+                summary_from_row,
+            )
+            .map_err(|e| format!("读取邮件失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取邮件失败：{e}"))?;
+        Ok(MessagePage {
+            total: total as u32,
+            items,
+        })
+    }
+
+    /// 同一会话在其它文件夹/其它页的缓存邮件（按会话键跨库查询）。
+    ///
+    /// 只查已缓存的邮件：没同步过的文件夹不会出现在这里，跨文件夹结果
+    /// 因此是「已见过的」那一部分，调用方按 `mailbox + uid` 去重。
+    pub fn thread_items(
+        &self,
+        account_id: &str,
+        thread_ids: &[String],
+        thread_indexes: &[String],
+        limit: u32,
+    ) -> Result<Vec<MailThreadItem>, String> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut values: Vec<String> = vec![account_id.to_string()];
+        if !thread_ids.is_empty() {
+            let marks = placeholders(thread_ids.len(), values.len() + 1);
+            clauses.push(format!("thread_id IN ({marks})"));
+            values.extend(thread_ids.iter().cloned());
+        }
+        if !thread_indexes.is_empty() {
+            let marks = placeholders(thread_indexes.len(), values.len() + 1);
+            clauses.push(format!("(thread_index != '' AND thread_index IN ({marks}))"));
+            values.extend(thread_indexes.iter().cloned());
+        }
+        if clauses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT uid, subject, from_addr, from_name, date, flags, seen, thread_id, threaded, thread_index, mailbox
+             FROM mail_messages
+             WHERE account_id = ?1 AND ({})
+             ORDER BY COALESCE(date, '') DESC, uid DESC
+             LIMIT ?{}",
+            clauses.join(" OR "),
+            values.len() + 1
+        );
+        values.push((limit.clamp(1, 500) as i64).to_string());
+        let conn = self.conn()?;
+        let mut statement = conn.prepare(&sql).map_err(|e| format!("准备查询失败：{e}"))?;
+        statement
+            .query_map(rusqlite::params_from_iter(values.iter()), |row| {
+                Ok(MailThreadItem {
+                    message: summary_from_row(row)?,
+                    mailbox: row.get(10)?,
+                })
+            })
+            .map_err(|e| format!("读取会话邮件失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取会话邮件失败：{e}"))
+    }
+
+    pub fn upsert_summaries(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uidvalidity: u32,
+        items: &[MessageSummary],
+    ) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn()?;
+        let tx = conn.transaction().map_err(|e| format!("写邮件失败：{e}"))?;
+        {
+            let mut statement = tx
+                .prepare(
+                    "INSERT INTO mail_messages
+                       (account_id, mailbox, uid, uidvalidity, subject, from_addr, from_name, date, flags, seen, thread_id, threaded, thread_index)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                     ON CONFLICT(account_id, mailbox, uid) DO UPDATE SET
+                       uidvalidity = excluded.uidvalidity,
+                       subject = excluded.subject,
+                       from_addr = excluded.from_addr,
+                       from_name = excluded.from_name,
+                       date = excluded.date,
+                       flags = excluded.flags,
+                       seen = excluded.seen,
+                       thread_id = excluded.thread_id,
+                       threaded = excluded.threaded,
+                       thread_index = excluded.thread_index",
+                )
+                .map_err(|e| format!("准备写入失败：{e}"))?;
+            for item in items {
+                // 没有 Message-ID 的邮件（少数老邮件/异常邮件）用自身 uid 占位，
+                // 否则 thread_id 永远为空，每轮同步都会重复回填。
+                let thread_id = item
+                    .thread_id
+                    .as_deref()
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("uid:{}", item.uid));
+                statement
+                    .execute(params![
+                        account_id,
+                        mailbox,
+                        item.uid as i64,
+                        uidvalidity as i64,
+                        item.subject,
+                        item.from,
+                        item.from_name,
+                        item.date,
+                        item.flags.join(","),
+                        if item.seen { 1 } else { 0 },
+                        thread_id,
+                        if item.threaded { 1 } else { 0 },
+                        item.thread_index.as_deref().unwrap_or(""),
+                    ])
+                    .map_err(|e| format!("写邮件失败：{e}"))?;
+            }
+        }
+        tx.commit().map_err(|e| format!("写邮件失败：{e}"))
+    }
+
+    /// 会话根为空的行（v5 之前写入的缓存），用于同步时回填。
+    pub fn stale_thread_uids(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        limit: u32,
+    ) -> Result<Vec<u32>, String> {
+        let conn = self.conn()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT uid FROM mail_messages
+                 WHERE account_id = ?1 AND mailbox = ?2 AND thread_id = ''
+                 ORDER BY uid DESC LIMIT ?3",
+            )
+            .map_err(|e| format!("准备查询失败：{e}"))?;
+        statement
+            .query_map(params![account_id, mailbox, limit as i64], |row| {
+                row.get::<_, i64>(0).map(|uid| uid as u32)
+            })
+            .map_err(|e| format!("查询待补会话失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("查询待补会话失败：{e}"))
+    }
+
+    /// 把取不到头部（例如服务端已删除但缓存还在）的邮件标成 uid 占位，
+    /// 避免它每次同步都卡住回填批次。
+    pub fn mark_thread_placeholder(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uid: u32,
+    ) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE mail_messages SET thread_id = ?3
+             WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?4 AND thread_id = ''",
+            params![account_id, mailbox, format!("uid:{uid}"), uid as i64],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("更新会话根失败：{e}"))
+    }
+
+    pub fn total(&self, account_id: &str, mailbox: &str) -> Result<u32, String> {
+        let conn = self.conn()?;
+        let total: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM mail_messages WHERE account_id = ?1 AND mailbox = ?2",
+                params![account_id, mailbox],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计邮件失败：{e}"))?;
+        Ok(total as u32)
+    }
+
+    pub fn unread(&self, account_id: &str) -> Result<Vec<MailboxUnread>, String> {
+        let conn = self.conn()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT mailbox, count(*) FROM mail_messages
+                 WHERE account_id = ?1 AND seen = 0 GROUP BY mailbox",
+            )
+            .map_err(|e| format!("准备查询失败：{e}"))?;
+        let rows = statement
+            .query_map(params![account_id], |row| {
+                Ok(MailboxUnread {
+                    mailbox: row.get(0)?,
+                    unread: row.get(1)?,
+                })
+            })
+            .map_err(|e| format!("统计未读失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("统计未读失败：{e}"))?;
+        Ok(rows)
+    }
+
+    pub fn mark_seen(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uid: u32,
+        seen: bool,
+    ) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE mail_messages SET seen = ?4 WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3",
+            params![account_id, mailbox, uid as i64, if seen { 1i64 } else { 0i64 }],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("更新已读失败：{e}"))
+    }
+
+    /// 邮件从本地缓存移除（服务端移动或删除后调用）。
+    ///
+    /// 目标文件夹的新 UID 由服务端重新分配，所以这里只删源文件夹的行；
+    /// 目标文件夹靠下一次 `mail_sync` 拉回。
+    pub fn remove_messages(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uids: &[u32],
+    ) -> Result<(), String> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        let marks = placeholders(uids.len(), 3);
+        let mut values: Vec<String> = vec![account_id.to_string(), mailbox.to_string()];
+        values.extend(uids.iter().map(u32::to_string));
+        let conn = self.conn()?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| format!("开启事务失败：{e}"))?;
+        for table in ["mail_messages", "mail_bodies"] {
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE account_id = ?1 AND mailbox = ?2 AND uid IN ({marks})"
+                ),
+                rusqlite::params_from_iter(values.iter()),
+            )
+            .map_err(|e| format!("删除缓存邮件失败：{e}"))?;
+        }
+        tx.commit().map_err(|e| format!("提交删除失败：{e}"))
+    }
+
+    pub fn body(&self, account_id: &str, mailbox: &str, uid: u32) -> Result<Option<MailBody>, String> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT uid, subject, from_addr, from_name, to_addr, cc_addr, date, text, html, attachments, message_id, refs
+             FROM mail_bodies WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3",
+            params![account_id, mailbox, uid as i64],
+            |row| {
+                let attachments_json: String = row.get(9)?;
+                let refs_json: String = row.get(11)?;
+                Ok(MailBody {
+                    uid: row.get(0)?,
+                    subject: row.get(1)?,
+                    from: row.get(2)?,
+                    from_name: row.get(3)?,
+                    to: row.get(4)?,
+                    cc: row.get(5)?,
+                    date: row.get(6)?,
+                    text: row.get(7)?,
+                    html: row.get(8)?,
+                    attachments: serde_json::from_str(&attachments_json).unwrap_or_default(),
+                    message_id: row.get(10)?,
+                    references: serde_json::from_str(&refs_json).unwrap_or_default(),
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("读取正文失败：{e}"))
+    }
+
+    pub fn save_body(&self, account_id: &str, mailbox: &str, body: &MailBody) -> Result<(), String> {
+        let conn = self.conn()?;
+        let attachments = serde_json::to_string(&body.attachments).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT INTO mail_bodies
+               (account_id, mailbox, uid, subject, from_addr, from_name, to_addr, cc_addr, date, text, html, attachments, message_id, refs, cached_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(account_id, mailbox, uid) DO UPDATE SET
+               subject = excluded.subject, from_addr = excluded.from_addr, from_name = excluded.from_name,
+               to_addr = excluded.to_addr, cc_addr = excluded.cc_addr, date = excluded.date,
+               text = excluded.text, html = excluded.html, attachments = excluded.attachments,
+               message_id = excluded.message_id, refs = excluded.refs,
+               cached_at = excluded.cached_at",
+            params![
+                account_id,
+                mailbox,
+                body.uid as i64,
+                body.subject,
+                body.from,
+                body.from_name,
+                body.to,
+                body.cc,
+                body.date,
+                body.text,
+                body.html,
+                attachments,
+                body.message_id,
+                serde_json::to_string(&body.references).unwrap_or_else(|_| "[]".into()),
+                now(),
+            ],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("缓存正文失败：{e}"))
+    }
+
+    pub fn sync_state(&self, account_id: &str, mailbox: &str) -> Result<Option<(u32, u32)>, String> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT uidvalidity, last_uid FROM mail_sync WHERE account_id = ?1 AND mailbox = ?2",
+            params![account_id, mailbox],
+            |row| Ok((row.get::<_, i64>(0)? as u32, row.get::<_, i64>(1)? as u32)),
+        )
+        .optional()
+        .map_err(|e| format!("读取同步状态失败：{e}"))
+    }
+
+    pub fn set_sync_state(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uidvalidity: u32,
+        last_uid: u32,
+    ) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO mail_sync (account_id, mailbox, uidvalidity, last_uid, synced_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(account_id, mailbox) DO UPDATE SET
+               uidvalidity = excluded.uidvalidity, last_uid = excluded.last_uid, synced_at = excluded.synced_at",
+            params![account_id, mailbox, uidvalidity as i64, last_uid as i64, now()],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("保存同步状态失败：{e}"))
+    }
+
+    /// UIDVALIDITY 变了（服务端重建过邮箱）就整体重来。
+    pub fn clear_mailbox(&self, account_id: &str, mailbox: &str) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM mail_messages WHERE account_id = ?1 AND mailbox = ?2",
+            params![account_id, mailbox],
+        )
+        .map_err(|e| format!("清理邮件缓存失败：{e}"))?;
+        conn.execute(
+            "DELETE FROM mail_bodies WHERE account_id = ?1 AND mailbox = ?2",
+            params![account_id, mailbox],
+        )
+        .map_err(|e| format!("清理正文缓存失败：{e}"))?;
+        conn.execute(
+            "DELETE FROM mail_sync WHERE account_id = ?1 AND mailbox = ?2",
+            params![account_id, mailbox],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("清理同步状态失败：{e}"))
+    }
+
+    /* ---------------- 草稿 ---------------- */
+
+    pub fn drafts(&self, account_id: &str) -> Result<Vec<MailDraft>, String> {
+        let conn = self.conn()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT id, to_addr, cc_addr, subject, body, attachments, in_reply_to, refs, updated_at
+                 FROM mail_drafts WHERE account_id = ?1
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| format!("准备查询失败：{e}"))?;
+        statement
+            .query_map(params![account_id], |row| {
+                let attachments: String = row.get(5)?;
+                let refs: String = row.get(7)?;
+                Ok(MailDraft {
+                    id: row.get(0)?,
+                    to: row.get(1)?,
+                    cc: row.get(2)?,
+                    subject: row.get(3)?,
+                    body: row.get(4)?,
+                    attachments: serde_json::from_str(&attachments).unwrap_or_default(),
+                    in_reply_to: row.get(6)?,
+                    references: serde_json::from_str(&refs).unwrap_or_default(),
+                    updated_at: row.get(8)?,
+                })
+            })
+            .map_err(|e| format!("读取草稿失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取草稿失败：{e}"))
+    }
+
+    /// 有 `id` 就更新，没有就按时间戳生成新 id。返回草稿 id。
+    pub fn save_draft(&self, account_id: &str, input: &DraftInput) -> Result<String, String> {
+        let conn = self.conn()?;
+        let id = input
+            .id
+            .clone()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| format!("d{}", now_millis()));
+        let attachments = serde_json::to_string(&input.attachments).unwrap_or_else(|_| "[]".into());
+        let references = serde_json::to_string(&input.references).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT INTO mail_drafts
+               (account_id, id, to_addr, cc_addr, subject, body, attachments, in_reply_to, refs, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(account_id, id) DO UPDATE SET
+               to_addr = excluded.to_addr, cc_addr = excluded.cc_addr,
+               subject = excluded.subject, body = excluded.body,
+               attachments = excluded.attachments, in_reply_to = excluded.in_reply_to,
+               refs = excluded.refs, updated_at = excluded.updated_at",
+            params![
+                account_id,
+                id,
+                input.to,
+                input.cc,
+                input.subject,
+                input.body,
+                attachments,
+                input.in_reply_to,
+                references,
+                now(),
+            ],
+        )
+        .map_err(|e| format!("保存草稿失败：{e}"))?;
+        Ok(id)
+    }
+
+    pub fn delete_draft(&self, account_id: &str, id: &str) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM mail_drafts WHERE account_id = ?1 AND id = ?2",
+            params![account_id, id],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("删除草稿失败：{e}"))
+    }
+}
+
+fn now_millis() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default()
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+fn migrate(conn: &Connection) -> Result<(), String> {
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| format!("读取邮件库版本失败：{e}"))?;
+    if version < 1 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS mail_messages (
+               account_id  TEXT    NOT NULL,
+               mailbox     TEXT    NOT NULL,
+               uid         INTEGER NOT NULL,
+               uidvalidity INTEGER NOT NULL,
+               subject     TEXT    NOT NULL,
+               from_addr   TEXT    NOT NULL,
+               from_name   TEXT    NOT NULL,
+               date        TEXT,
+               flags       TEXT    NOT NULL,
+               seen        INTEGER NOT NULL,
+               PRIMARY KEY (account_id, mailbox, uid)
+             );
+             CREATE INDEX IF NOT EXISTS mail_messages_page
+               ON mail_messages(account_id, mailbox, uid DESC);
+             CREATE INDEX IF NOT EXISTS mail_messages_unread
+               ON mail_messages(account_id, seen);
+             CREATE TABLE IF NOT EXISTS mail_bodies (
+               account_id TEXT    NOT NULL,
+               mailbox    TEXT    NOT NULL,
+               uid        INTEGER NOT NULL,
+               subject    TEXT    NOT NULL,
+               from_addr  TEXT    NOT NULL,
+               from_name  TEXT    NOT NULL,
+               to_addr    TEXT    NOT NULL,
+               cc_addr    TEXT    NOT NULL,
+               date       TEXT,
+               text       TEXT,
+               html       TEXT,
+               cached_at  INTEGER NOT NULL,
+               PRIMARY KEY (account_id, mailbox, uid)
+             );
+             CREATE TABLE IF NOT EXISTS mail_sync (
+               account_id  TEXT    NOT NULL,
+               mailbox     TEXT    NOT NULL,
+               uidvalidity INTEGER NOT NULL,
+               last_uid    INTEGER NOT NULL,
+               synced_at   INTEGER NOT NULL,
+               PRIMARY KEY (account_id, mailbox)
+             );
+             PRAGMA user_version = 1;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移邮件库失败：{e}"))?;
+    }
+    if version < 2 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS mail_drafts (
+               account_id TEXT    NOT NULL,
+               id         TEXT    NOT NULL,
+               to_addr    TEXT    NOT NULL,
+               cc_addr    TEXT    NOT NULL,
+               subject    TEXT    NOT NULL,
+               body       TEXT    NOT NULL,
+               updated_at INTEGER NOT NULL,
+               PRIMARY KEY (account_id, id)
+             );
+             CREATE INDEX IF NOT EXISTS mail_drafts_recent
+               ON mail_drafts(account_id, updated_at DESC);
+             PRAGMA user_version = 2;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移草稿表失败：{e}"))?;
+    }
+    if version < 3 {
+        // 附件元数据随正文缓存一起存，离线也能看到附件列表；草稿同样记本地路径。
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE mail_bodies ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE mail_drafts ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]';
+             PRAGMA user_version = 3;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移附件列失败：{e}"))?;
+    }
+    if version < 4 {
+        // 会话串接所需的 RFC 5322 头；正文与草稿都要带，离线回复才不会断线程。
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE mail_bodies ADD COLUMN message_id TEXT;
+             ALTER TABLE mail_bodies ADD COLUMN refs TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE mail_drafts ADD COLUMN in_reply_to TEXT;
+             ALTER TABLE mail_drafts ADD COLUMN refs TEXT NOT NULL DEFAULT '[]';
+             PRAGMA user_version = 4;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移会话头失败：{e}"))?;
+    }
+    if version < 5 {
+        // 列表聚合所需的会话根；旧行留空，下次同步自然补齐。
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE mail_messages ADD COLUMN thread_id TEXT NOT NULL DEFAULT '';
+             PRAGMA user_version = 5;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移会话根失败：{e}"))?;
+    }
+    if version < 6 {
+        // 补 threaded 标记（转发通常没有 References）与 Exchange `Thread-Index`。
+        // 旧行 thread_id 是 v5 算的，无法判断来源，统一清空让同步重新回填。
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE mail_messages ADD COLUMN threaded INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE mail_messages ADD COLUMN thread_index TEXT NOT NULL DEFAULT '';
+             UPDATE mail_messages SET thread_id = '';
+             PRAGMA user_version = 6;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移会话标记失败：{e}"))?;
+    }
+    if version < 7 {
+        // v6 曾在只加了 threaded 时就打了 user_version=6，之后才补 thread_index；
+        // 这样的库版本号已到位、列却缺失，写入会一直失败。这里按列是否存在补齐，
+        // 不只看版本号，避免迁移号被提前消耗。
+        add_column_if_missing(conn, "mail_messages", "threaded", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column_if_missing(conn, "mail_messages", "thread_index", "TEXT NOT NULL DEFAULT ''")?;
+        conn.execute_batch(
+            "BEGIN;
+             UPDATE mail_messages SET thread_id = '';
+             PRAGMA user_version = 7;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移会话索引失败：{e}"))?;
+    }
+    Ok(())
+}
+
+/// SQLite 没有 `ADD COLUMN IF NOT EXISTS`，按实际列名补，
+/// 保证「版本已打标但列没加上」的库也能自愈。
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), String> {
+    let existing: Vec<String> = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("读取表结构失败：{e}"))?
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| format!("读取表结构失败：{e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取表结构失败：{e}"))?;
+    if existing.iter().any(|name| name == column) {
+        return Ok(());
+    }
+    conn.execute_batch(&format!(
+        "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+    ))
+    .map_err(|e| format!("补列 {table}.{column} 失败：{e}"))
+}
+
+/// `mail_messages` 的公共列映射：列顺序必须与查询的 SELECT 一致。
+fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageSummary> {
+    let flags: String = row.get(5)?;
+    let thread_id: String = row.get(7)?;
+    let thread_index: String = row.get(9)?;
+    Ok(MessageSummary {
+        uid: row.get(0)?,
+        subject: row.get(1)?,
+        from: row.get(2)?,
+        from_name: row.get(3)?,
+        date: row.get(4)?,
+        flags: flags
+            .split(',')
+            .filter(|flag| !flag.is_empty())
+            .map(str::to_string)
+            .collect(),
+        seen: row.get::<_, i64>(6)? != 0,
+        thread_id: if thread_id.is_empty() {
+            None
+        } else {
+            Some(thread_id)
+        },
+        threaded: row.get::<_, i64>(8)? != 0,
+        thread_index: if thread_index.is_empty() {
+            None
+        } else {
+            Some(thread_index)
+        },
+    })
+}
+
+/// 生成 `?n, ?n+1, ...` 形式的占位符列表。
+fn placeholders(count: usize, start: usize) -> String {
+    (0..count)
+        .map(|index| format!("?{}", start + index))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/* ---------------- Tauri commands ---------------- */
+
+#[tauri::command]
+pub async fn mail_cached_page(
+    db: State<'_, MailDb>,
+    account_id: String,
+    mailbox: String,
+    offset: u32,
+    limit: u32,
+) -> Result<MessagePage, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || db.page(&account_id, &mailbox, offset, limit))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mail_thread(
+    db: State<'_, MailDb>,
+    account_id: String,
+    thread_ids: Vec<String>,
+    thread_indexes: Vec<String>,
+) -> Result<Vec<MailThreadItem>, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        db.thread_items(&account_id, &thread_ids, &thread_indexes, 200)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mail_cached_body(    db: State<'_, MailDb>,
+    account_id: String,
+    mailbox: String,
+    uid: u32,
+) -> Result<Option<MailBody>, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || db.body(&account_id, &mailbox, uid))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mail_unread(
+    db: State<'_, MailDb>,
+    account_id: String,
+) -> Result<Vec<MailboxUnread>, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || db.unread(&account_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mail_drafts(db: State<'_, MailDb>, account_id: String) -> Result<Vec<MailDraft>, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || db.drafts(&account_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mail_draft_save(
+    db: State<'_, MailDb>,
+    account_id: String,
+    draft: DraftInput,
+) -> Result<String, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || db.save_draft(&account_id, &draft))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mail_draft_delete(
+    db: State<'_, MailDb>,
+    account_id: String,
+    id: String,
+) -> Result<(), String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || db.delete_draft(&account_id, &id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(uid: u32, seen: bool) -> MessageSummary {
+        MessageSummary {
+            uid,
+            subject: format!("s{uid}"),
+            from: "a@b.c".into(),
+            from_name: "A".into(),
+            date: None,
+            flags: vec![],
+            seen,
+            thread_id: None,
+            threaded: false,
+            thread_index: None,
+        }
+    }
+
+    #[test]
+    fn pages_newest_first_and_counts_unread() {
+        let db = MailDb::in_memory().unwrap();
+        db.upsert_summaries("me", "INBOX", 7, &[summary(1, true), summary(2, false), summary(3, false)])
+            .unwrap();
+        let page = db.page("me", "INBOX", 0, 2).unwrap();
+        assert_eq!(page.total, 3);
+        assert_eq!(page.items.iter().map(|i| i.uid).collect::<Vec<_>>(), vec![3, 2]);
+
+        let unread = db.unread("me").unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].unread, 2);
+
+        db.mark_seen("me", "INBOX", 2, true).unwrap();
+        assert_eq!(db.unread("me").unwrap()[0].unread, 1);
+
+        // 标记未读会重新计入未读；删除后列表与未读都不再包含它。
+        db.mark_seen("me", "INBOX", 2, false).unwrap();
+        assert_eq!(db.unread("me").unwrap()[0].unread, 2);
+        db.remove_messages("me", "INBOX", &[2]).unwrap();
+        assert_eq!(db.page("me", "INBOX", 0, 10).unwrap().total, 2);
+        assert_eq!(db.unread("me").unwrap()[0].unread, 1);
+        // 其它账号同名文件夹不受影响。
+        db.upsert_summaries("other", "INBOX", 7, &[summary(2, false)]).unwrap();
+        assert_eq!(db.page("other", "INBOX", 0, 10).unwrap().total, 1);
+    }
+
+    #[test]
+    fn clears_mailbox_on_uidvalidity_reset() {
+        let db = MailDb::in_memory().unwrap();
+        db.upsert_summaries("me", "INBOX", 7, &[summary(9, false)]).unwrap();
+        db.set_sync_state("me", "INBOX", 7, 9).unwrap();
+        db.clear_mailbox("me", "INBOX").unwrap();
+        assert_eq!(db.page("me", "INBOX", 0, 10).unwrap().total, 0);
+        assert!(db.sync_state("me", "INBOX").unwrap().is_none());
+    }
+
+    #[test]
+    fn drafts_roundtrip_and_update_in_place() {
+        let db = MailDb::in_memory().unwrap();
+        let first = db
+            .save_draft(
+                "me",
+                &DraftInput {
+                    id: None,
+                    to: "a@b.c".into(),
+                    cc: String::new(),
+                    subject: "hi".into(),
+                    body: "body".into(),
+                    attachments: vec![],
+                    in_reply_to: None,
+                    references: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(db.drafts("me").unwrap().len(), 1);
+
+        db.save_draft(
+            "me",
+            &DraftInput {
+                id: Some(first.clone()),
+                to: "a@b.c".into(),
+                cc: "c@d.e".into(),
+                subject: "hi2".into(),
+                body: "body2".into(),
+                attachments: vec!["/tmp/a.pdf".into()],
+                in_reply_to: Some("<orig@example.com>".into()),
+                references: vec!["<root@example.com>".into()],
+            },
+        )
+        .unwrap();
+        let drafts = db.drafts("me").unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].subject, "hi2");
+        assert_eq!(drafts[0].cc, "c@d.e");
+        assert_eq!(drafts[0].attachments, vec!["/tmp/a.pdf".to_string()]);
+        assert_eq!(drafts[0].in_reply_to.as_deref(), Some("<orig@example.com>"));
+        assert_eq!(drafts[0].references, vec!["<root@example.com>".to_string()]);
+
+        db.delete_draft("me", &first).unwrap();
+        assert!(db.drafts("me").unwrap().is_empty());
+    }
+
+    #[test]
+    fn thread_id_roundtrips_through_cache() {
+        let db = MailDb::in_memory().unwrap();
+        let mut item = summary(2, false);
+        item.thread_id = Some("root@x".into());
+        item.threaded = true;
+        item.thread_index = Some("adv0hbkflmh4trpgto2npe".into());
+        db.upsert_summaries("me", "INBOX", 1, &[item]).unwrap();
+        let page = db.page("me", "INBOX", 0, 10).unwrap();
+        assert_eq!(page.items[0].thread_id.as_deref(), Some("root@x"));
+        assert!(page.items[0].threaded);
+        assert_eq!(
+            page.items[0].thread_index.as_deref(),
+            Some("adv0hbkflmh4trpgto2npe")
+        );
+    }
+
+    #[test]
+    fn rows_without_thread_root_get_uid_placeholder() {
+        let db = MailDb::in_memory().unwrap();
+        let mut a = summary(1, false);
+        a.thread_id = Some("root@x".into());
+        // 没有 Message-ID 的邮件（thread_id 为空）。
+        let b = summary(2, false);
+        db.upsert_summaries("me", "INBOX", 1, &[a, b]).unwrap();
+        let page = db.page("me", "INBOX", 0, 10).unwrap();
+        let item = page.items.iter().find(|item| item.uid == 2).unwrap();
+        assert_eq!(item.thread_id.as_deref(), Some("uid:2"));
+        // 占位后不应再被当成待回填的行，否则每轮同步都会重复拉取。
+        assert!(db.stale_thread_uids("me", "INBOX", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrate_repairs_missing_thread_index_when_version_is_already_6() {
+        // 模拟被 v6 提前打标的库：有 threaded、没有 thread_index。
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE mail_messages (
+               account_id  TEXT    NOT NULL,
+               mailbox     TEXT    NOT NULL,
+               uid         INTEGER NOT NULL,
+               uidvalidity INTEGER NOT NULL,
+               subject     TEXT    NOT NULL,
+               from_addr   TEXT    NOT NULL,
+               from_name   TEXT    NOT NULL,
+               date        TEXT,
+               flags       TEXT    NOT NULL,
+               seen        INTEGER NOT NULL,
+               thread_id   TEXT    NOT NULL DEFAULT '',
+               threaded    INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY (account_id, mailbox, uid)
+             );
+             PRAGMA user_version = 6;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(mail_messages)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(columns.iter().any(|name| name == "thread_index"), "{columns:?}");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 7);
+    }
+
+    #[test]
+    fn thread_items_spans_mailboxes_and_matches_ti() {
+        let db = MailDb::in_memory().unwrap();
+        let mut inbox = summary(10, false);
+        inbox.thread_id = Some("root@x".into());
+        inbox.threaded = true;
+        let mut sent = summary(7, true);
+        sent.thread_id = Some("root@x".into());
+        sent.threaded = true;
+        // 只有 Thread-Index 的转发：靠 ti 键跨文件夹命中。
+        let mut forward = summary(9, false);
+        forward.thread_index = Some("adv0hbkflmh4trpgto2npe".into());
+        db.upsert_summaries("me", "INBOX", 1, &[inbox, forward]).unwrap();
+        db.upsert_summaries("me", "Sent", 1, &[sent]).unwrap();
+
+        let by_id = db.thread_items("me", &["root@x".into()], &[], 50).unwrap();
+        assert_eq!(by_id.len(), 2);
+        assert_eq!(by_id.iter().filter(|item| item.mailbox == "Sent").count(), 1);
+
+        let by_ti = db
+            .thread_items("me", &[], &["adv0hbkflmh4trpgto2npe".into()], 50)
+            .unwrap();
+        assert_eq!(by_ti.len(), 1);
+        assert_eq!(by_ti[0].message.uid, 9);
+
+        // 账号隔离 + 空键不查全表
+        assert!(db.thread_items("other", &["root@x".into()], &[], 50).unwrap().is_empty());
+        assert!(db.thread_items("me", &[], &[], 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn body_cache_keeps_attachment_metadata() {
+        let db = MailDb::in_memory().unwrap();
+        let body = MailBody {
+            uid: 5,
+            subject: "s".into(),
+            from: "a@b.c".into(),
+            from_name: "A".into(),
+            to: "me@b.c".into(),
+            cc: String::new(),
+            date: None,
+            text: Some("hello".into()),
+            html: None,
+            attachments: vec![crate::mail::MailAttachment {
+                index: 0,
+                name: "报表.xlsx".into(),
+                mime: "application/vnd.ms-excel".into(),
+                size: 1024,
+                inline: false,
+            }],
+            message_id: Some("<m5@example.com>".into()),
+            references: vec!["<m1@example.com>".into()],
+        };
+        db.save_body("me", "INBOX", &body).unwrap();
+        let cached = db.body("me", "INBOX", 5).unwrap().expect("cached body");
+        assert_eq!(cached.attachments.len(), 1);
+        assert_eq!(cached.attachments[0].name, "报表.xlsx");
+        assert_eq!(cached.attachments[0].size, 1024);
+        assert_eq!(cached.message_id.as_deref(), Some("<m5@example.com>"));
+        assert_eq!(cached.references, vec!["<m1@example.com>".to_string()]);
+
+        // 切号不串：正文、草稿、列表都按 account_id 隔离。
+        assert!(db.body("other", "INBOX", 5).unwrap().is_none());
+        db.save_draft(
+            "me",
+            &DraftInput {
+                id: None,
+                to: "a@b.c".into(),
+                cc: String::new(),
+                subject: "隔离".into(),
+                body: "body".into(),
+                attachments: vec![],
+                in_reply_to: None,
+                references: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(db.drafts("me").unwrap().len(), 1);
+        assert!(db.drafts("other").unwrap().is_empty());
+        assert!(db.page("other", "INBOX", 0, 10).unwrap().items.is_empty());
+        assert!(db.unread("other").unwrap().is_empty());
+        assert!(db
+            .thread_items("other", &["m5@example.com".into()], &[], 10)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn reopens_file_and_resumes_sync_state() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "yx-mail-test-{}-{stamp}.db",
+            std::process::id()
+        ));
+        {
+            let db = MailDb::from_path(&path).unwrap();
+            db.upsert_summaries("me", "INBOX", 7, &[summary(3, false)])
+                .unwrap();
+            db.set_sync_state("me", "INBOX", 7, 3).unwrap();
+            db.save_draft(
+                "me",
+                &DraftInput {
+                    id: None,
+                    to: "a@b.c".into(),
+                    cc: String::new(),
+                    subject: "重启续读".into(),
+                    body: "body".into(),
+                    attachments: vec![],
+                    in_reply_to: None,
+                    references: vec![],
+                },
+            )
+            .unwrap();
+        }
+        {
+            let db = MailDb::from_path(&path).unwrap();
+            assert_eq!(db.sync_state("me", "INBOX").unwrap(), Some((7, 3)));
+            assert_eq!(db.page("me", "INBOX", 0, 10).unwrap().total, 1);
+            assert_eq!(db.unread("me").unwrap()[0].unread, 1);
+            assert_eq!(db.drafts("me").unwrap().len(), 1);
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+}

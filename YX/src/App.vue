@@ -15,6 +15,7 @@ import { useWeMeetStore } from './stores/wemeet'
 import { usePreferencesStore } from './stores/preferences'
 import { useUiStore } from './stores/ui'
 import { useUpdatesStore } from './stores/updates'
+import { startMailBadge, stopMailBadge } from './stores/mailUnread'
 import { authService } from './services/auth'
 import { initNotificationClick, showMainWindow } from './services/notifications'
 import UploadProgress from './components/UploadProgress.vue'
@@ -61,6 +62,8 @@ onMounted(async () => {
   // IM 连接是全局的：不能随聊天页卸载而断开（否则切到其它页面就显示"未连接"）
   if (auth.isLoggedIn) {
     im.start()
+    // 邮件未读并入托盘/Dock 角标（与 IM 合并），后台定时增量同步 INBOX
+    startMailBadge()
     // 会议只登记事件监听，真正初始化等到用户点「发起/加入」
     void wemeet.start()
   }
@@ -71,9 +74,11 @@ watch(
   (logged) => {
     if (logged) {
       void prefs.load().then(() => im.start())
+      startMailBadge()
       void wemeet.start()
     } else {
       im.stop()
+      stopMailBadge()
       // 退出登录：释放 SDK 并清掉该账号的会议缓存（与官方 cleanWeMeetCache 一致）
       wemeet.stop(true)
     }

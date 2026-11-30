@@ -75,6 +75,8 @@ import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { DEFAULT_CONFIG } from '../services/config'
+import { bindLoginPassword } from '../services/mail'
+import { startMailBadge } from '../stores/mailUnread'
 import {
   clearCreds,
   decodeSavedPassword,
@@ -132,6 +134,14 @@ async function doLogin() {
   }
   const ok = await auth.login(username.value, password.value)
   if (!ok) return false
+  // 邮箱与云上越秀共用同一套账号密码：登录成功即同步给邮箱（写系统钥匙串）。
+  try {
+    await bindLoginPassword(username.value, password.value)
+    // 账号可能刚切换：重置托盘/角标的邮件计数来源，避免沿用上一个账号的缓存。
+    startMailBadge()
+  } catch (e: any) {
+    auth.log('同步邮箱密码失败（不阻断登录）：' + (e?.message || e))
+  }
   const useRemember = remember.value || autoLogin.value
   if (useRemember) {
     saveCreds({
@@ -144,7 +154,12 @@ async function doLogin() {
     clearCreds()
   }
   password.value = ''
-  await router.replace('/chat')
+  // 回到上次停留的页面；没有记录时仍进聊天。
+  const lastRoute = localStorage.getItem('yx.lastRoute')
+  const target = lastRoute && lastRoute.startsWith('/') && !lastRoute.startsWith('/login')
+    ? lastRoute
+    : '/chat'
+  await router.replace(target)
   return true
 }
 

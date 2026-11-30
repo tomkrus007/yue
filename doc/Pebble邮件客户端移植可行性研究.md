@@ -6,9 +6,9 @@
 
 **技术上可移植，推荐复用 Rust 邮件核心和必要的调度逻辑，在 YX 内用 Vue 重写界面；不建议把整个 Pebble 应用嵌进来。** 两边都是 Tauri 2，原生运行时接近；Pebble 前端是 React 19、Zustand、TanStack Query，不能直接当 Vue 组件使用。其源码已包含 IMAP/SMTP、POP3、Gmail API、Microsoft Graph、本地同步、MIME 解析、附件、搜索和隐私清洗，具有实质复用价值。[依赖清单](https://github.com/QingJ01/Pebble/blob/ee291693bda113767b59bbd291288084801e4a50/package.json)、[Rust 工作区](https://github.com/QingJ01/Pebble/blob/ee291693bda113767b59bbd291288084801e4a50/Cargo.toml)、[邮件模块](https://github.com/QingJ01/Pebble/blob/ee291693bda113767b59bbd291288084801e4a50/crates/pebble-mail/src/lib.rs)。
 
-“做一个通用邮箱客户端”与“接入越秀企业邮箱”是两个问题。前者已有较好的实现基础；后者尚有决定性缺口：本仓逆向资料只确认原版邮箱入口 `https://coremail.yuexiu.com/cmcuapi/yxsso/oauth2`，它是 Coremail 单点入口，不能据此推出 IMAP/SMTP 地址、开放状态或认证方式。**不能把 YX AccessToken 直接当邮箱密码，也不能承诺无感登录。** 依据：[本仓原版模块记录](../yx-cloud-kb/repo/analysis/report.md)（约第 549 行）。
+“做一个通用邮箱客户端”与“接入越秀企业邮箱”是两个问题。前者已有较好的实现基础；后者的接入面已部分探明：Web 版分析确认 `mail.yuexiu-finance.com` 的 IMAP `993` 与 SMTP `465`（隐式 TLS）返回 Coremail 服务欢迎语，证书 `*.yuexiu-finance.com` 校验通过；`143/25/587/110/995` 无可用服务，且没有 OWA/EWS/ActiveSync。**认证方式（邮箱密码还是「客户端专用密码」）尚未验证**，仍不能承诺无感登录，也不能把 YX AccessToken 直接当邮箱密码。详见 [`Coremail-Web版技术分析与接入评估.md`](./Coremail-Web版技术分析与接入评估.md)；原版模块记录见 [本仓原版模块记录](../yx-cloud-kb/repo/analysis/report.md)（约第 549 行）。
 
-先确认目标邮箱是否开放 IMAP/SMTP、TLS/STARTTLS、内外网可达性、邮箱用户名、独立密码/客户端授权码，以及是否必须走专用 Coremail 接口。若只能走 Webmail SSO，Pebble 的协议核心不能直接解决接入问题；可先保留外部浏览器入口，另做协议适配研究。
+下一步需要用专用测试账号确认 IMAP/SMTP 的认证方式、是否限制 IP/设备、是否强制国密套件，以及目录枚举和收发行为；端口与 TLS 已确认可达。若认证不通过、只能走 Webmail SSO，Pebble 的协议核心不能直接解决接入问题；可先保留外部浏览器入口，另做协议适配研究。
 
 ## 可复用实现及实际边界
 

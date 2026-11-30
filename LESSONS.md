@@ -168,3 +168,24 @@
 - **原因**：这句是 `tauri-plugin-updater` 的 `Error::ReleaseNotFound`，条件是端点返回**非 2xx**（网络/TLS 失败会另报 reqwest 错误）。Release 一旦被 build job 公开就成了 `releases/latest`，而 `latest.json` 要等 `manifest` job 跑完才挂上去，中间这几分钟端点就是 404；任一平台打包失败导致 `manifest` 被 skip 时，这个 404 会永久存在。
 - **做法**：CI 改「草稿 → 发布」两段式（build job `draft: true`，manifest job 挂完清单再 `draft: false`），`releases/latest` 永远只在清单就绪后才切过去；客户端把该文案译成「暂时无法获取更新信息，请稍后重试」，原文只打控制台。
 - **排查顺序**：先看 `gh run list` / Actions 里 build 与 manifest 的时间差、`releases?per_page=5` 的 asset `created_at`，再看本机网络。curl 通 ≠ 客户端当时通。
+
+## 已发布的 SQLite 迁移版本号不能再往里加列
+
+- **现象**：邮件同步报 `table mail_messages has no column named thread_index`，但代码里明明有 `ALTER TABLE ... ADD COLUMN thread_index`。
+- **原因**：`mail.db` 的 v6 迁移最初只加 `threaded`，跑过一次后 `user_version` 已是 6；后来需要 `thread_index` 时直接改 v6 的语句，版本号没变，`if version < 6` 不再成立，列永远加不上，写入直接失败。
+- **做法**：迁移以发布过的版本号为界只增不改；需要补列时新开版本（如 v7）并用 `PRAGMA table_info` 检查列是否存在再 `ADD COLUMN`（SQLite 没有 `ADD COLUMN IF NOT EXISTS`），让「版本已打标但列缺失」的库自愈。
+- **自测**：加一个用旧 schema + 新 `user_version` 建库、再跑 `migrate` 的单测，断言缺的列被补上、版本号前进。
+
+## Coremail 不支持 IMAP MOVE，且 EXPUNGE 后 UID SEARCH 有可见性延迟
+
+- **现象**：`mail_move` 直接调 `uid_mv` 报 `BAD command not support`；降级 COPY + `\Deleted` + `UID EXPUNGE` 返回 OK，但同一条连接里 `UID SEARCH ALL` 仍能看到刚删的 UID。
+- **原因**：Coremail 的 `CAPABILITY` 只广告 `IMAP4REV1 XLIST SPECIAL-USE ID LITERAL+ STARTTLS APPENDLIMIT=20971520 UIDPLUS`，没有 `MOVE`；`UID EXPUNGE` 在当前会话的 SEARCH 视图里有延迟，重连后立即正确。`SELECT` 返回的 `EXISTS` 对刚 COPY 过的文件夹也可能短暂为 0，但 `UID SEARCH` 正常。
+- **做法**：移动前先读 `CAPABILITY`，有 `MOVE` 才用 `UID MOVE`，否则固定 COPY + `\Deleted` + `UID EXPUNGE`（`UID EXPUNGE` 失败再退回全文件夹 `EXPUNGE`）。验收/自测不要在同一条连接里断言删除生效：操作后 `logout`，新连接再 `SELECT` + `UID SEARCH` 确认；也不要只信 `SELECT EXISTS`，它对新建/刚写入的文件夹会短暂报 0。真实演练见 `mail.rs` 的 `live_move_delete_in_temp_mailbox`（默认 `#[ignore]`）。
+
+## 用 macOS Accessibility 自动点验 Tauri WebView 的注意点
+
+- **窗口可能“存在但拿不到”**：重启后 `System Events` 一开始 `count of windows` 为 0，用 `AXUIElementCreateApplication(pid)` 直接读 `AXWindows` 也是 0；窗口真正挂好后再读即可。托盘/隐藏逻辑下不要用「0 窗口」判定应用没启动。
+- **用 Swift + `AXUIElement` 而不是 AppleScript 深路径**：WebView 层级深且会随页面切换变化，内联长路径很容易 `-1719/-10003`；写一个小工具按 role/title/description 递归找元素，稳定得多。AppleScript 里 `row` 是保留字，变量不要叫 `row`。
+- **AX 树只暴露部分文本**：邮件列表行通常只有发送人/时间，主题在更深层或被合并；`AXStaticText` 的 `AXValue` 往往是实际文案，`AXTitle` 为空。
+- **HTML `<select>` 不能靠 `AXValue` 赋值**：`AXPopUpButton` 的 `AXValue` 可写但不会生效；要先对控件做真实鼠标点击（`CGEvent`）展开菜单，再对 `AXMenuItem` 执行 `AXPress`，最后点「移动」等提交按钮。`AXMenuItem` 需要单独一次点击，不会自动提交表单。
+- **二次确认按钮有时限**：删除确认 3 秒过期，必须在同一条命令里连续点「删除 → 确认删除」，分两次工具调用通常来不及。

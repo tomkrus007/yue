@@ -39,6 +39,12 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 # 组件包是 tar.zst：zstd 解码要内置，macOS 的 bsdtar 没链 libzstd，会去 PATH 找命令
 zstd = "0.13"
 tar = "0.4"
+imap = "2.4"
+native-tls = "0.2"
+lettre = "0.11"
+utf7-imap = "0.3"
+keyring = "4"
+mail-parser = { version = "1", features = ["full_encoding"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "io-util"] }
