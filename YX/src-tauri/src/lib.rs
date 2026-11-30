@@ -18,6 +18,8 @@ mod mail_store;
 mod mail_transport;
 mod calendar;
 mod calendar_store;
+mod contacts_store;
+mod oab;
 use tauri::{menu::{Menu, MenuItem}, Manager, tray::{TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState}};
 
 #[tauri::command]
@@ -247,6 +249,8 @@ pub fn run() {
             app.manage(db);
             app.manage(mail_store::MailDb::open(app.handle())?);
             app.manage(calendar_store::CalendarDb::open(app.handle())?);
+            app.manage(contacts_store::ContactsDb::open(app.handle())?);
+            app.manage(oab::OabState::default());
             app.manage(component::InstallState::default());
             app.manage(store_upload::UploadSpool::default());
             app.manage(store_download::Downloads::default());
@@ -334,6 +338,15 @@ pub fn run() {
             mail::mail_save_password,
             mail::mail_password_saved,
             mail::mail_clear_password,
+            oab::oab_open_window,
+            oab::oab_hide_window,
+            oab::oab_sign_out,
+            oab::oab_status,
+            oab::oab_tree,
+            oab::oab_sync_tree,
+            oab::oab_members,
+            oab::oab_search,
+            oab::oab_auto_match,
             zt_sdk_status,
             zt_sdk_login,
             zt_sdk_logout,

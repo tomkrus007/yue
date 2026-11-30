@@ -5,10 +5,13 @@
     <main class="contacts-main">
       <header class="contacts-header" data-tauri-drag-region="deep">
         <div class="header-row">
-          <h2>通讯录</h2>
-          <button class="primary-btn" @click="createOpen = true">创建群组</button>
+          <div class="tabs">
+            <button :class="{ active: tab === 'mine' }" @click="tab = 'mine'">我的联系人</button>
+            <button :class="{ active: tab === 'org' }" @click="tab = 'org'">企业通讯录</button>
+          </div>
+          <button v-if="tab === 'mine'" class="primary-btn" @click="createOpen = true">创建群组</button>
         </div>
-        <div class="search-box">
+        <div v-if="tab === 'mine'" class="search-box">
           <input
             v-model="keyword"
             placeholder="输入中文名 / 账号搜索，如 陈 或 chen"
@@ -18,7 +21,9 @@
         </div>
       </header>
 
-      <div class="contacts-body" :style="bodyStyle">
+      <EnterpriseContacts v-if="tab === 'org'" @compose="composeTo" />
+
+      <div v-else class="contacts-body" :style="bodyStyle">
         <!-- 左栏：列表 -->
         <section class="list-col">
           <!-- 搜索结果 -->
@@ -150,6 +155,7 @@ import CreateGroupModal from '../components/CreateGroupModal.vue'
 import ContactDetailPanel from '../components/ContactDetailPanel.vue'
 import ContactAvatar from '../components/ContactAvatar.vue'
 import PaneResizer from '../components/PaneResizer.vue'
+import EnterpriseContacts from '../components/EnterpriseContacts.vue'
 import { useAuthStore } from '../stores/auth'
 import { useImStore } from '../stores/im'
 import { FromType } from '../services/im/types'
@@ -158,6 +164,8 @@ import type { ContactEntry } from '../services/contact-client'
 const auth = useAuthStore()
 const im = useImStore()
 const createOpen = ref(false)
+/** 顶部两栏：IM 联系人与企业通讯录（后者是 Coremail 组织树） */
+const tab = ref<'mine' | 'org'>('mine')
 const router = useRouter()
 const keyword = ref('')
 let timer: ReturnType<typeof setTimeout> | null = null
@@ -220,6 +228,11 @@ function onGroupLeft() {
   selected.value = null
 }
 
+/** 企业通讯录里的「写邮件」：带邮箱跳到邮件页并打开写信 */
+function composeTo(email: string) {
+  router.push({ path: '/mail', query: { to: email } })
+}
+
 /** 建群成功：本端本地补会话并直接打开聊天，再刷新通讯录群列表（对齐官方 OpenChat 行为） */
 function onGroupCreated(group: { id: string; name: string }) {
   createOpen.value = false
@@ -239,6 +252,14 @@ function onGroupCreated(group: { id: string; name: string }) {
 .contacts-header h2 { font-size: 15px; font-weight: 600; }
 .header-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: var(--titlebar-height); }
 .primary-btn { padding: 6px 14px; font-size: 13px; }
+.tabs { display: flex; gap: 4px; }
+.tabs button {
+  border: none; background: transparent; cursor: pointer;
+  font-size: 14px; font-weight: 600; color: var(--text-muted);
+  padding: 6px 10px; border-radius: 6px;
+}
+.tabs button:hover { background: var(--bg-subtle); }
+.tabs button.active { color: var(--text); background: var(--bg-subtle); }
 .search-box { position: relative; display: flex; align-items: center; }
 .search-box input { max-width: 520px; }
 .spinner { margin-left: 10px; font-size: 12px; color: var(--text-muted); }

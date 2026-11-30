@@ -204,3 +204,48 @@
 - **写 AXValue 会写到当前焦点元素**：对未聚焦的输入框设 `AXValue`，值可能落到别的已聚焦输入框（本次表现为地点写进了主题）。正确顺序是：先 `AXPress` 目标输入框，再 `AXFocused=true`，再 `AXValue`；每步之间留 100–200ms。
 - **按钮 `contains` 匹配会误点**：事件卡片的 accessible name 里含主题，按“删除”“取消”做 contains 会先命中卡片或“已取消”事件。自动化工具应优先精确匹配 `AXTitle`，找不到再退回 contains。
 - **二次确认计时器**：删除“确认”只有 3 秒，必须在同一条脚本里连续点击两次，跨工具调用通常已过期。
+
+## Coremail 企业通讯录（`oab:*`）只能靠内嵌 WebView 拿会话
+
+- **现象**：`POST https://mail.yuexiu-finance.com/coremail/oab:getDirectories` 是 404；改成
+  `/coremail/s?func=oab:getDirectories&sid=<sid>` 只带 `Coremail.sid` 又返回
+  `FA_SECURITY: Cookie not matched!`（HTTP 202）。用 Chrome 复用整份 Cookie 能通，但会话一过期就
+  只能报 `FA_INVALID_SESSION`，看不出是过期还是协议错。
+- **原因**：端点是 Coremail 的通用 RPC 网关（`?func=` 指定方法），网关要求**完整 Web 会话
+  Cookie**（`Coremail.sid`、`uid`、`JSESSIONID`、`tgw_l7_route`、`X-BackEndCookie` …），
+  少一个就判 `FA_SECURITY`。`uid` 的值是 URL 编码的邮箱（`%40`），解码后才能当账号标识。
+- **做法**：`sid`/Cookie 是 HttpOnly，页面 JS 读不到，浏览器外也拼不出。所以开一个**内嵌
+  WebView 窗口**让用户登录一次网页版邮箱，Rust 侧 `WebviewWindow::cookies()`（wry 走
+  `WKHTTPCookieStore.getAllCookies`）整份读出，之后所有 `oab:*` 请求都在 Rust 里用 `reqwest`
+  发（不进前端、不用加 capability 白名单）。请求头照探测脚本：`Accept: text/x-json`、
+  `Content-Type: text/x-json; tz="Asia/Shanghai"`、`Referer: .../coremail/XT/index.jsp?sid=`。
+
+## Tauri 的 `cookies()` 挂在 webview 上，窗口一销毁会话就没了
+
+- **现象**：会话窗口第一次关闭后 `oab_status` 立刻变 `closed`；`destroy` 后再想读 Cookie 无从读起。
+- **原因**：`WebviewWindow::cookies()` / `cookies_for_url()` 是 webview 的方法，没有「拿 AppHandle
+  读 WebKit Cookie 仓库」的公开 API；窗口销毁 = webview 销毁。
+- **做法**：会话窗口的 `CloseRequested` 里 `prevent_close()` + `hide()`，并加
+  `background_throttling(BackgroundThrottlingPolicy::Disabled)` 让隐藏后页面心跳继续跑；
+  只有「退出会话」才 `destroy()`。冷启动后由于没有窗口，状态只能是 `closed`，但 Cookie 在
+  WebKit 仓库里是持久的，点一次「登录」会直接落到已登录首页。
+- **验收技巧**：WKWebView 的 Cookie 存在 `~/Library/HTTPStorages/<bundle-id>.binarycookies`，
+  **不加密**（与 Chrome 的 v10 不同）。`scripts/coremail-probe/oab_rpc_probe.py --from-app`
+  就靠解析它来复验「应用内登录得到的会话」，不用碰钥匙串。
+  binarycookies 格式：`cook` + 页数（大端）+ 每页大小（大端）+ 每页（cookie 数 + 偏移表，
+  小端），每条记录里 domain/name/path/value 是相对记录起点的偏移 + NUL 结尾字符串。
+
+## 组织树与搜索的接口形状（别按直觉改）
+
+- `getDirectories` 的 `depth` 必须是 6：`depth:3` 只回 746 个节点，6 才有 3865 个（约
+  403 KB / 150 ms），耗时几乎不变。
+- 树里**没有成员**，成员只能按 `dn` 走 `listEx`（不递归，`start/limit`），所以「全公司所有人」
+  视图没做——那等于 3865 次请求。
+- `searchEx` 必须带 `dn` + `recursive`，且没有「全库」模式：组织树有三个并列根目录
+  （越秀资本 / 集团通讯录 / 特殊账号），要按根逐个查再合并去重。`searchKey` 是**无效参数**
+  （会回一批无关的 `gzf.*` 账号）。
+- 返回形状不统一：`searchEx` 回**纯邮箱字符串**数组，`listEx`/`autoMatch` 回**对象**
+  （`@id`/`@type`/`email`/`true_name`）。`autoMatch` 的参数是单数 `attrId`，`getDirectories`
+  是复数 `attrIds`。
+- 会话失效时常返回整张 HTML 登录页（HTTP 200/202 都可能）：非 JSON 响应一律按服务端错误报，
+  并把状态码和片段带上，否则只会得到「未知错误」。
