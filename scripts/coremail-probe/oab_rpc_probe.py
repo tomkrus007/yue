@@ -14,7 +14,13 @@
   python3 scripts/coremail-probe/oab_rpc_probe.py
   python3 scripts/coremail-probe/oab_rpc_probe.py --host mail.yuexiu-finance.com
 
-前提：Chrome 已登录网页版邮箱；首次运行可能弹 Keychain 授权。
+  # 验证 YX 自己内嵌 WebView 拿到的会话（Stage 3 验收用）
+  python3 scripts/coremail-probe/oab_rpc_probe.py --from-app
+
+前提：
+  - 默认模式：Chrome 已登录网页版邮箱；首次运行可能弹 Keychain 授权。
+  - `--from-app`：在 YX 里「通讯录 → 企业通讯录 → 登录」登录过一次（窗口可以关掉/隐藏）。
+    读的是 WKWebView 自己的 Cookie 仓库（未加密），不需要密码、不碰钥匙串。
 """
 
 from __future__ import annotations
@@ -28,6 +34,7 @@ import json
 import os
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -45,6 +52,8 @@ report = transport.report
 CHROME_COOKIE = os.path.expanduser(
     "~/Library/Application Support/Google/Chrome/{profile}/Cookies"
 )
+# WKWebView（Tauri）的持久 Cookie：macOS 存在 HTTPStorages 下的 binarycookies 里。
+APP_COOKIE = os.path.expanduser("~/Library/HTTPStorages/com.tom.YX.binarycookies")
 
 
 def keychain_password(item: str) -> str:
@@ -120,6 +129,57 @@ def load_chrome_cookies(host: str, profile: str, item: str) -> tuple[dict[str, s
         if value:
             jar[name] = value
             meta[name] = (expires or 0, bool(persistent))
+    return jar, meta
+
+
+def load_app_cookies(host: str, path: str = APP_COOKIE) -> tuple[dict[str, str], dict[str, tuple[int, bool]]]:
+    """从 YX 内嵌 WebView 的 Cookie 仓库读会话。
+
+    为什么这条路径值得留：Stage 3 的会话就是「用户在内嵌窗口里登录一次」得到的，这里读的
+    正是同一份 Cookie；能读通就说明 `oab_status` 的取 Cookie 逻辑和服务端会话都对得上。
+
+    WKWebView 的 binarycookies 不加密（和 Chrome 的 v10 不同），格式：
+    `cook` + 页数 + 每页大小 + 每页（cookie 数 + 偏移表），每条记录里 domain/name/path/value
+    都是相对记录起点的偏移 + NUL 结尾字符串。
+    """
+    if not os.path.exists(path):
+        raise RuntimeError(f"找不到 WebView Cookie 仓库：{path}（先在 YX 里打开一次企业通讯录登录窗口）")
+
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if data[:4] != b"cook":
+        raise RuntimeError("不是 binarycookies 格式")
+
+    pages = struct.unpack(">I", data[4:8])[0]
+    sizes = [struct.unpack(">I", data[8 + 4 * i:12 + 4 * i])[0] for i in range(pages)]
+    offset = 8 + 4 * pages
+    host_key = host.lower()
+    jar: dict[str, str] = {}
+    meta: dict[str, tuple[int, bool]] = {}
+    for size in sizes:
+        page = data[offset:offset + size]
+        offset += size
+        count = struct.unpack("<I", page[4:8])[0]
+        for index in range(count):
+            start = struct.unpack("<I", page[8 + 4 * index:12 + 4 * index])[0]
+            record = page[start:]
+
+            def text(at: int) -> str:
+                end = record.index(b"\x00", at)
+                return record[at:end].decode("utf-8", "replace")
+
+            domain_at, name_at, path_at, value_at = struct.unpack("<IIII", record[16:32])
+            domain = text(domain_at).lstrip(".").lower()
+            if not domain:
+                continue
+            if not (domain == host_key or host_key.endswith("." + domain)):
+                continue
+            name = text(name_at)
+            jar[name] = text(value_at)
+            expires = struct.unpack("<d", record[40:48])[0]
+            meta[name] = (int(expires) if expires > 0 else 0, True)
+    if not jar:
+        raise RuntimeError(f"WebView 里没有 {host} 的 Cookie；请在 YX 里登录一次企业通讯录")
     return jar, meta
 
 
@@ -316,10 +376,19 @@ def main() -> int:
     parser.add_argument("--keychain-item", default="Chrome Safe Storage")
     parser.add_argument("--search-key", default="peng.zhiqiang")
     parser.add_argument("--timeout", type=int, default=30)
+    parser.add_argument(
+        "--from-app",
+        action="store_true",
+        help="从 YX 内嵌 WebView 的 Cookie 仓库读会话（Stage 3 验收用，不需要钥匙串）",
+    )
+    parser.add_argument("--app-cookie", default=APP_COOKIE, help="WebView binarycookies 路径")
     args = parser.parse_args()
 
     try:
-        jar, meta = load_chrome_cookies(args.host, args.profile, args.keychain_item)
+        if args.from_app:
+            jar, meta = load_app_cookies(args.host, args.app_cookie)
+        else:
+            jar, meta = load_chrome_cookies(args.host, args.profile, args.keychain_item)
         sid = jar.get("Coremail.sid", "")
         expires, persistent = meta.get("Coremail.sid", (0, False))
         when = chrome_epoch(expires)

@@ -205,11 +205,11 @@
         <h3>{{ compose.draftId ? '编辑草稿' : '写信' }}</h3>
         <label>
           收件人
-          <input v-model.trim="compose.to" required placeholder="多个地址用逗号分隔" />
+          <RecipientField v-model="compose.to" placeholder="多个地址用逗号分隔，可输入姓名联想" />
         </label>
         <label>
           抄送
-          <input v-model.trim="compose.cc" placeholder="可留空" />
+          <RecipientField v-model="compose.cc" placeholder="可留空" :limit="5" />
         </label>
         <label>
           主题
@@ -245,8 +245,10 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import SideNav from '../components/SideNav.vue'
+import RecipientField from '../components/RecipientField.vue'
 import {
   MAIL_DEFAULTS,
   deriveMailAccount,
@@ -284,6 +286,8 @@ import {
   unreadOf,
 } from '../stores/mailUnread'
 
+const route = useRoute()
+const router = useRouter()
 const account = ref<MailAccount | null>(loadAccount())
 const folders = ref<MailFolder[]>([])
 const mailbox = ref('')
@@ -1145,6 +1149,13 @@ onMounted(async () => {
   startMailBadge()
   await connectSaved()
   startPolling()
+  // 通讯录里的「写邮件」：带邮箱跳过来，直接把收件人填好
+  const target = typeof route.query.to === 'string' ? route.query.to.trim() : ''
+  if (target) {
+    openCompose()
+    compose.to = target
+    void router.replace({ path: '/mail' })
+  }
 })
 
 onUnmounted(() => {
