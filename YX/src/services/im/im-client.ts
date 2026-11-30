@@ -12,6 +12,12 @@
  * - 死链判定改为「距最近下行帧 > 2.5 个心跳周期」，不再等心跳丢失计数凑满 3 次
  * - 监听 window online 事件，网络恢复立即重连并重置退避
  * - 登出（clearSession）后移除监听，网络事件不会把死连接拉起来
+ *
+ * 待机恢复优化（2026-12）：
+ * - 系统待机时 JS 定时器停走，唤醒后第一次 tick 会出现时钟跃迁；看门狗据此
+ *   在 1 秒内主动重建连接，不再等 25 秒心跳或 50 秒静默超时
+ * - 窗口回到前台 / 页面恢复可见时检查连接，静默过久或尚未鉴权就重建
+ * - CONNECTING / 等待 dAuthDone 都加超时，唤醒后网络未就绪不会无限挂着
  */
 import { Cmd } from './cmd'
 import { MsgType, FromType, isPlainTextMsg } from './types'
@@ -120,6 +126,15 @@ const READY = {
 /** 离线消息最多续拉 50 页，避免服务端异常时无限循环 */
 const MAX_OFFLINE_PAGES = 50
 
+/** 建连超时：待机唤醒后网络可能尚未恢复，CONNECTING 不能无限挂着 */
+const CONNECT_TIMEOUT_MS = 10_000
+/** 鉴权超时：onopen 后迟迟等不到 dAuthDone，同样按死链处理 */
+const AUTH_TIMEOUT_MS = 12_000
+/** 看门狗两次 tick 的正常间隔；超过该值说明进程被系统挂起过 */
+const WAKE_GAP_MS = 5_000
+/** 同一轮唤醒只重建一次，避免看门狗与 focus/visibility 叠加抖动 */
+const WAKE_DEBOUNCE_MS = 3_000
+
 function uuid(): string {
   return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
     const r = (Math.random() * 16) | 0
@@ -142,6 +157,17 @@ export class ImClient {
   private authFailures = 0
   private manualClose = false
   private onlineHandler: (() => void) | null = null
+  /** 建连 / 鉴权超时定时器：待机唤醒后不能只依赖 socket 事件 */
+  private connectTimer: ReturnType<typeof setTimeout> | null = null
+  private authTimer: ReturnType<typeof setTimeout> | null = null
+  private connectStartedAt = 0
+  /** 待机看门狗：系统休眠时定时器停走，唤醒后按时钟跃迁识别 */
+  private wakeTimer: ReturnType<typeof setInterval> | null = null
+  private wakeTickAt = 0
+  private wakeRecoverAt = 0
+  private focusHandler: (() => void) | null = null
+  private visibilityHandler: (() => void) | null = null
+  private pageshowHandler: ((event: Event) => void) | null = null
   private listeners = new Set<ImEventListener>()
   private _connected = false
   private mediaUploads = new WeakMap<File, Promise<string>>()
@@ -192,13 +218,18 @@ export class ImClient {
     if (this.ws) this.close()
     this.manualClose = false
     this.registerOnlineListener()
+    this.registerWakeListeners()
     const url = getServerPaths().embWebSocketUri
     this.emit({ type: 'log', data: `连接 ${url}` })
     const ws = new WebSocket(url)
     ws.binaryType = 'arraybuffer'
     this.ws = ws
+    this.connectStartedAt = Date.now()
+    this.armConnectTimeout(ws)
 
     ws.onopen = () => {
+      this.clearConnectTimer()
+      this.armAuthTimeout(ws)
       this._connected = true
       this.lastFrameAt = Date.now()
       this.emit({ type: 'open' })
@@ -210,6 +241,8 @@ export class ImClient {
       this.emit({ type: 'error', data: ev })
     }
     ws.onclose = (ev) => {
+      this.clearConnectTimer()
+      this.clearAuthTimer()
       const wasReady = this.authed
       this._connected = false
       this.authed = false
@@ -250,6 +283,111 @@ export class ImClient {
       this.init()
     }
     window.addEventListener('online', this.onlineHandler)
+  }
+
+  /**
+   * 待机/唤醒看门狗。系统休眠时定时器不推进，唤醒后的第一次 tick 会出现
+   * 远大于正常间隔的时钟跃迁；此时服务端多半已判定长连接失效，直接重建，
+   * 不再等下一次心跳（25 秒）或静默超时（50 秒）。
+   */
+  private registerWakeListeners(): void {
+    if (this.wakeTimer) return
+    this.wakeTickAt = Date.now()
+    this.wakeTimer = setInterval(() => {
+      const now = Date.now()
+      const gap = now - this.wakeTickAt
+      this.wakeTickAt = now
+      // 只看前台可见窗口：隐藏/最小化后浏览器本身会把定时器降频到分钟级，
+      // 那不是待机，不能据此反复重建连接；恢复可见时再由 visibilitychange 兜底。
+      const visible = typeof document === 'undefined' || document.visibilityState === 'visible'
+      if (visible && gap >= WAKE_GAP_MS) {
+        this.recoverFromWake(`系统休眠约 ${Math.round(gap / 1000)} 秒`)
+      }
+    }, 1000)
+    if (typeof window !== 'undefined' && !this.focusHandler) {
+      this.focusHandler = () => this.ensureConnection('窗口回到前台')
+      this.pageshowHandler = (event: Event) => {
+        if ((event as PageTransitionEvent).persisted) this.ensureConnection('页面从缓存恢复')
+      }
+      window.addEventListener('focus', this.focusHandler)
+      window.addEventListener('pageshow', this.pageshowHandler)
+    }
+    if (typeof document !== 'undefined' && !this.visibilityHandler) {
+      this.visibilityHandler = () => {
+        if (document.visibilityState === 'visible') this.ensureConnection('页面恢复可见')
+      }
+      document.addEventListener('visibilitychange', this.visibilityHandler)
+    }
+  }
+
+  /** 唤醒后不等心跳：睡眠期间心跳已停，连接不可信，直接重建。 */
+  private recoverFromWake(reason: string): void {
+    if (this.manualClose) return
+    const now = Date.now()
+    if (now - this.wakeRecoverAt < WAKE_DEBOUNCE_MS) return
+    this.wakeRecoverAt = now
+    this.emit({ type: 'log', data: `${reason}，立即重建连接` })
+    this.reconnect()
+  }
+
+  /** 前台恢复时检查长连接：健康则不动，静默过久或尚未鉴权才重建。 */
+  private ensureConnection(reason: string): void {
+    if (this.manualClose) return
+    if (this.authed) {
+      const silent = this.lastFrameAt ? Date.now() - this.lastFrameAt : Infinity
+      if (silent > 1500 * this.config.heartbeatInterval) {
+        this.recoverFromWake(`${reason}：连接静默 ${Math.round(silent / 1000)} 秒`)
+      }
+      return
+    }
+    // 刚发起的握手交给建连/鉴权超时处理，避免把正常流程打断
+    if (this.ws && Date.now() - this.connectStartedAt < CONNECT_TIMEOUT_MS + AUTH_TIMEOUT_MS) return
+    this.recoverFromWake(`${reason}：长连接未就绪`)
+  }
+
+  private clearConnectTimer(): void {
+    if (!this.connectTimer) return
+    clearTimeout(this.connectTimer)
+    this.connectTimer = null
+  }
+
+  private clearAuthTimer(): void {
+    if (!this.authTimer) return
+    clearTimeout(this.authTimer)
+    this.authTimer = null
+  }
+
+  /** 建连超时：CONNECTING 卡住时主动放弃，避免唤醒后一直等 WebSocket 自己超时 */
+  private armConnectTimeout(ws: WebSocket): void {
+    this.clearConnectTimer()
+    this.connectTimer = setTimeout(() => {
+      this.connectTimer = null
+      if (this.manualClose || this.ws !== ws) return
+      const state = ws.readyState
+      if (state === READY.OPEN || state === READY.CLOSED) return
+      this.emit({ type: 'log', data: '连接超时，立即重试' })
+      this.reconnect()
+    }, CONNECT_TIMEOUT_MS)
+  }
+
+  /** 鉴权超时：onopen 后等不到 dAuthDone 时按死链处理，连续失败再续期 token */
+  private armAuthTimeout(ws: WebSocket): void {
+    this.clearAuthTimer()
+    this.authTimer = setTimeout(() => {
+      this.authTimer = null
+      if (this.manualClose || this.authed || this.ws !== ws) return
+      this.emit({ type: 'log', data: '鉴权超时，重建连接' })
+      this.manualClose = true
+      this.close()
+      this.manualClose = false
+      this.authFailures += 1
+      if (this.authFailures >= 3) {
+        this.authFailures = 0
+        this.scheduleTokenRefresh(0)
+        return
+      }
+      this.scheduleReconnect()
+    }, AUTH_TIMEOUT_MS)
   }
 
   /** 鉴权 */
@@ -294,6 +432,7 @@ export class ImClient {
 
     switch (frame.command) {
       case Cmd.dAuthDone:
+        this.clearAuthTimer()
         this.authed = true
         this.authFailures = 0
         this.reconnectAttempt = 0
@@ -517,6 +656,12 @@ export class ImClient {
       this.tokenRefreshAttempts = 0
     }
     this.stopBeat()
+    this.clearConnectTimer()
+    this.clearAuthTimer()
+    if (this.wakeTimer) {
+      clearInterval(this.wakeTimer)
+      this.wakeTimer = null
+    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer)
       this.reconnectTimer = null
@@ -559,6 +704,24 @@ export class ImClient {
     if (this.onlineHandler) {
       window.removeEventListener('online', this.onlineHandler)
       this.onlineHandler = null
+    }
+    if (this.wakeTimer) {
+      clearInterval(this.wakeTimer)
+      this.wakeTimer = null
+    }
+    if (typeof window !== 'undefined') {
+      if (this.focusHandler) {
+        window.removeEventListener('focus', this.focusHandler)
+        this.focusHandler = null
+      }
+      if (this.pageshowHandler) {
+        window.removeEventListener('pageshow', this.pageshowHandler)
+        this.pageshowHandler = null
+      }
+    }
+    if (typeof document !== 'undefined' && this.visibilityHandler) {
+      document.removeEventListener('visibilitychange', this.visibilityHandler)
+      this.visibilityHandler = null
     }
   }
 
