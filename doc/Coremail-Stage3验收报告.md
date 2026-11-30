@@ -120,6 +120,9 @@ cd YX/src-tauri && cargo check      # 无 error
 
 ## 6. 真机验收（需要人在场，约 3 分钟）
 
+> 注意：Vite 端口固定 1420（`strictPort`），且 W1 的 `feat/stage2-calendar` 正在另一个
+> worktree 里跑 `pnpm tauri dev` 时，必须先停掉它再起本分支，否则 Vite 直接失败。
+
 ```bash
 cd YX && pnpm tauri dev
 ```
@@ -149,7 +152,8 @@ python3 scripts/coremail-probe/oab_rpc_probe.py --from-app
     （没有 UI 自动化，改完只能靠人眼回归写信/草稿/附件/发送四条主路径）。
   - 代价是 W3（离线队列/附件 UI）真开工时，仍要和 `MailView.vue` 抢同一个文件——
     建议 W3 起手第一件事就是完成这次拆分，再做自己的功能。
-  - 日历占位路由同理：W1 尚未开分支，先加一个死路由只会增加合并噪音，建议由 W1 自己落地。
+  - 日历占位路由同理：W1（`feat/stage2-calendar` worktree）已经在自己分支里改了
+    `main.ts` / `SideNav.vue` 落 `/calendar`，本分支再插一个占位路由只会增加合并噪音。
 - **写邮件入口**新增了 `/mail?to=<邮箱>` 约定（`MailView.onMounted` 读 query 后立即
   `router.replace` 清掉参数），后续「日程邀请参会人 → 写邮件」可以复用。
 - **未做的降级**：「在网页版中搜索」的按钮没加，因为同一窗口已经在那儿了（横幅里
