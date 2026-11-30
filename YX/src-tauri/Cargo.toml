@@ -45,6 +45,12 @@ lettre = "0.11"
 utf7-imap = "0.3"
 keyring = "4"
 mail-parser = { version = "1", features = ["full_encoding"] }
+# 日程：CalDAV 时间解析与本地时区
+chrono = "0.4"
+chrono-tz = "0.10"
+# CalDAV：XML 解析与 URL 合并
+roxmltree = "0.20"
+url = "2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "io-util"] }

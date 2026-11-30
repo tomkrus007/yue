@@ -145,7 +145,7 @@ fn keyring_entry(email: &str) -> Result<keyring::Entry, String> {
 }
 
 /// 入参密码优先；否则从钥匙串取。返回的字符串只活在本次命令里。
-fn resolve_password(email: &str, password: Option<String>) -> Result<String, String> {
+pub(crate) fn resolve_password(email: &str, password: Option<String>) -> Result<String, String> {
     if let Some(value) = password.filter(|p| !p.is_empty()) {
         return Ok(value);
     }

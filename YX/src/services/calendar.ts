@@ -1,0 +1,141 @@
+/**
+ * 日程（CalDAV + iMIP）。
+ *
+ * 账号与密码复用邮件：`mail.account` 里的邮箱/服务器 + 系统钥匙串里的客户端专用
+ * 密码。前端只拿结构化事件，所有网络与 ICS 解析都在 Rust 侧。
+ */
+import { invoke } from '@tauri-apps/api/core'
+import type { MailAccount } from './mail'
+
+export interface CalendarCollection {
+  href: string
+  display: string
+  ctag: string
+  events: number
+}
+
+export interface CalendarVerify {
+  principal: string
+  home: string
+  collections: CalendarCollection[]
+  defaultCollection: string
+}
+
+export interface CalendarAttendee {
+  name: string
+  email: string
+  partstat: string
+  role: string
+}
+
+export interface CalendarEvent {
+  href: string
+  collection: string
+  etag: string
+  uid: string
+  summary: string
+  location: string
+  description: string
+  /** Unix 毫秒（UTC） */
+  startAt: number
+  endAt: number | null
+  allDay: boolean
+  organizer: string
+  status: string
+  rrule: string
+  attendees: CalendarAttendee[]
+  rawIcs: string
+}
+
+export interface CalendarDraft {
+  summary: string
+  location: string
+  description: string
+  startAt: number
+  endAt: number | null
+  allDay: boolean
+  attendees: string[]
+  uid?: string | null
+}
+
+export interface CalendarSyncResult {
+  collection: string
+  ctag: string
+  fetched: number
+  removed: number
+  total: number
+  unchanged: boolean
+}
+
+async function call<T>(action: string, command: string, args: Record<string, unknown>): Promise<T> {
+  try {
+    return await invoke<T>(command, args)
+  } catch (e) {
+    throw new Error(`${action}失败：${String(e)}`)
+  }
+}
+
+export function calendarVerify(account: MailAccount, password?: string): Promise<CalendarVerify> {
+  return call('连接日历', 'calendar_verify', { account, password: password || null })
+}
+
+export function calendarSync(
+  account: MailAccount,
+  collection: string,
+  force = false,
+): Promise<CalendarSyncResult> {
+  return call('同步日程', 'calendar_sync', {
+    account,
+    collection: collection || null,
+    force,
+    password: null,
+  })
+}
+
+export function calendarEvents(
+  email: string,
+  start: number,
+  end: number,
+): Promise<CalendarEvent[]> {
+  return call('读取日程', 'calendar_events', { account: email, start, end })
+}
+
+export function calendarCreate(
+  account: MailAccount,
+  collection: string,
+  draft: CalendarDraft,
+): Promise<CalendarEvent> {
+  return call('新建日程', 'calendar_create', { account, collection, draft, password: null })
+}
+
+export function calendarUpdate(
+  account: MailAccount,
+  href: string,
+  draft: CalendarDraft,
+): Promise<CalendarEvent> {
+  return call('保存日程', 'calendar_update', { account, href, draft, password: null })
+}
+
+export function calendarDelete(account: MailAccount, href: string): Promise<void> {
+  return call('删除日程', 'calendar_delete', { account, href, password: null })
+}
+
+export function calendarSendInvite(
+  account: MailAccount,
+  href: string,
+  to: string[],
+  message?: string,
+): Promise<void> {
+  return call('发送邀请', 'calendar_send_invite', {
+    account,
+    href,
+    to,
+    message: message || null,
+    password: null,
+  })
+}
+
+/** 处理 iMIP `REPLY`（后续接入邮件正文时调用；当前供调试与自动化使用）。 */
+export function calendarApplyReply(account: string, ics: string): Promise<boolean> {
+  return call('处理会议回复', 'calendar_apply_reply', { account, ics })
+}

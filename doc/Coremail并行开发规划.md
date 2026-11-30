@@ -39,7 +39,7 @@ cd YX/src-tauri && cargo test --lib && cargo check
 | --- | --- | --- | --- | --- |
 | W0a 分叉前置（Stage 2） | 直接在 `stage1` 上提交 | 抽取 IMAP/SMTP 传输层 `mail_transport.rs` | 无 | **已完成**（2026-11-30），标记 `stage1-ready` |
 | W0b 并行前置（W2/W3） | `stage1-ready` 之后 | 路由/导航骨架、写信组件拆分、数据库分库与迁移登记、通知/搜索接口 | W0a | W2/W3 分叉前完成 |
-| W1 日程 | `feat/stage2-calendar` | CalDAV 增量、本地日程库、月/周视图、事件增删改 → iMIP 收发与 PARTSTAT | W0 | 与 W2、W3 并行 |
+| W1 日程 | `feat/stage2-calendar` | CalDAV 增量、本地日程库、月/周视图、事件增删改 → iMIP 收发与 PARTSTAT | W0 | **MVP 完成**（2026-11-30），iMIP 入站与 RRULE 展开待续 |
 | W2 通讯录 | `feat/stage3-contacts` | `sid` 生命周期、`oab:getDirectories` / `oab:searchEx`、组织树、写信补全 | W0（补全另需 OAB 服务先完成） | 与 W1、W3 并行 |
 | W3 邮件硬化 | `feat/stage4-mail-hard` | 分段取附件、服务端草稿 `APPEND`、连接池、离线发件队列 | W0 | 与 W1、W2 并行 |
 | W4 共享层收口 | `feat/stage4-shared` | 桌面通知中心、全局搜索、零信任 E2E、更新兼容 | W1 + W2 + W3 | **暂不开**，等前三线合并后再排 |
@@ -119,6 +119,16 @@ W1 + W2 + W3 ─────────────────────► 
 ## 7. 各工作流任务与验收
 
 ### W1 日程（`feat/stage2-calendar`）
+
+状态：**MVP 已完成**（2026-11-30）。实施记录与真机证据见 `doc/Coremail-Stage2实施记录.md`。
+
+- 已完成：CalDAV 发现、`ctag` + 每事件 `etag` 增量、`calendar-multiget` 批量取正文、
+  独立 `calendar.db`、月视图 + 周看板、事件详情、新建/编辑/删除（二次确认）、
+  iMIP `REQUEST` 发送、`METHOD:REPLY` 解析与 `PARTSTAT` 回写命令。
+- 实测结论：Coremail 不支持 `If-Match`（nginx 412 包成 403），更新/删除不带条件头；
+  集合 `Depth:1` 列表有缓存，远端对齐删除加 600 秒宽限期。
+- 待续（不阻塞 W2/W3）：邮件正文 `text/calendar` 自动接入（`REPLY`/`CANCEL`）、
+  `RRULE` 展开、周视图小时网格、参会人补全接 Stage 3。
 
 顺序：
 

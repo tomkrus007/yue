@@ -189,3 +189,18 @@
 - **AX 树只暴露部分文本**：邮件列表行通常只有发送人/时间，主题在更深层或被合并；`AXStaticText` 的 `AXValue` 往往是实际文案，`AXTitle` 为空。
 - **HTML `<select>` 不能靠 `AXValue` 赋值**：`AXPopUpButton` 的 `AXValue` 可写但不会生效；要先对控件做真实鼠标点击（`CGEvent`）展开菜单，再对 `AXMenuItem` 执行 `AXPress`，最后点「移动」等提交按钮。`AXMenuItem` 需要单独一次点击，不会自动提交表单。
 - **二次确认按钮有时限**：删除确认 3 秒过期，必须在同一条命令里连续点「删除 → 确认删除」，分两次工具调用通常来不及。
+
+## Coremail CalDAV 实测坑（Stage 2）
+
+- **`If-Match` 不可用**：对已有事件带 `If-Match: "<etag>"` 的 PUT/DELETE 会被 nginx 回 `412 Precondition Failed`，前端表现为 403 + HTML 错误页。只能不带条件头做最后写入胜出；新建可用 `If-None-Match: *`。
+- **集合列表有缓存**：PUT 成功后立刻 `GET` 单事件是 200、单资源 `PROPFIND` 也有 etag，但集合 `PROPFIND Depth:1` 可能暂时看不到新 href。同步删除必须加宽限期（本项目 600 秒），否则刚建的事件会被下一轮“对齐删除”掉。
+- **`calendar-multiget` 可用，`calendar-query + time-range` 不可用**：增量同步用 `ctag` + 每事件 `etag`，只对变化 href 发 multiget，不要按时间窗查询服务端。
+- **Cookie 亲和**：前置代理按 `tgw_l7_route` 做后端亲和，写请求要复用发现阶段的 Cookie；新连接只读可能正常，写会随机 500/404。
+- **重复 DTSTART**：Coremail 可能给同一个 VEVENT 写两条 DTSTART（一条 1970 占位、一条真实 TZID）。解析时按“后出现的覆盖前面的”，并允许 DTSTART 重复。
+
+## 用 Accessibility 填 Chromium 表单的坑
+
+- **`AXValue` 写不进去不等于失败**：`AXDateTimeArea`（HTML `input[type=date/time]`）执行 `AXUIElementSetAttributeValue(kAXValue)` 返回 0，但值不变；日期/时间要先用 `AXPress` + `AXFocused=true` 聚焦，再模拟键盘，或改用“点日期格子预填”的方式绕开。
+- **写 AXValue 会写到当前焦点元素**：对未聚焦的输入框设 `AXValue`，值可能落到别的已聚焦输入框（本次表现为地点写进了主题）。正确顺序是：先 `AXPress` 目标输入框，再 `AXFocused=true`，再 `AXValue`；每步之间留 100–200ms。
+- **按钮 `contains` 匹配会误点**：事件卡片的 accessible name 里含主题，按“删除”“取消”做 contains 会先命中卡片或“已取消”事件。自动化工具应优先精确匹配 `AXTitle`，找不到再退回 contains。
+- **二次确认计时器**：删除“确认”只有 3 秒，必须在同一条脚本里连续点击两次，跨工具调用通常已过期。

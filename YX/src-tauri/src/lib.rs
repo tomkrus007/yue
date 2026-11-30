@@ -16,6 +16,8 @@ mod im_store;
 mod mail;
 mod mail_store;
 mod mail_transport;
+mod calendar;
+mod calendar_store;
 use tauri::{menu::{Menu, MenuItem}, Manager, tray::{TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState}};
 
 #[tauri::command]
@@ -244,6 +246,7 @@ pub fn run() {
             store_download::cleanup_stale(&download_dir);
             app.manage(db);
             app.manage(mail_store::MailDb::open(app.handle())?);
+            app.manage(calendar_store::CalendarDb::open(app.handle())?);
             app.manage(component::InstallState::default());
             app.manage(store_upload::UploadSpool::default());
             app.manage(store_download::Downloads::default());
@@ -320,6 +323,14 @@ pub fn run() {
             mail_store::mail_draft_save,
             mail_store::mail_draft_delete,
             mail::mail_send,
+            calendar::calendar_verify,
+            calendar::calendar_sync,
+            calendar::calendar_events,
+            calendar::calendar_create,
+            calendar::calendar_update,
+            calendar::calendar_delete,
+            calendar::calendar_send_invite,
+            calendar::calendar_apply_reply,
             mail::mail_save_password,
             mail::mail_password_saved,
             mail::mail_clear_password,

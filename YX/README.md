@@ -56,6 +56,16 @@
 - 会话折叠：同步时按 `References`/`In-Reply-To`/`Message-ID` 算会话根，并额外记录 Exchange `Thread-Index`（转发会继承）；前端把两类键并查集合并，转发也能并回原会话，两者都没有时退回按去前缀主题合并；列表刷新/翻页后按会话键回查本地 `mail.db`（`mail_thread`），把更早分页与「已发送」等其它文件夹里已缓存的同会话邮件并入同一组，条目标注来源文件夹
 - 待办（Stage 4 硬化）：邮件到达弹系统通知、连接池、服务端草稿 `APPEND`、IMAP 分段取附件、离线发件队列、附件拖拽/图片内联预览；Stage 1 已验收，详见 `doc/Coremail-Stage1验收报告.md`
 
+### 日程（CalDAV / iMIP）
+- 账号与密码复用邮件：`mail.account` 的邮箱/服务器 + 系统钥匙串，不新增密码存储
+- 发现走 `PROPFIND /.well-known/caldav` → principal → `calendar-home-set` → 日历集合；Coremail 的 `cas/default` 实测可读
+- 增量同步：集合级 `ctag` 相同直接复用缓存；变化时 `PROPFIND Depth:1` 取每事件 `etag`，只对变化项发 `calendar-multiget`
+- 本地库独立 `calendar.db`（`calendar_store.rs`，v1），与 `mail.db` / `yx.db` 分开，便于并行开发
+- 月视图 + 周看板；点日期数字新建、事件详情可编辑/删除（3 秒内二次确认）；参会人状态显示「已接受/待回复」等
+- iMIP：可把事件作为 `text/calendar; method=REQUEST` 邀请发给参会人；`REPLY` 解析与 `PARTSTAT` 回写已有命令（`calendar_apply_reply`）
+- 已知限制：`If-Match` 在 Coremail 上返回 412，更新/删除不带条件头（最后写入胜出）；集合列表有缓存，新建事件 600 秒内不会被同步误删；`RRULE` 循环会议只展示主实例；周视图为看板式而非小时网格；邮件正文里的 `text/calendar` 尚未自动接入
+- 实施与真机证据：`doc/Coremail-Stage2实施记录.md`
+
 ### 本地设置
 - 入口在左侧导航「更多 → 设置」，配置存本机 SQLite（`settings` 表），重启保留，退出登录不清除
 - 「@ 提醒中心」开关：关闭后隐藏导航栏 @ 入口，不再接收/统计待处理提醒；历史提醒保留，重新开启即恢复
