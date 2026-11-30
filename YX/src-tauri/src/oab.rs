@@ -49,6 +49,8 @@ const TREE_TTL_SECONDS: i64 = 7 * 24 * 3600;
 const MEMBER_TTL_SECONDS: i64 = 24 * 3600;
 /// 单部门一次拉取的成员上限。
 const MEMBER_LIMIT: u32 = 200;
+/// 单个部门最多翻页取多少人，防止异常 total 把请求拖死。
+const MAX_MEMBER_FETCH: usize = 5000;
 /// 这些返回码都表示「会话不可用」，需要让用户重新登录。
 const SESSION_CODES: [&str; 4] = [
     "FA_INVALID_SESSION",
@@ -777,19 +779,49 @@ pub async fn oab_members(
     let member_dn = dn.clone();
     let result = spawn_blocking(move || {
         let client = http_client()?;
-        let envelope = rpc_call(
-            &client,
-            &jar,
-            "oab:listEx",
-            &serde_json::json!({
-                "dn": member_dn,
-                "returnAttrs": ["@id", "@type", "email", "true_name"],
-                "start": 0,
-                "limit": MEMBER_LIMIT,
-            }),
-        )?;
-        let members = parse_people(&envelope.var());
-        let total = envelope.total().max(members.len() as u32);
+        // `listEx` 单页最多 200 人；部门人数可能更多，按 `start` 翻页取全。
+        let mut members: Vec<Member> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0u32;
+        let mut start = 0u32;
+        loop {
+            let envelope = rpc_call(
+                &client,
+                &jar,
+                "oab:listEx",
+                &serde_json::json!({
+                    "dn": member_dn,
+                    "returnAttrs": ["@id", "@type", "email", "true_name"],
+                    "start": start,
+                    "limit": MEMBER_LIMIT,
+                }),
+            )?;
+            let page = parse_people(&envelope.var());
+            let page_len = page.len() as u32;
+            total = envelope
+                .total()
+                .max(total)
+                .max(members.len() as u32 + page_len);
+            if page.is_empty() {
+                break;
+            }
+            let mut added = 0usize;
+            for member in page {
+                if seen.insert(member.email.to_ascii_lowercase()) {
+                    members.push(member);
+                    added += 1;
+                }
+            }
+            start = start.saturating_add(page_len.max(1));
+            if members.len() >= total as usize || members.len() >= MAX_MEMBER_FETCH {
+                break;
+            }
+            // 服务端忽略 start 时翻页会原地打转（全是被去重过的同一页），立即收手。
+            if added == 0 {
+                break;
+            }
+        }
+        total = total.max(members.len() as u32);
         let fetched_at = now_seconds();
         db.put_members(&account, &member_dn, &members, total, fetched_at)
             .map_err(|e| OabError::new("internal", e))?;
