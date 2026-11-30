@@ -56,6 +56,7 @@ pnpm tauri build   # 打包；需要关窗不退出的常驻版用 pnpm tauri bu
 ## 文档与验证
 
 - 协议以 `doc/云上越秀_技术规格_深挖版.md` 为准，功能范围/已知限制见 `YX/README.md`。
+- Coremail 后续（Stage 2/3/4）按 `doc/Coremail并行开发规划.md` 分线；分叉前先完成 W0 前置并在 `stage1` 打 `stage1-ready`，不要直接在 `stage1` 上并行开发。
 - 端到端验证需要可用的越秀生产账号；仓库没有测试账号或假服务端。
 - 零信任按需启动：`zt_sdk::agent_start` 先 `open -a` 客户端，再 `launchctl kickstart` 两个用户级 agent，进程没起来就直接 spawn 二进制兜底（launchd 任务会被客户端自己 bootout）；注销时 `agent_stop` 杀进程。
 - 零信任验证：本机需安装官方客户端（不必常驻）；YX 登录后 `status` 应为 `online`，内网访问由官方客户端 utun 承担。若 Clash 与零信任抢默认路由，按 `ZtView` 页里的命令删除 utun 上的默认路由。
