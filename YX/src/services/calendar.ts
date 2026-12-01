@@ -135,6 +135,24 @@ export function calendarSendInvite(
   })
 }
 
+/**
+ * 撤销（取消）已发出的会议：给参会人发 iMIP `METHOD:CANCEL`，并把事件标成
+ * `CANCELLED` 写回 CalDAV。`notified` 是实际通知到的参会人数；`warning` 非空表示
+ * 日程已取消但通知没发出去。
+ */
+export function calendarCancel(
+  account: MailAccount,
+  href: string,
+  message?: string,
+): Promise<{ event: CalendarEvent | null; notified: number; warning: string | null }> {
+  return call('撤销会议', 'calendar_cancel', {
+    account,
+    href,
+    message: message || null,
+    password: null,
+  })
+}
+
 /** 处理 iMIP `REPLY`（后续接入邮件正文时调用；当前供调试与自动化使用）。 */
 export function calendarApplyReply(account: string, ics: string): Promise<boolean> {
   return call('处理会议回复', 'calendar_apply_reply', { account, ics })

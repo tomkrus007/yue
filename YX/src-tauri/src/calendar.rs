@@ -57,6 +57,19 @@ pub struct MailCalendar {
     pub detail: String,
 }
 
+/// 撤销会议的结果。
+///
+/// `event` 是更新后的本地事件（`imip:` 副本撤销后为 `None`），`notified` 是成功通知到的
+/// 参会人数；`warning` 非空表示「日程已取消，但通知没发出去」——这种情况不能报错，
+/// 否则用户会以为撤销失败而重复操作。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalendarCancel {
+    pub event: Option<CalendarEvent>,
+    pub notified: usize,
+    pub warning: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 struct RemoteEntry {
     href: String,
@@ -746,17 +759,110 @@ pub async fn calendar_send_invite(
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
         .collect();
-    let ics = build_invite_ics(&event, &invitees, &account.email, "REQUEST");
-    let subject = format!("邀请：{}", event.summary);
     let body = message
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| format!("{} 邀请您参加会议。", account.email));
-    let email = build_invite_message(&account.email, &invitees, &subject, &body, &ics)?;
-    let transport = smtp_transport(&account, &password)?;
-    transport
-        .send(&email)
-        .map(|_| ())
-        .map_err(|e| format!("发送邀请失败：{e}"))
+    send_imip(
+        &account,
+        &password,
+        &event,
+        &invitees,
+        "REQUEST",
+        // 邀请描述的是「当前存的那一版」，不能 +1：递增只发生在真正改事件时，
+        // 否则下一次 `calendar_update` 会撞上同一个序号，客户端就当没更新过。
+        parse_sequence(&event.raw_ics),
+        &format!("邀请：{}", event.summary),
+        &body,
+    )?;
+    Ok(())
+}
+
+/// 撤销（取消）已发出的会议：发 iMIP `METHOD:CANCEL` 通知参会人，并把事件标成
+/// `CANCELLED` 写回 CalDAV。
+///
+/// 为什么不复用 `calendar_delete`：删除只在组织者自己的日历里消失，参会人**收不到任何
+/// 通知**，他们那边会留着一个「以为还开」的会议。撤销必须走取消语义（`STATUS:CANCELLED`
+/// + `SEQUENCE` 递增 + `METHOD:CANCEL`），这样别人的客户端才会把日程标掉。
+///
+/// 事件保留在本地日历里（显示为已取消）而不是删除：参会人可能晚点才回复，
+/// 保留 UID 才能对上；真想清干净再点「删除」。
+///
+/// 循环日程撤销的是**整个系列**（CANCEL 带的是不带 `RECURRENCE-ID` 的主实例）；
+/// 单次改期的撤销（`EXDATE` / 覆盖实例）没有实现。
+#[tauri::command]
+pub async fn calendar_cancel(
+    db: State<'_, CalendarDb>,
+    account: MailAccount,
+    password: Option<String>,
+    href: String,
+    message: Option<String>,
+) -> Result<CalendarCancel, String> {
+    let password = resolve_password(&account.email, password)?;
+    let existing = db
+        .event_by_href(&account.email, &href)?
+        .ok_or_else(|| "本地找不到该日程，请先同步".to_string())?;
+    if existing.href.starts_with("imip:") {
+        // 别人发来的邀请副本没有组织者身份，撤销就是把本地副本删掉。
+        db.remove_event(&account.email, &href)?;
+        return Ok(CalendarCancel {
+            event: None,
+            notified: 0,
+            warning: None,
+        });
+    }
+    if existing.status.eq_ignore_ascii_case("CANCELLED") {
+        return Err("该日程已经撤销过了".into());
+    }
+    if !existing.organizer.is_empty()
+        && !existing.organizer.eq_ignore_ascii_case(&account.email)
+    {
+        return Err(format!(
+            "只有组织者（{}）可以撤销这场会议；参会人请直接删除自己的日程",
+            existing.organizer
+        ));
+    }
+    let invitees = cancel_recipients(&existing);
+    if invitees.is_empty() {
+        return Err("这场日程没有参会人，直接删除即可".into());
+    }
+    let sequence = parse_sequence(&existing.raw_ics) + 1;
+    let mut event = existing.clone();
+    event.status = "CANCELLED".into();
+    // 先把「取消」写回服务端：即使邮件发送失败，其它走 CalDAV 的客户端也能看到取消。
+    event.raw_ics = build_cancel_ics(&event, sequence, &invitees, &account.email);
+    let client = CaldavClient::new(&account.username, &password)?;
+    put_event(&client, &href, &event.raw_ics, false).await?;
+    event.etag = fetch_single_etag(&client, &href).await.unwrap_or_default();
+    db.upsert_event(&account.email, &event)?;
+    db.invalidate(&account.email, &event.collection)?;
+
+    let body = message
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| format!("{} 取消了这场会议。", account.email));
+    let subject = format!("已取消：{}", event.summary);
+    // 日程本身已经取消成功了（CalDAV 已写入）：通知失败只降级成 warning，
+    // 报错会让人以为没撤销，重复点一遍反而更糟。
+    let (notified, warning) = match send_imip(
+        &account,
+        &password,
+        &event,
+        &invitees,
+        "CANCEL",
+        sequence,
+        &subject,
+        &body,
+    ) {
+        Ok(()) => (invitees.len(), None),
+        Err(error) => (
+            0,
+            Some(format!("{error}（日程已标记为取消，可手动发邮件告知参会人）")),
+        ),
+    };
+    Ok(CalendarCancel {
+        event: Some(event),
+        notified,
+        warning,
+    })
 }
 
 /// iMIP `REPLY`：按 UID + 参会人邮箱更新本地 `PARTSTAT`。
@@ -1626,7 +1732,13 @@ fn build_ics(event: &CalendarEvent, sequence: i64) -> String {
     lines.join("\r\n") + "\r\n"
 }
 
-fn build_invite_ics(event: &CalendarEvent, attendees: &[String], organizer: &str, method: &str) -> String {
+fn build_invite_ics(
+    event: &CalendarEvent,
+    attendees: &[String],
+    organizer: &str,
+    method: &str,
+    sequence: i64,
+) -> String {
     let mut invite = event.clone();
     invite.attendees = attendees
         .iter()
@@ -1638,10 +1750,75 @@ fn build_invite_ics(event: &CalendarEvent, attendees: &[String], organizer: &str
         })
         .collect();
     invite.organizer = organizer.to_string();
-    let base = build_ics(&invite, 0);
+    let base = build_ics(&invite, sequence);
     base.replace(
         "CALSCALE:GREGORIAN\r\n",
         &format!("CALSCALE:GREGORIAN\r\nMETHOD:{method}\r\n"),
+    )
+}
+
+/// 撤销要通知谁：所有参会人，去掉自己。
+fn cancel_recipients(event: &CalendarEvent) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for attendee in &event.attendees {
+        let email = attendee.email.trim();
+        if email.is_empty() || email.eq_ignore_ascii_case(&event.organizer) {
+            continue;
+        }
+        if !out.iter().any(|item| item.eq_ignore_ascii_case(email)) {
+            out.push(email.to_string());
+        }
+    }
+    out
+}
+
+/// 统一的 iMIP 发信（`REQUEST` 邀请 / `CANCEL` 撤销）。
+///
+/// `Content-Type` 里的 `method=` 必须是真实方法名：Outlook 一类客户端会按它决定
+/// 把邮件当邀请还是当取消处理，`REQUEST` 硬编码成常量会让取消邮件被当成新邀请。
+fn send_imip(
+    account: &MailAccount,
+    password: &str,
+    event: &CalendarEvent,
+    recipients: &[String],
+    method: &str,
+    sequence: i64,
+    subject: &str,
+    body: &str,
+) -> Result<(), String> {
+    // `SEQUENCE` 必须跟着递增：客户端会丢掉序号更小的 CANCEL / REQUEST。
+    let ics = build_invite_ics(event, recipients, &account.email, method, sequence);
+    let email = build_invite_message(&account.email, recipients, subject, body, &ics, method)?;
+    let transport = smtp_transport(account, password)?;
+    transport
+        .send(&email)
+        .map(|_| ())
+        .map_err(|e| format!("发送会议邮件失败：{e}"))
+}
+
+/// 撤销用的 ICS：`STATUS:CANCELLED` + 递增 `SEQUENCE` + `METHOD:CANCEL`。
+fn build_cancel_ics(
+    event: &CalendarEvent,
+    sequence: i64,
+    attendees: &[String],
+    organizer: &str,
+) -> String {
+    let mut cancelled = event.clone();
+    cancelled.status = "CANCELLED".into();
+    cancelled.attendees = attendees
+        .iter()
+        .map(|email| CalendarAttendee {
+            name: String::new(),
+            email: email.clone(),
+            partstat: "NEEDS-ACTION".into(),
+            role: "REQ-PARTICIPANT".into(),
+        })
+        .collect();
+    cancelled.organizer = organizer.to_string();
+    let base = build_ics(&cancelled, sequence);
+    base.replace(
+        "CALSCALE:GREGORIAN\r\n",
+        &format!("CALSCALE:GREGORIAN\r\nMETHOD:CANCEL\r\n"),
     )
 }
 
@@ -1651,6 +1828,7 @@ fn build_invite_message(
     subject: &str,
     body: &str,
     ics: &str,
+    method: &str,
 ) -> Result<Message, String> {
     let from: Mailbox = from
         .parse()
@@ -1664,7 +1842,7 @@ fn build_invite_message(
     let text = SinglePart::plain(body.to_string());
     let calendar = SinglePart::builder()
         .header(
-            ContentType::parse("text/calendar; method=REQUEST; charset=utf-8")
+            ContentType::parse(&format!("text/calendar; method={method}; charset=utf-8"))
                 .map_err(|e| format!("构造日历 MIME 失败：{e}"))?,
         )
         .body(ics.to_string());
@@ -1865,6 +2043,114 @@ END:VCALENDAR\r\n";
         assert_eq!(local_times(&got), vec!["01-05 09:00", "01-07 09:00"]);
     }
 
+    fn meeting() -> CalendarEvent {
+        let (start, _) = parse_date(
+            "20260102T090000",
+            &HashMap::from([("TZID".to_string(), "Asia/Shanghai".to_string())]),
+        )
+        .unwrap();
+        CalendarEvent {
+            href: "https://example.com/cas/default/abc-123.ics".into(),
+            collection: "https://example.com/cas/default/".into(),
+            etag: String::new(),
+            uid: "abc-123@example.com".into(),
+            summary: "项目周会".into(),
+            location: "3 楼会议室".into(),
+            description: String::new(),
+            start_at: start,
+            end_at: Some(start + 3_600_000),
+            all_day: false,
+            organizer: "boss@example.com".into(),
+            status: "CONFIRMED".into(),
+            rrule: String::new(),
+            attendees: vec![
+                CalendarAttendee {
+                    name: String::new(),
+                    email: "boss@example.com".into(),
+                    partstat: "ACCEPTED".into(),
+                    role: "CHAIR".into(),
+                },
+                CalendarAttendee {
+                    name: String::new(),
+                    email: "zhangsan@example.com".into(),
+                    partstat: "ACCEPTED".into(),
+                    role: "REQ-PARTICIPANT".into(),
+                },
+            ],
+            raw_ics: "BEGIN:VCALENDAR\r\nSEQUENCE:2\r\nEND:VCALENDAR\r\n".into(),
+        }
+    }
+
+    #[test]
+    fn cancel_ics_marks_status_and_bumps_sequence() {
+        let event = meeting();
+        let ics = build_cancel_ics(&event, 3, &["zhangsan@example.com".to_string()], "boss@example.com");
+        assert!(ics.contains("METHOD:CANCEL"));
+        assert!(ics.contains("STATUS:CANCELLED"));
+        assert!(ics.contains("SEQUENCE:3"));
+        assert!(ics.contains("UID:abc-123@example.com"));
+        assert!(ics.contains("ORGANIZER:mailto:boss@example.com"));
+        // 收件人只带撤销要通知的人，不当成新邀请
+        assert!(ics.contains("ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:zhangsan@example.com"));
+        // 解析回来必须仍是「已取消」，否则服务端/别人客户端会当成重新邀请
+        let parsed = parse_master(&ics).expect("撤销 ICS 应可解析");
+        assert_eq!(parsed.status, "CANCELLED");
+        assert_eq!(parse_sequence(&ics), 3);
+    }
+
+    #[test]
+    fn cancel_recipients_drop_self_and_duplicates() {
+        let mut event = meeting();
+        event.organizer = "boss@example.com".into();
+        event.attendees = vec![
+            CalendarAttendee {
+                name: String::new(),
+                email: "boss@example.com".into(),
+                partstat: "ACCEPTED".into(),
+                role: "CHAIR".into(),
+            },
+            CalendarAttendee {
+                name: String::new(),
+                email: "zhangsan@example.com".into(),
+                partstat: "ACCEPTED".into(),
+                role: "REQ-PARTICIPANT".into(),
+            },
+            CalendarAttendee {
+                name: String::new(),
+                email: "ZHANGSAN@example.com".into(),
+                partstat: "NEEDS-ACTION".into(),
+                role: "REQ-PARTICIPANT".into(),
+            },
+            CalendarAttendee {
+                name: String::new(),
+                email: "  ".into(),
+                partstat: String::new(),
+                role: String::new(),
+            },
+        ];
+        assert_eq!(cancel_recipients(&event), vec!["zhangsan@example.com"]);
+    }
+
+    #[test]
+    fn cancel_message_declares_cancel_method() {
+        // Content-Type 的 method 是客户端判定的依据，写死成 REQUEST 会让取消被当邀请
+        let event = meeting();
+        let ics = build_cancel_ics(&event, 1, &["zhangsan@example.com".to_string()], "boss@example.com");
+        let email = build_invite_message(
+            "boss@example.com",
+            &["zhangsan@example.com".to_string()],
+            "已取消：项目周会",
+            "会议取消",
+            &ics,
+            "CANCEL",
+        )
+        .expect("应能构造取消邮件");
+        let raw = String::from_utf8_lossy(&email.formatted()).to_string();
+        assert!(raw.contains("text/calendar; method=CANCEL"), "{raw}");
+        assert!(raw.contains("METHOD:CANCEL"));
+        assert!(!raw.contains("method=REQUEST"));
+    }
+
     #[test]
     fn ingest_reply_updates_partstat_and_cancel_marks_status() {
         let db = CalendarDb::open_memory().unwrap();
@@ -2054,5 +2340,76 @@ END:VCALENDAR\r\n";
             "created={created} read={read} indexed={indexed} deleted={deleted} gone={gone} href={href}"
         );
         assert!(created && read && indexed && deleted && gone);
+    }
+
+    /// 撤销的 CalDAV 半程：写入 `STATUS:CANCELLED` + 递增 `SEQUENCE` 后，服务端读回
+    /// 必须是取消状态（iMIP 通知那半程不发真邮件，靠 `cancel_message_declares_cancel_method`
+    /// 之类的单测保证）。
+    #[tokio::test]
+    #[ignore = "需要真实 CalDAV 账号与网络（CM_USER / CM_PASSWORD），会临时写入生产日历"]
+    async fn live_caldav_cancel_marks_status() {
+        let Ok(email) = std::env::var("CM_USER") else {
+            eprintln!("没有 CM_USER，跳过");
+            return;
+        };
+        let Ok(password) = std::env::var("CM_PASSWORD") else {
+            eprintln!("没有 CM_PASSWORD，跳过");
+            return;
+        };
+        let host = std::env::var("CM_HOST").unwrap_or_else(|_| "mail.yuexiu-finance.com".into());
+        let client = CaldavClient::new(&email, &password).unwrap();
+        let discovery = discover(&client, &host).await.expect("发现日历失败");
+        let collection = discovery.collections[0].clone();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        let uid = format!("yx-cancel-{nanos:x}@probe");
+        let href = format!("{}{uid}.ics", collection.href);
+        let start = Utc::now().timestamp_millis() + 3_600_000;
+        let mut event = CalendarEvent {
+            href: href.clone(),
+            collection: collection.href.clone(),
+            etag: String::new(),
+            uid: uid.clone(),
+            summary: "YX 撤销验收（自动删除）".into(),
+            location: String::new(),
+            description: String::new(),
+            start_at: start,
+            end_at: Some(start + 1_800_000),
+            all_day: false,
+            organizer: email.clone(),
+            status: "CONFIRMED".into(),
+            rrule: String::new(),
+            attendees: vec![CalendarAttendee {
+                name: String::new(),
+                email: "someone@example.com".into(),
+                partstat: "NEEDS-ACTION".into(),
+                role: "REQ-PARTICIPANT".into(),
+            }],
+            raw_ics: String::new(),
+        };
+        let created = put_event(&client, &href, &build_ics(&event, 0), true)
+            .await
+            .is_ok();
+        let cancel_ics = build_cancel_ics(&event, 1, &["someone@example.com".into()], &email);
+        event.status = "CANCELLED".into();
+        let cancelled = put_event(&client, &href, &cancel_ics, false).await.is_ok();
+        let body = client
+            .request("GET", &href, None, None, None, &[])
+            .await
+            .map(|response| response.body)
+            .unwrap_or_default();
+        let marks_status = body.contains("STATUS:CANCELLED");
+        let bumped = body.contains("SEQUENCE:1");
+        let deleted = client
+            .request("DELETE", &href, None, None, None, &[])
+            .await
+            .map(|response| matches!(response.status, 200 | 202 | 204 | 404))
+            .unwrap_or(false);
+        eprintln!(
+            "created={created} cancelled={cancelled} status={marks_status} sequence={bumped} deleted={deleted} href={href}"
+        );
+        assert!(created && cancelled && marks_status && bumped && deleted);
     }
 }

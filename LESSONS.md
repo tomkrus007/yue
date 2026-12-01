@@ -267,3 +267,17 @@
   单次取消（`STATUS:CANCELLED`）应跳过该实例，不能把整条系列标成取消。
 - 展开必须同时受 `COUNT`/`UNTIL`/查询窗口约束，并设迭代上限；否则无 `COUNT`/`UNTIL` 的
   系列会把查询拖成死循环。
+
+## 删除日程 ≠ 撤销会议：iMIP CANCEL 的三个必填项
+
+- **现象**：组织者删除日程后，参会人那边毫无变化，会议照旧留在他们的日历里；自己写一封
+  `METHOD:CANCEL` 的邮件发出去，Outlook 却当成新邀请处理。
+- **原因**：`DELETE` 只删组织者自己的资源，服务端不会代发任何通知。取消语义必须显式实现：
+  `STATUS:CANCELLED`、`SEQUENCE` 递增、`METHOD:CANCEL`，并且 MIME 头的
+  `Content-Type: text/calendar; method=CANCEL` 要与 ICS 里的 `METHOD` 一致——客户端按
+  MIME 参数决定把邮件当邀请还是当取消，两处不一致就会被当成新邀请。
+- **做法**：`calendar_cancel` 先把取消写回 CalDAV（保证走 CalDAV 的客户端也能看到），再发
+  iMIP；通知失败只降级成 `warning`（日程已经取消了，报错会让人以为没撤销而重复操作）。
+  `SEQUENCE` 取原值 +1，邮件里也用同一个值，否则客户端会因为序号更小而丢掉 CANCEL。
+- **边界**：撤销作用于整个系列（CANCEL 带主实例、不带 `RECURRENCE-ID`）；单次改期的撤销
+  需要 `EXDATE` + 带 `RECURRENCE-ID` 的 CANCEL，未实现。

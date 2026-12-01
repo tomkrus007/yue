@@ -97,7 +97,7 @@
           </div>
         </div>
 
-        <div class="invite">
+        <div v-if="selected.status !== 'CANCELLED'" class="invite">
           <label>邀请参会人</label>
           <RecipientField v-model="inviteTo" placeholder="输入姓名或邮箱联想" :limit="6" />
           <input v-model="inviteMessage" placeholder="附言（可选）" />
@@ -107,7 +107,20 @@
         </div>
       </div>
       <footer class="detail-foot">
-        <button class="ghost" @click="openEdit(selected)">编辑</button>
+        <p v-if="canCancel" class="foot-hint">撤销会通知 {{ cancelTargets }} 位参会人</p>
+        <p v-else-if="isOrganizer && selected.attendees.length" class="foot-hint">
+          删除不会通知参会人，取消会议请用「撤销会议」
+        </p>
+        <button
+          v-if="selected.status !== 'CANCELLED'"
+          class="ghost"
+          @click="openEdit(selected)"
+        >
+          编辑
+        </button>
+        <button v-if="canCancel" class="danger outline" :disabled="cancelling" @click="cancelSelected">
+          {{ cancelling ? '撤销中…' : cancelArmed ? '确认撤销会议' : '撤销会议' }}
+        </button>
         <button class="danger" @click="removeSelected">
           {{ deleteArmed ? '确认删除' : '删除' }}
         </button>
@@ -167,6 +180,7 @@ import SideNav from '../components/SideNav.vue'
 import RecipientField from '../components/RecipientField.vue'
 import { loadAccount, type MailAccount } from '../services/mail'
 import {
+  calendarCancel,
   calendarCreate,
   calendarDelete,
   calendarEvents,
@@ -198,6 +212,9 @@ const inviteTo = ref('')
 const inviteMessage = ref('')
 const deleteArmed = ref(false)
 let deleteTimer: ReturnType<typeof setTimeout> | null = null
+const cancelArmed = ref(false)
+const cancelling = ref(false)
+let cancelTimer: ReturnType<typeof setTimeout> | null = null
 
 const form = reactive({
   open: false,
@@ -601,6 +618,67 @@ async function sendInvite(): Promise<void> {
   }
 }
 
+/** 能撤销的只有：自己是组织者、还没取消过、且确实有别的参会人。 */
+const cancelTargets = computed(() => {
+  const event = selected.value
+  if (!event) return 0
+  // 与 Rust 侧 `cancel_recipients` 一致：去掉自己和空地址，按邮箱去重
+  const me = (account.value?.email || event.organizer || '').toLowerCase()
+  return new Set(
+    event.attendees
+      .map((person) => person.email.trim().toLowerCase())
+      .filter((email) => email && email !== me),
+  ).size
+})
+
+/** 自己组织的日程（组织者为空时按自己的处理，老数据没有 ORGANIZER）。 */
+const isOrganizer = computed(() => {
+  const event = selected.value
+  if (!event || !account.value) return false
+  return (event.organizer || account.value.email).toLowerCase() ===
+    account.value.email.toLowerCase()
+})
+
+const canCancel = computed(() => {
+  const event = selected.value
+  if (!event) return false
+  return isOrganizer.value && event.status !== 'CANCELLED' && cancelTargets.value > 0
+})
+
+/** 撤销会议：两段式确认（和删除一致，macOS WebView 没有原生 confirm）。 */
+function cancelSelected(): void {
+  if (!account.value || !selected.value || cancelling.value) return
+  if (!cancelArmed.value) {
+    cancelArmed.value = true
+    if (cancelTimer) clearTimeout(cancelTimer)
+    cancelTimer = setTimeout(() => {
+      cancelArmed.value = false
+    }, 3000)
+    return
+  }
+  const href = selected.value.href
+  cancelArmed.value = false
+  cancelling.value = true
+  error.value = ''
+  notice.value = ''
+  void (async () => {
+    try {
+      const result = await calendarCancel(account.value as MailAccount, href)
+      if (result.event) selected.value = result.event
+      if (result.warning) notice.value = `会议已撤销，但${result.warning}`
+      else
+        notice.value = result.notified
+          ? `会议已撤销，已通知 ${result.notified} 位参会人`
+          : '会议已撤销'
+      await load()
+    } catch (e) {
+      error.value = messageOf(e)
+    } finally {
+      cancelling.value = false
+    }
+  })()
+}
+
 function removeSelected(): void {
   if (!account.value || !selected.value) return
   if (!deleteArmed.value) {
@@ -958,7 +1036,20 @@ button:disabled {
   display: flex;
   gap: 8px;
   justify-content: flex-end;
+  align-items: center;
 }
+.foot-hint {
+  margin-right: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+.detail-foot button.outline {
+  background: transparent;
+  color: var(--danger);
+  border: 1px solid var(--danger);
+}
+.detail-foot button.outline:hover { background: var(--danger-soft); }
 button.danger {
   height: 26px;
   padding: 0 10px;
