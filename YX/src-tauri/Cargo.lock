@@ -11,6 +11,7 @@ dependencies = [
  "chrono-tz",
  "futures-util",
  "imap",
+ "imap-proto",
  "keyring",
  "lettre",
  "mail-parser",

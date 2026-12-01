@@ -40,6 +40,8 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 zstd = "0.13"
 tar = "0.4"
 imap = "2.4"
+# imap 的 FETCH 结果里 `BodyStructure` 来自 imap-proto；解析附件分片编号要用到它的类型
+imap-proto = "0.10"
 native-tls = "0.2"
 lettre = "0.11"
 utf7-imap = "0.3"

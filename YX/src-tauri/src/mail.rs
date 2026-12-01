@@ -6,9 +6,10 @@
 //! 约定：
 //! - 只读操作统一用 `BODY.PEEK[...]`，避免看一封邮件就把它标记成已读；
 //! - 密码只进系统钥匙串（`keyring`），前端不落盘、不打印；
-//! - 每次命令独立建连（首期不做连接池），命令都在 `spawn_blocking` 里跑，
-//!   不阻塞 Tauri 主线程。
+//! - IMAP 连接由 `mail_transport::ImapPool` 按账号复用，命令都在
+//!   `spawn_blocking` 里跑，不阻塞 Tauri 主线程。
 
+use imap_proto::types::{BodyStructure, SectionPath};
 use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::{Message, Transport};
 use mail_parser::DateTime;
@@ -878,8 +879,12 @@ pub async fn mail_body(
 }
 
 /// 保存附件到指定路径。索引与 `MailBody.attachments[].index` 一致。
+///
+/// 优先按 `BODYSTRUCTURE` 定位分片，只下载这一个附件（`BODY.PEEK[<分片>]`），
+/// 这样整封很大时也能取附件；定位或下载失败再回落到整封下载。
 #[tauri::command]
 pub async fn mail_attachment_save(
+    db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
     password: Option<String>,
@@ -888,6 +893,7 @@ pub async fn mail_attachment_save(
     index: usize,
     path: String,
 ) -> Result<u64, String> {
+    let db = db.inner().clone();
     let pool = pool.inner().clone();
     let password = resolve_password(&account.email, password)?;
     spawn_blocking(move || {
@@ -895,6 +901,19 @@ pub async fn mail_attachment_save(
         session
             .select(&mailbox)
             .map_err(|e| format!("打开文件夹失败：{e}"))?;
+
+        // 缓存的正文里已经有附件的名称/类型，可以拿来和 BODYSTRUCTURE 对分片。
+        let cached = db
+            .body(&account.email, &mailbox, uid)
+            .ok()
+            .flatten()
+            .and_then(|body| body.attachments.into_iter().find(|item| item.index == index));
+        if let Some(attachment) = cached.as_ref() {
+            if let Some(bytes) = fetch_attachment_part(&mut session, uid, attachment) {
+                return write_attachment(&path, &bytes);
+            }
+        }
+
         let messages = session
             .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
             .map_err(|e| format!("读取邮件失败：{e}"))?;
@@ -916,15 +935,195 @@ pub async fn mail_attachment_save(
             .nth(index)
             .ok_or_else(|| "附件不存在或已被删除".to_string())?;
         let bytes = part.decoded();
-        let target = std::path::PathBuf::from(&path);
-        if let Some(dir) = target.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
-        }
-        std::fs::write(&target, bytes.as_ref()).map_err(|e| format!("写入附件失败：{e}"))?;
-        Ok(bytes.len() as u64)
+        write_attachment(&path, bytes.as_ref())
     })
     .await
     .map_err(|e| format!("保存附件失败：{e}"))?
+}
+
+fn write_attachment(path: &str, bytes: &[u8]) -> Result<u64, String> {
+    let target = std::path::PathBuf::from(path);
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    std::fs::write(&target, bytes).map_err(|e| format!("写入附件失败：{e}"))?;
+    Ok(bytes.len() as u64)
+}
+
+/// `BODYSTRUCTURE` 里的一个可下载叶子分片。
+struct BodyPart {
+    /// IMAP 分片编号，如 `2`、`1.3`。
+    section: String,
+    /// 声明了文件名才算附件候选（内嵌图片通常只有 Content-ID）。
+    name: Option<String>,
+    mime: String,
+    /// 传输编码后的字节数（base64 约是解码后的 4/3）。
+    octets: u32,
+    encoding: String,
+}
+
+/// 只下载目标附件那一个分片。
+///
+/// 任何一步不符合预期（服务器不回 `BODYSTRUCTURE`、分片对不上、取不到字节）
+/// 都返回 `None`，由调用方回落到整封下载——宁可多下一次，也不要存错文件。
+fn fetch_attachment_part(
+    session: &mut ImapSession,
+    uid: u32,
+    target: &MailAttachment,
+) -> Option<Vec<u8>> {
+    let messages = session
+        .uid_fetch(uid.to_string(), "(BODYSTRUCTURE)")
+        .ok()?;
+    let structure = messages.iter().find_map(|message| message.bodystructure())?;
+    let parts = body_parts(structure);
+    let part = match_part(&parts, target)?;
+    let path = part
+        .section
+        .split('.')
+        .map(|segment| segment.parse::<u32>().ok())
+        .collect::<Option<Vec<u32>>>()?;
+    if path.is_empty() {
+        return None;
+    }
+    let fetched = session
+        .uid_fetch(uid.to_string(), format!("(BODY.PEEK[{}])", part.section))
+        .ok()?;
+    let raw = fetched
+        .iter()
+        .find_map(|message| message.section(&SectionPath::Part(path.clone(), None)))?;
+    Some(part_encoding(&part.encoding).decode(raw).into_owned())
+}
+
+/// 从名称对分片；同名多个时用「编码后长度」挑最接近的，仍不确定就放弃。
+fn match_part<'a>(parts: &'a [BodyPart], target: &MailAttachment) -> Option<&'a BodyPart> {
+    let wanted = target.name.trim();
+    let mut hits: Vec<&BodyPart> = parts
+        .iter()
+        .filter(|part| {
+            part.name
+                .as_deref()
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case(wanted))
+        })
+        .collect();
+    if hits.len() == 1 {
+        return hits.pop();
+    }
+    if hits.is_empty() {
+        // 没有文件名时按类型退一步找；只有唯一一个才敢用。
+        let by_mime: Vec<&BodyPart> = parts
+            .iter()
+            .filter(|part| part.mime.eq_ignore_ascii_case(&target.mime))
+            .collect();
+        return (by_mime.len() == 1).then(|| by_mime[0]);
+    }
+    hits.sort_by_key(|part| {
+        part.octets
+            .abs_diff(encoded_len_guess(target.size, &part.encoding))
+    });
+    hits.first().copied()
+}
+
+/// 解码后的长度 → 传输编码后的大致长度，只用来在多个同名分片间排序。
+fn encoded_len_guess(decoded: u64, encoding: &str) -> u32 {
+    let guess = if encoding.eq_ignore_ascii_case("base64") {
+        decoded.saturating_mul(4) / 3
+    } else {
+        decoded
+    };
+    guess.min(u32::MAX as u64) as u32
+}
+
+fn part_encoding(name: &str) -> mail_parser::Encoding {
+    if name.eq_ignore_ascii_case("base64") {
+        mail_parser::Encoding::Base64
+    } else if name.eq_ignore_ascii_case("quoted-printable") {
+        mail_parser::Encoding::QuotedPrintable
+    } else {
+        mail_parser::Encoding::None
+    }
+}
+
+/// 把 `BODYSTRUCTURE` 摊平成按 MIME 文档顺序排列的叶子分片。
+fn body_parts(root: &BodyStructure<'_>) -> Vec<BodyPart> {
+    fn walk(structure: &BodyStructure<'_>, prefix: &[u32], out: &mut Vec<BodyPart>) {
+        match structure {
+            BodyStructure::Multipart { bodies, .. } => {
+                for (index, child) in bodies.iter().enumerate() {
+                    let mut path = prefix.to_vec();
+                    path.push(index as u32 + 1);
+                    walk(child, &path, out);
+                }
+            }
+            BodyStructure::Basic { common, other, .. }
+            | BodyStructure::Text { common, other, .. } => out.push(leaf(prefix, common, other)),
+            // message/rfc822 整体当成一个可保存的分片（常见于转发成 .eml）。
+            BodyStructure::Message { common, other, .. } => {
+                out.push(leaf(prefix, common, other))
+            }
+        }
+    }
+
+    let mut parts = Vec::new();
+    match root {
+        BodyStructure::Multipart { .. } => walk(root, &[], &mut parts),
+        // 单部件邮件的分片号就是 1。
+        single => walk(single, &[1], &mut parts),
+    }
+    parts
+}
+
+fn leaf(
+    prefix: &[u32],
+    common: &imap_proto::types::BodyContentCommon<'_>,
+    other: &imap_proto::types::BodyContentSinglePart<'_>,
+) -> BodyPart {
+    BodyPart {
+        section: prefix
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join("."),
+        name: part_name(common),
+        mime: format!("{}/{}", common.ty.ty, common.ty.subtype),
+        octets: other.octets,
+        encoding: match &other.transfer_encoding {
+            imap_proto::types::ContentEncoding::Base64 => "base64".to_string(),
+            imap_proto::types::ContentEncoding::QuotedPrintable => "quoted-printable".to_string(),
+            imap_proto::types::ContentEncoding::SevenBit
+            | imap_proto::types::ContentEncoding::EightBit
+            | imap_proto::types::ContentEncoding::Binary => "7bit".to_string(),
+            imap_proto::types::ContentEncoding::Other(other) => other.to_string(),
+        },
+    }
+}
+
+fn part_name(common: &imap_proto::types::BodyContentCommon<'_>) -> Option<String> {
+    let raw = common
+        .disposition
+        .as_ref()
+        .and_then(|disposition| param(&disposition.params, &["filename", "filename*"]))
+        .or_else(|| param(&common.ty.params, &["name", "name*"]))?
+        .trim();
+    (!raw.is_empty()).then(|| decode_param(raw))
+}
+
+fn param<'a>(params: &'a imap_proto::types::BodyParams<'a>, keys: &[&str]) -> Option<&'a str> {
+    params.as_ref()?.iter().find_map(|(key, value)| {
+        keys.iter()
+            .any(|want| key.eq_ignore_ascii_case(want))
+            .then_some(*value)
+    })
+}
+
+/// 参数里的文件名可能是 RFC 2047 编码字或 RFC 2231 扩展；
+/// 借 `mail-parser` 同一个解码器，保证和正文里显示的附件名一致。
+fn decode_param(raw: &str) -> String {
+    let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+    let header = format!("Content-Type: application/octet-stream; name=\"{escaped}\"\r\n\r\n");
+    mail_parser::MessageParser::default()
+        .parse(header.as_bytes())
+        .and_then(|parsed| parsed.attachment_name().map(str::to_string))
+        .unwrap_or_else(|| raw.to_string())
 }
 
 fn attachments_of(parsed: &mail_parser::Message) -> Vec<MailAttachment> {
@@ -1390,5 +1589,197 @@ BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u2\r\nDTSTART:20260105T
         let parsed = mail_parser::MessageParser::default().parse(raw).unwrap();
         let ics = calendar_invite(&parsed).expect("整封日历也应识别");
         assert!(ics.contains("UID:u2"), "{ics}");
+    }
+
+    fn body_part(
+        ty: &'static str,
+        subtype: &'static str,
+        filename: Option<&'static str>,
+        octets: u32,
+        encoding: imap_proto::types::ContentEncoding<'static>,
+    ) -> BodyStructure<'static> {
+        BodyStructure::Basic {
+            common: imap_proto::types::BodyContentCommon {
+                ty: imap_proto::types::ContentType {
+                    ty,
+                    subtype,
+                    params: filename.map(|name| vec![("name", name)]),
+                },
+                disposition: filename.map(|name| imap_proto::types::ContentDisposition {
+                    ty: "attachment",
+                    params: Some(vec![("filename", name)]),
+                }),
+                language: None,
+                location: None,
+            },
+            other: imap_proto::types::BodyContentSinglePart {
+                id: None,
+                md5: None,
+                description: None,
+                transfer_encoding: encoding,
+                octets,
+            },
+            extension: None,
+        }
+    }
+
+    fn attachment(name: &str, mime: &str, size: u64) -> MailAttachment {
+        MailAttachment {
+            index: 0,
+            name: name.to_string(),
+            mime: mime.to_string(),
+            size,
+            inline: false,
+        }
+    }
+
+    #[test]
+    fn body_parts_numbers_multipart_leaves() {
+        let structure = BodyStructure::Multipart {
+            common: imap_proto::types::BodyContentCommon {
+                ty: imap_proto::types::ContentType {
+                    ty: "multipart",
+                    subtype: "mixed",
+                    params: None,
+                },
+                disposition: None,
+                language: None,
+                location: None,
+            },
+            bodies: vec![
+                body_part("text", "plain", None, 120, imap_proto::types::ContentEncoding::SevenBit),
+                body_part(
+                    "application",
+                    "pdf",
+                    Some("报表.pdf"),
+                    4000,
+                    imap_proto::types::ContentEncoding::Base64,
+                ),
+            ],
+            extension: None,
+        };
+        let parts = body_parts(&structure);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].section, "1");
+        assert_eq!(parts[0].name, None);
+        assert_eq!(parts[1].section, "2");
+        assert_eq!(parts[1].name.as_deref(), Some("报表.pdf"));
+        assert_eq!(parts[1].mime, "application/pdf");
+        assert_eq!(parts[1].encoding, "base64");
+    }
+
+    #[test]
+    fn single_part_message_is_section_one() {
+        let parts = body_parts(&body_part(
+            "text",
+            "plain",
+            None,
+            42,
+            imap_proto::types::ContentEncoding::SevenBit,
+        ));
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].section, "1");
+    }
+
+    #[test]
+    fn matches_attachment_by_name() {
+        let parts = body_parts(&BodyStructure::Multipart {
+            common: imap_proto::types::BodyContentCommon {
+                ty: imap_proto::types::ContentType {
+                    ty: "multipart",
+                    subtype: "mixed",
+                    params: None,
+                },
+                disposition: None,
+                language: None,
+                location: None,
+            },
+            bodies: vec![
+                body_part("text", "plain", None, 10, imap_proto::types::ContentEncoding::SevenBit),
+                body_part(
+                    "image",
+                    "jpeg",
+                    Some("photo.jpg"),
+                    3000,
+                    imap_proto::types::ContentEncoding::Base64,
+                ),
+            ],
+            extension: None,
+        });
+        let matched = match_part(&parts, &attachment("photo.jpg", "image/jpeg", 2250)).unwrap();
+        assert_eq!(matched.section, "2");
+    }
+
+    #[test]
+    fn duplicate_names_pick_closest_octets() {
+        let parts = body_parts(&BodyStructure::Multipart {
+            common: imap_proto::types::BodyContentCommon {
+                ty: imap_proto::types::ContentType {
+                    ty: "multipart",
+                    subtype: "mixed",
+                    params: None,
+                },
+                disposition: None,
+                language: None,
+                location: None,
+            },
+            bodies: vec![
+                body_part(
+                    "text",
+                    "plain",
+                    Some("log.txt"),
+                    100,
+                    imap_proto::types::ContentEncoding::SevenBit,
+                ),
+                body_part(
+                    "text",
+                    "plain",
+                    Some("log.txt"),
+                    9000,
+                    imap_proto::types::ContentEncoding::SevenBit,
+                ),
+            ],
+            extension: None,
+        });
+        let small = match_part(&parts, &attachment("log.txt", "text/plain", 90)).unwrap();
+        assert_eq!(small.section, "1");
+        let big = match_part(&parts, &attachment("log.txt", "text/plain", 8900)).unwrap();
+        assert_eq!(big.section, "2");
+    }
+
+    #[test]
+    fn unmatched_name_falls_back_to_unique_mime() {
+        let parts = body_parts(&BodyStructure::Multipart {
+            common: imap_proto::types::BodyContentCommon {
+                ty: imap_proto::types::ContentType {
+                    ty: "multipart",
+                    subtype: "mixed",
+                    params: None,
+                },
+                disposition: None,
+                language: None,
+                location: None,
+            },
+            bodies: vec![
+                body_part("text", "plain", None, 10, imap_proto::types::ContentEncoding::SevenBit),
+                body_part(
+                    "application",
+                    "zip",
+                    Some("=?UTF-8?B?5Y6L57yp5YyFLnppcA==?="),
+                    2048,
+                    imap_proto::types::ContentEncoding::Base64,
+                ),
+            ],
+            extension: None,
+        });
+        // 名称对不上，但 zip 只有一个，仍能定位。
+        let matched = match_part(&parts, &attachment("别的名字.zip", "application/zip", 1500)).unwrap();
+        assert_eq!(matched.section, "2");
+    }
+
+    #[test]
+    fn decodes_encoded_word_file_name() {
+        assert_eq!(decode_param("=?UTF-8?B?5Lit5paH?="), "中文");
+        assert_eq!(decode_param("plain.pdf"), "plain.pdf");
     }
 }

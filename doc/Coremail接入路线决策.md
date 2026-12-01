@@ -206,9 +206,10 @@
 - 邮件到达的桌面通知（当前只合并进托盘/Dock 角标，不弹单封通知）；
 - 前端：附件拖拽、图片内联预览、离线发件队列；
 - 服务端草稿 `APPEND`（需定义 id 与 UID 的映射，避免本地/服务端双份）；
-- IMAP 分段取附件（`BODY.PEEK[part]`），绕开 64 MB 整封限制。
+- IMAP 分段取附件（`BODY.PEEK[part]`），绕开 64 MB 整封限制（2026-12-01 已实现探测式版本）。
 
-已完成（2026-12-01）：IMAP 连接池（`ImapPool`，按账号复用 + `NOOP` 探活）。
+已完成（2026-12-01）：IMAP 连接池（`ImapPool`，按账号复用 + `NOOP` 探活）；
+分段取附件（`BODYSTRUCTURE` 定位分片 + `BODY.PEEK[<分片>]`，失败回落整封）。
 - **不要直接复制 Pebble 代码**（AGPL-3.0）。用 `async-imap`、`lettre`、`mail-parser` 等宽松许可 crate 独立实现，或先谈许可。
 
 验收结果（全部通过）：
