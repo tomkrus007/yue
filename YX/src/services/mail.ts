@@ -247,6 +247,20 @@ export function mailDelete(account: MailAccount, mailbox: string, uid: number): 
   return call('删除邮件', 'mail_delete', { account, mailbox, uid, password: null })
 }
 
+/** 批量删除：同一文件夹一次连接处理多封。 */
+export function mailDeleteMany(
+  account: MailAccount,
+  mailbox: string,
+  uids: number[],
+): Promise<number> {
+  return call('删除邮件', 'mail_delete_many', { account, mailbox, uids, password: null })
+}
+
+/** 清空「已删除」文件夹（只清这个文件夹）。 */
+export function mailClearTrash(account: MailAccount): Promise<number> {
+  return call('清空已删除', 'mail_clear_trash', { account, password: null })
+}
+
 /** 离线读：只读本地 mail.db。 */
 export function mailCachedPage(
   accountId: string,

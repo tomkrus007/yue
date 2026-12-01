@@ -20,9 +20,9 @@
         </li>
         <li v-if="!folders.length" class="empty">尚未连接</li>
       </ul>
-      <div v-if="drafts.length" class="draft-section">
+      <div v-if="drafts.length && !draftsFolder" class="draft-section">
         <div class="draft-head">
-          <span>草稿</span>
+          <span>本地草稿</span>
           <span class="draft-count">{{ drafts.length }}</span>
         </div>
         <ul class="draft-list">
@@ -35,7 +35,7 @@
       </div>
       <div v-if="outbox.length" class="draft-section">
         <div class="draft-head">
-          <span>发件箱</span>
+          <span title="发送失败后留在本机、还没发出去的邮件">待发送</span>
           <span class="draft-count">{{ outbox.length }}</span>
         </div>
         <ul class="draft-list">
@@ -48,7 +48,7 @@
             <span class="draft-subject" :class="{ failed: item.error }">
               {{ item.subject || '(无主题)' }}
             </span>
-            <button class="draft-remove" title="移出发件箱" @click.stop="removeOutbox(item.id)">✕</button>
+            <button class="draft-remove" title="移出待发送" @click.stop="removeOutbox(item.id)">✕</button>
           </li>
         </ul>
       </div>
@@ -67,8 +67,24 @@
         <template v-else>
           <h4>{{ currentFolderLabel }}</h4>
           <span class="count">{{ total }} 封</span>
-          <span class="spacer"></span>
-          <button class="ghost" :disabled="loading || !mailbox" @click="reload">刷新</button>
+          <template v-if="selectedCount">
+            <span class="spacer"></span>
+            <span class="count">已选 {{ selectedCount }} 封</span>
+            <button class="ghost danger" :disabled="operating" @click="askDeleteSelected">删除</button>
+            <button class="ghost" @click="clearSelection">取消</button>
+          </template>
+          <template v-else>
+            <span class="spacer"></span>
+            <button
+              v-if="isTrashView"
+              class="ghost danger"
+              :disabled="operating || !total"
+              @click="askClearTrash"
+            >
+              清空垃圾箱
+            </button>
+            <button class="ghost" :disabled="loading || !mailbox" @click="reload">刷新</button>
+          </template>
         </template>
       </header>
 
@@ -78,13 +94,36 @@
 
       <!-- 列表 -->
       <div v-if="!selected" class="list-wrap">
+        <div v-if="isDraftsView && drafts.length" class="local-drafts">
+          <div class="local-drafts-head">
+            <span>本地草稿</span>
+            <span class="draft-count">{{ drafts.length }}</span>
+          </div>
+          <ul class="draft-list">
+            <li v-for="draft in drafts" :key="draft.id" @click="openDraft(draft)">
+              <span class="draft-subject">{{ draft.subject || '(无主题)' }}</span>
+              <span v-if="draft.serverUid" class="draft-cloud" title="已保存到服务器草稿箱">☁</span>
+              <button class="draft-remove" title="删除草稿" @click.stop="removeDraft(draft.id)">✕</button>
+            </li>
+          </ul>
+        </div>
         <ul class="msg-list">
-          <li v-for="group in conversations" :key="group.key" class="thread">
+          <li v-for="group in displayConversations" :key="group.key" class="thread">
             <div
               class="msg-row"
               :class="{ unread: groupHasUnread(group) }"
               @click="group.items.length > 1 ? toggleThread(group.key) : openMessage(group.items[0])"
             >
+              <input
+                v-if="selectableItems(group).length"
+                type="checkbox"
+                class="msg-check"
+                :checked="groupSelected(group)"
+                :indeterminate.prop="groupPartial(group)"
+                title="选择这封（会话）"
+                @click.stop
+                @change="toggleGroupSelection(group)"
+              />
               <span class="dot" aria-hidden="true"></span>
               <div class="msg-main">
                 <div class="row">
@@ -122,7 +161,12 @@
             </ul>
           </li>
         </ul>
-        <p v-if="!messages.length && !loading" class="empty">这里还没有邮件</p>
+        <p
+          v-if="!displayConversations.length && !loading && !(isDraftsView && drafts.length)"
+          class="empty"
+        >
+          这里还没有邮件
+        </p>
         <p v-if="loading" class="empty">加载中…</p>
         <button
           v-if="messages.length < total"
@@ -242,6 +286,16 @@
       @pick-attachments="pickAttachments"
       @remove-attachment="compose.attachments.splice($event, 1)"
     />
+
+    <ConfirmDialog
+      :open="confirm.open"
+      :title="confirm.title"
+      :message="confirm.message"
+      :ok-text="confirm.okText"
+      danger
+      @close="confirm.open = false"
+      @confirm="onConfirm"
+    />
   </div>
 </template>
 
@@ -251,6 +305,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import SideNav from '../components/SideNav.vue'
 import MailComposer from '../components/MailComposer.vue'
+import ConfirmDialog from '../components/ConfirmDialog.vue'
 import {
   MAIL_DEFAULTS,
   deriveMailAccount,
@@ -259,7 +314,9 @@ import {
   mailBody,
   mailCachedBody,
   mailCachedPage,
+  mailClearTrash,
   mailDelete,
+  mailDeleteMany,
   mailDraftDelete,
   mailDraftDiscard,
   mailDraftPush,
@@ -322,6 +379,16 @@ const drafts = ref<MailDraft[]>([])
 /** 离线发件队列（发送失败后手动存入）。 */
 const outbox = ref<OutboxItem[]>([])
 const outboxBusy = ref('')
+/** 列表多选：值是 `mailbox:uid`。 */
+const selection = ref<Set<string>>(new Set())
+/** 批量删除 / 清空垃圾箱的二次确认。 */
+const confirm = reactive({
+  open: false,
+  kind: '' as '' | 'delete' | 'trash',
+  title: '',
+  message: '',
+  okText: '确认',
+})
 /** 写信弹窗内的错误（发送失败等）；主面板的 `error` 会被弹窗挡住。 */
 const composeError = ref('')
 /** 这次错误是不是发送失败（决定要不要给「存入发件箱」）。 */
@@ -441,6 +508,85 @@ const conversations = computed<MailThread[]>(() => {
 /** 邮件在列表里的唯一键：uid 只在单个文件夹内唯一。 */
 function itemKeyOf(item: MailSummary): string {
   return `${item.mailbox || mailbox.value}:${item.uid}`
+}
+
+/** 当前文件夹是不是「草稿箱」。 */
+const draftsFolder = computed(
+  () =>
+    folders.value.find((folder) =>
+      folder.attributes.some((item) => item.toLowerCase().includes('drafts')),
+    ) ?? folders.value.find((folder) => folder.display === '草稿箱'),
+)
+
+const isDraftsView = computed(
+  () => Boolean(draftsFolder.value && draftsFolder.value.name === mailbox.value),
+)
+
+/** 当前文件夹是不是「已删除」。 */
+const isTrashView = computed(() => {
+  const folder = folders.value.find((item) => item.name === mailbox.value)
+  return folder ? isTrashFolder(folder) : false
+})
+
+/** 草稿箱里把已同步到服务器的本地草稿行与 IMAP 副本去重，避免一封显示两次。 */
+const displayConversations = computed<MailThread[]>(() => {
+  if (!isDraftsView.value) return conversations.value
+  const synced = new Set(
+    drafts.value
+      .filter((draft) => draft.serverMailbox === mailbox.value && (draft.serverUid ?? 0) > 0)
+      .map((draft) => draft.serverUid as number),
+  )
+  if (!synced.size) return conversations.value
+  return conversations.value
+    .map((group) => ({
+      ...group,
+      items: group.items.filter(
+        (item) => !((item.mailbox || mailbox.value) === mailbox.value && synced.has(item.uid)),
+      ),
+    }))
+    .filter((group) => group.items.length > 0)
+})
+
+const selectedCount = computed(() => selection.value.size)
+
+/** 当前文件夹里能多选的邮件；跨文件夹补进来的会话成员不参与，避免误删别的文件夹。 */
+function selectableItems(group: MailThread): MailSummary[] {
+  return group.items.filter((item) => (item.mailbox || mailbox.value) === mailbox.value)
+}
+
+function groupSelected(group: MailThread): boolean {
+  const items = selectableItems(group)
+  return items.length > 0 && items.every((item) => selection.value.has(itemKeyOf(item)))
+}
+
+function groupPartial(group: MailThread): boolean {
+  const items = selectableItems(group)
+  const chosen = items.filter((item) => selection.value.has(itemKeyOf(item))).length
+  return chosen > 0 && chosen < items.length
+}
+
+function toggleGroupSelection(group: MailThread) {
+  const items = selectableItems(group)
+  const next = new Set(selection.value)
+  const all = items.length > 0 && items.every((item) => next.has(itemKeyOf(item)))
+  for (const item of items) {
+    if (all) next.delete(itemKeyOf(item))
+    else next.add(itemKeyOf(item))
+  }
+  selection.value = next
+}
+
+function clearSelection() {
+  selection.value = new Set()
+}
+
+function isTrashFolder(folder: MailFolder): boolean {
+  return (
+    folder.attributes.some((item) => item.toLowerCase().includes('trash')) ||
+    ['trash', 'deleted items', 'deleted messages', '已删除', '已删除邮件', '垃圾箱'].includes(
+      folder.display.trim().toLowerCase(),
+    )
+  )
 }
 
 /** 跨文件夹时 uid 不可比，按日期排序，缺失日期回落到 uid。 */
@@ -604,6 +750,8 @@ async function connectSaved() {
 /** 缓存优先：先立刻显示本地内容，再增量同步后刷新。 */
 async function openFolder(name: string) {
   mailbox.value = name
+  clearSelection()
+  confirm.open = false
   // 记住当前账号停留的文件夹，重启后优先恢复。
   if (account.value) {
     localStorage.setItem(`yx.mail.mailbox.${account.value.email.toLowerCase()}`, name)
@@ -647,6 +795,11 @@ async function refresh() {
     messages.value = page.items.map((item) => ({ ...item, mailbox: mailboxName }))
     total.value = page.total
     offline.value = false
+    // 同步后删除掉的邮件不能再留在多选里，否则下次批量删除会对着已经不存在的 UID 报错。
+    if (selection.value.size) {
+      const alive = new Set(messages.value.map(itemKeyOf))
+      selection.value = new Set([...selection.value].filter((key) => alive.has(key)))
+    }
     void loadRelatedThreads()
     await refreshUnread()
     void refreshDrafts()
@@ -829,6 +982,85 @@ async function deleteSelected() {
     selected.value = null
     deleteArmed.value = false
     notice.value = '已删除'
+    await refreshMailUnread()
+  } catch (e) {
+    error.value = messageOf(e)
+  } finally {
+    operating.value = false
+  }
+}
+
+function askDeleteSelected() {
+  if (!selectedCount.value) return
+  confirm.kind = 'delete'
+  confirm.title = '删除邮件'
+  confirm.message = `确定删除选中的 ${selectedCount.value} 封邮件吗？删除后会移入「已删除」。`
+  confirm.okText = '删除'
+  confirm.open = true
+}
+
+function askClearTrash() {
+  confirm.kind = 'trash'
+  confirm.title = '清空垃圾箱'
+  confirm.message = '确定清空「已删除」文件夹吗？此操作不可恢复。'
+  confirm.okText = '清空'
+  confirm.open = true
+}
+
+function onConfirm() {
+  const kind = confirm.kind
+  confirm.open = false
+  if (kind === 'delete') void deleteSelectedMany()
+  else if (kind === 'trash') void clearTrash()
+}
+
+/** 批量删除：按文件夹分组，一次连接删一批。 */
+async function deleteSelectedMany() {
+  const current = account.value
+  if (!current || !selection.value.size || operating.value) return
+  const byMailbox = new Map<string, number[]>()
+  for (const item of [...messages.value, ...extraMessages.value]) {
+    if (!selection.value.has(itemKeyOf(item))) continue
+    const box = item.mailbox || mailbox.value
+    const list = byMailbox.get(box) ?? []
+    list.push(item.uid)
+    byMailbox.set(box, list)
+  }
+  if (!byMailbox.size) return
+  operating.value = true
+  clearTips()
+  let deleted = 0
+  try {
+    for (const [box, uids] of byMailbox) {
+      deleted += await mailDeleteMany(current, box, uids)
+      for (const uid of uids) dropLocalMessage(box, uid)
+    }
+    clearSelection()
+    notice.value = `已删除 ${deleted} 封`
+    await refreshMailUnread()
+  } catch (e) {
+    error.value = messageOf(e)
+    clearSelection()
+    // 有一封失败时服务端/缓存可能只删掉了一部分，重新同步一次让列表回到真实状态。
+    void refresh()
+  } finally {
+    operating.value = false
+  }
+}
+
+/** 清空「已删除」：服务端整文件夹清理，不依赖当前只加载了几页。 */
+async function clearTrash() {
+  const current = account.value
+  if (!current || operating.value) return
+  operating.value = true
+  clearTips()
+  try {
+    const count = await mailClearTrash(current)
+    messages.value = []
+    extraMessages.value = []
+    total.value = 0
+    clearSelection()
+    notice.value = count ? `已清空 ${count} 封` : '垃圾箱已经是空的'
     await refreshMailUnread()
   } catch (e) {
     error.value = messageOf(e)
@@ -1131,7 +1363,7 @@ async function queueFailedSend() {
     compose.draftId = ''
     composeError.value = ''
     composeCanQueue.value = false
-    notice.value = '已存入发件箱，联网后点它重试'
+    notice.value = '已存入「待发送」，联网后点它重试'
     await Promise.all([refreshDrafts(), refreshOutbox()])
   } catch (e) {
     composeError.value = messageOf(e)
@@ -1146,7 +1378,7 @@ async function retryOutbox(item: OutboxItem) {
   clearTips()
   try {
     await mailOutboxSend(current, item.id)
-    notice.value = '发件箱里的邮件已发出'
+    notice.value = '「待发送」里的邮件已发出'
   } catch (e) {
     error.value = messageOf(e)
   } finally {
@@ -1309,6 +1541,7 @@ onUnmounted(() => {
   width: 26px; height: 26px; border-radius: 6px;
   display: flex; align-items: center; justify-content: center;
   font-size: 15px; color: var(--text-muted);
+  background: transparent; padding: 0;
 }
 .icon-btn:hover { background: var(--hover); color: var(--text); }
 .folder-list { list-style: none; flex: 1; overflow-y: auto; padding: 4px 0; }
@@ -1346,6 +1579,7 @@ onUnmounted(() => {
 .draft-remove {
   width: 16px; height: 16px; border-radius: 4px; flex-shrink: 0;
   font-size: 10px; color: var(--text-muted);
+  background: transparent; padding: 0;
 }
 .draft-remove:hover { background: var(--danger-soft); color: var(--danger); }
 .folder-footer {
@@ -1353,7 +1587,18 @@ onUnmounted(() => {
   padding: 8px 12px; display: flex; align-items: center; gap: 8px;
 }
 .account { flex: 1; font-size: 11px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.link { font-size: 12px; color: var(--link); }
+.link { font-size: 12px; color: var(--link); background: transparent; padding: 0; }
+.draft-list li .draft-remove { background: transparent; }
+.local-drafts {
+  border-bottom: 1px solid var(--divider);
+  background: var(--bg-subtle);
+  padding: 4px 0 2px;
+}
+.local-drafts-head {
+  display: flex; align-items: center; gap: 6px;
+  padding: 4px 18px; font-size: 11px; color: var(--text-muted);
+}
+.msg-check { width: 14px; height: 14px; flex-shrink: 0; margin-right: 2px; }
 .mail-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
 .mail-header {
   height: var(--titlebar-height); flex-shrink: 0;
@@ -1402,7 +1647,7 @@ onUnmounted(() => {
 .date { margin-left: auto; font-size: 11px; color: var(--text-muted); flex-shrink: 0; }
 .subject { font-size: 13px; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .empty { padding: 24px 16px; font-size: 13px; color: var(--text-muted); text-align: center; }
-.more { margin: 12px auto 20px; padding: 6px 16px; font-size: 12px; border: 1px solid var(--border); border-radius: 14px; color: var(--text-muted); }
+.more { margin: 12px auto 20px; padding: 6px 16px; font-size: 12px; border: 1px solid var(--border); border-radius: 14px; color: var(--text-muted); background: var(--surface); }
 .more:hover { background: var(--hover); }
 .reader { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .reader-meta {
@@ -1434,7 +1679,7 @@ onUnmounted(() => {
 .attach-chip {
   display: flex; align-items: center; gap: 6px; max-width: 260px;
   padding: 5px 10px; border: 1px solid var(--border); border-radius: 14px;
-  font-size: 12px; color: var(--text);
+  font-size: 12px; color: var(--text); background: var(--surface);
 }
 .attach-chip:hover { background: var(--hover); }
 .attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1445,8 +1690,8 @@ onUnmounted(() => {
   font: 13px/1.7 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif;
   white-space: pre-wrap; word-break: break-word;
 }
-.back { font-size: 13px; color: var(--link); flex-shrink: 0; }
-.ghost { padding: 4px 10px; font-size: 12px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); }
+.back { font-size: 13px; color: var(--link); flex-shrink: 0; background: transparent; padding: 0; }
+.ghost { padding: 4px 10px; font-size: 12px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: var(--surface); }
 .ghost:hover { background: var(--hover); }
 .primary { padding: 6px 16px; font-size: 13px; border-radius: 6px; background: var(--primary); color: #fff; }
 .primary:hover { background: var(--primary-hover); }

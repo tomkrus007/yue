@@ -42,7 +42,7 @@
           title="发送失败时先把这封信留在本地，联网后再试"
           @click="emit('queue-outbox')"
         >
-          存入发件箱
+          存入待发送
         </button>
         <button type="submit" class="primary" :disabled="busy">
           {{ busy ? '发送中…' : '发送' }}
@@ -148,9 +148,10 @@ function baseName(path: string): string {
 .draft-remove {
   width: 16px; height: 16px; border-radius: 4px; flex-shrink: 0;
   font-size: 10px; color: var(--text-muted);
+  background: transparent; padding: 0;
 }
 .draft-remove:hover { background: var(--danger-soft); color: var(--danger); }
-.ghost { padding: 4px 10px; font-size: 12px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); }
+.ghost { padding: 4px 10px; font-size: 12px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: var(--surface); }
 .ghost:hover { background: var(--hover); }
 .ghost:disabled { opacity: 0.5; cursor: default; }
 .primary { padding: 6px 16px; font-size: 13px; border-radius: 6px; background: var(--primary); color: #fff; }

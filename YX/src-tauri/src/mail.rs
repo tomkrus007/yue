@@ -237,6 +237,63 @@ fn attributes(name: &imap::types::Name) -> Vec<String> {
         .collect()
 }
 
+/// 文件夹显示名：优先看服务端声明的特殊用途，再按常见英文名兜底。
+///
+/// Coremail 的 `LIST` 返回的是 `INBOX` / `Sent Items` / `Drafts` / `Trash`，
+/// 直接显示会和界面里的中文混在一起，所以这里统一成中文；自定义文件夹保持原名。
+fn folder_display(name: &str, attributes: &[String]) -> String {
+    let has = |wanted: &str| {
+        attributes
+            .iter()
+            .any(|value| value.to_ascii_lowercase().contains(&wanted.to_ascii_lowercase()))
+    };
+    if has("\\Inbox") || name.eq_ignore_ascii_case("INBOX") {
+        return "收件箱".into();
+    }
+    if has("\\Sent") {
+        return "已发送".into();
+    }
+    if has("\\Drafts") {
+        return "草稿箱".into();
+    }
+    if has("\\Trash") {
+        return "已删除".into();
+    }
+    if has("\\Junk") || has("\\Spam") {
+        return "垃圾邮件".into();
+    }
+    if has("\\Archive") {
+        return "归档".into();
+    }
+    if has("\\Flagged") {
+        return "星标".into();
+    }
+    if has("\\All") {
+        return "所有邮件".into();
+    }
+    if has("\\Important") {
+        return "重要".into();
+    }
+
+    let decoded = decode_utf7_imap(name.to_string());
+    let leaf = decoded.rsplit('/').next().unwrap_or(&decoded).trim();
+    match leaf.to_ascii_lowercase().as_str() {
+        "inbox" | "收件箱" => "收件箱".into(),
+        "sent" | "sent items" | "sent messages" | "已发送" | "已发送邮件" => "已发送".into(),
+        "drafts" | "draft" | "草稿箱" | "草稿" => "草稿箱".into(),
+        "trash" | "deleted items" | "deleted messages" | "已删除" | "已删除邮件" | "垃圾箱" => {
+            "已删除".into()
+        }
+        "junk" | "junk e-mail" | "junk email" | "spam" | "垃圾邮件" => "垃圾邮件".into(),
+        "archive" | "archives" | "归档" => "归档".into(),
+        "templates" | "template" | "模板" => "模板".into(),
+        "notes" | "备忘录" => "备忘录".into(),
+        "outbox" | "发件箱" => "发件箱".into(),
+        "all mail" | "所有邮件" => "所有邮件".into(),
+        _ => decoded,
+    }
+}
+
 fn flag_names(flags: &[imap::types::Flag]) -> Vec<String> {
     flags
         .iter()
@@ -365,10 +422,13 @@ pub async fn mail_verify(
             .map_err(|e| format!("读取文件夹失败：{e}"))?;
         let folders: Vec<MailFolder> = names
             .iter()
-            .map(|name| MailFolder {
-                display: decode_utf7_imap(name.name().to_string()),
-                name: name.name().to_string(),
-                attributes: attributes(name),
+            .map(|name| {
+                let attributes = attributes(name);
+                MailFolder {
+                    display: folder_display(name.name(), &attributes),
+                    name: name.name().to_string(),
+                    attributes,
+                }
             })
             .collect();
 
@@ -762,6 +822,116 @@ pub async fn mail_delete(
     })
     .await
     .map_err(|e| format!("删除邮件失败：{e}"))?
+}
+
+/// 批量删除：一次连接处理多封，避免每封都重新建连/重新 `SELECT`。
+///
+/// 有一封失败就停止，并把已经成功的从本地缓存里删掉，剩下的留给用户重试；
+/// 不重放动作，避免「结果未知」时重复移动。
+#[tauri::command]
+pub async fn mail_delete_many(
+    db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
+    account: MailAccount,
+    password: Option<String>,
+    mailbox: String,
+    uids: Vec<u32>,
+) -> Result<u32, String> {
+    let db = db.inner().clone();
+    let pool = pool.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        let mut unique: Vec<u32> = uids;
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(0);
+        }
+        let mut session = pool.session(&account, &password)?;
+        session
+            .select(&mailbox)
+            .map_err(|e| format!("打开文件夹失败：{e}"))?;
+        let trash = trash_mailbox(&mut session).filter(|trash| *trash != mailbox);
+        let mut removed: Vec<u32> = Vec::new();
+        for uid in unique {
+            let result = match &trash {
+                Some(trash) => move_remote(&mut session, uid, trash),
+                None => remove_uid_mail(&mut session, uid),
+            };
+            if let Err(error) = result {
+                if !removed.is_empty() {
+                    db.remove_messages(&account.email, &mailbox, &removed).ok();
+                }
+                return Err(error);
+            }
+            removed.push(uid);
+        }
+        db.remove_messages(&account.email, &mailbox, &removed)?;
+        Ok(removed.len() as u32)
+    })
+    .await
+    .map_err(|e| format!("批量删除失败：{e}"))?
+}
+
+/// 清空「已删除」文件夹：只清这个文件夹里的邮件，不动别的文件夹。
+#[tauri::command]
+pub async fn mail_clear_trash(
+    db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
+    account: MailAccount,
+    password: Option<String>,
+) -> Result<u32, String> {
+    let db = db.inner().clone();
+    let pool = pool.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        let mut session = pool.session(&account, &password)?;
+        let trash = trash_mailbox(&mut session).ok_or_else(|| "找不到「已删除」文件夹".to_string())?;
+        session
+            .select(&trash)
+            .map_err(|e| format!("打开「已删除」失败：{e}"))?;
+        let uids: Vec<u32> = session
+            .uid_search("ALL")
+            .map_err(|e| format!("读取「已删除」失败：{e}"))?
+            .into_iter()
+            .collect();
+        if uids.is_empty() {
+            db.clear_mailbox(&account.email, &trash)?;
+            return Ok(0);
+        }
+        let set = uid_set(&uids);
+        session
+            .uid_store(&set, "+FLAGS (\\Deleted)")
+            .map_err(|e| format!("标记删除失败：{e}"))?;
+        session
+            .uid_expunge(&set)
+            .or_else(|_| session.expunge())
+            .map_err(|e| format!("清空「已删除」失败：{e}"))?;
+        db.remove_messages(&account.email, &trash, &uids)?;
+        Ok(uids.len() as u32)
+    })
+    .await
+    .map_err(|e| format!("清空「已删除」失败：{e}"))?
+}
+
+/// 原地删除一封：打 `\Deleted` 后只清理这一封，不整文件夹 `EXPUNGE`。
+fn remove_uid_mail(session: &mut ImapSession, uid: u32) -> Result<(), String> {
+    session
+        .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
+        .map_err(|e| format!("标记删除失败：{e}"))?;
+    session
+        .uid_expunge(uid.to_string())
+        .or_else(|_| session.expunge())
+        .map(|_| ())
+        .map_err(|e| format!("清理已删除邮件失败：{e}"))
+}
+
+/// `UID STORE` / `UID EXPUNGE` 用的逗号分隔集合。
+fn uid_set(uids: &[u32]) -> String {
+    uids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// 找「已删除」文件夹：优先特殊用途 `\Trash`，再按常见名称匹配。
@@ -1536,6 +1706,17 @@ mod tests {
             tz_minute: 0,
         };
         assert_eq!(format_date(&date), "2026-11-30T16:05:09+08:00");
+    }
+
+    #[test]
+    fn localizes_well_known_folder_names() {
+        assert_eq!(folder_display("INBOX", &[]), "收件箱");
+        assert_eq!(folder_display("Sent Items", &[r"\Sent".into()]), "已发送");
+        assert_eq!(folder_display("Drafts", &[r"\Drafts".into()]), "草稿箱");
+        assert_eq!(folder_display("Trash", &[]), "已删除");
+        assert_eq!(folder_display("Junk", &[]), "垃圾邮件");
+        // 自定义文件夹保持服务端原名，不能为了中文化瞎猜。
+        assert_eq!(folder_display("项目组", &[]), "项目组");
     }
 
     #[test]
