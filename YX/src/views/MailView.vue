@@ -18,6 +18,10 @@
           <span class="folder-name">{{ folder.display }}</span>
           <span v-if="unreadOf(folder.name)" class="folder-badge">{{ unreadOf(folder.name) }}</span>
         </li>
+        <li :class="{ active: isArchiveView }" title="只存在本机的归档" @click="openFolder(LOCAL_ARCHIVE)">
+          <span class="folder-name">本地归档</span>
+          <span v-if="archiveBadge" class="folder-badge muted">{{ archiveBadge }}</span>
+        </li>
         <li v-if="!folders.length" class="empty">尚未连接</li>
       </ul>
       <div v-if="drafts.length && !draftsFolder" class="draft-section">
@@ -54,6 +58,8 @@
       </div>
       <div class="folder-footer">
         <span class="account" :title="account?.email">{{ account?.email || '未配置账号' }}</span>
+        <button class="link" title="管理自定义文件夹" @click="folderDialog.open = true">文件夹</button>
+        <button class="link" title="新邮件自动分类规则" @click="rulesDialog.open = true">规则</button>
         <button class="link" @click="openSetup()">设置</button>
       </div>
     </aside>
@@ -70,11 +76,29 @@
           <template v-if="selectedCount">
             <span class="spacer"></span>
             <span class="count">已选 {{ selectedCount }} 封</span>
+            <button
+              v-if="!isArchiveView"
+              class="ghost"
+              :disabled="operating"
+              title="保存到本机并从服务端删除"
+              @click="archiveSelected"
+            >
+              归档
+            </button>
             <button class="ghost danger" :disabled="operating" @click="askDeleteSelected">删除</button>
             <button class="ghost" @click="clearSelection">取消</button>
           </template>
           <template v-else>
             <span class="spacer"></span>
+            <button
+              v-if="canMarkAllSeen"
+              class="ghost"
+              title="把这个文件夹里的邮件全部标为已读"
+              :disabled="operating || loading"
+              @click="markAllSeen"
+            >
+              全部已读
+            </button>
             <button
               v-if="isTrashView"
               class="ghost danger"
@@ -189,18 +213,29 @@
           <button class="ghost reply" @click="replyTo(selected)">回复</button>
         </div>
         <div class="reader-actions">
-          <button class="ghost" :disabled="operating" @click="toggleSelectedSeen">
-            {{ selectedSeen ? '标记未读' : '标记已读' }}
-          </button>
-          <select v-model="moveTarget" class="move-select" :disabled="operating">
-            <option value="" disabled>移动到…</option>
-            <option v-for="folder in moveTargets" :key="folder.name" :value="folder.name">
-              {{ folder.display }}
-            </option>
-          </select>
-          <button class="ghost" :disabled="operating || !moveTarget" @click="moveSelected">移动</button>
+          <template v-if="!readingArchive">
+            <button class="ghost" :disabled="operating" @click="toggleSelectedSeen">
+              {{ selectedSeen ? '标记未读' : '标记已读' }}
+            </button>
+            <select v-model="moveTarget" class="move-select" :disabled="operating">
+              <option value="" disabled>移动到…</option>
+              <option v-for="folder in moveTargets" :key="folder.name" :value="folder.name">
+                {{ folder.display }}
+              </option>
+            </select>
+            <button class="ghost" :disabled="operating || !moveTarget" @click="moveSelected">移动</button>
+            <button
+              v-if="canArchiveSelected"
+              class="ghost"
+              title="保存到本机并从服务端删除"
+              :disabled="operating"
+              @click="archiveCurrent"
+            >
+              归档到本地
+            </button>
+          </template>
           <button class="ghost danger" :disabled="operating" @click="deleteSelected">
-            {{ deleteArmed ? '确认删除' : '删除' }}
+            {{ deleteArmed ? '确认删除' : readingArchive ? '删除归档' : '删除' }}
           </button>
         </div>
         <div v-if="selected.calendar" class="mail-calendar-note" :class="{ error: selected.calendar.action === 'error' }">
@@ -296,6 +331,21 @@
       @close="confirm.open = false"
       @confirm="onConfirm"
     />
+
+    <MailFoldersDialog
+      :open="folderDialog.open"
+      :account="account"
+      :folders="folders"
+      @close="folderDialog.open = false"
+      @updated="onFoldersUpdated"
+    />
+
+    <MailRulesDialog
+      :open="rulesDialog.open"
+      :account-id="account?.email || ''"
+      :folders="folders"
+      @close="rulesDialog.open = false"
+    />
   </div>
 </template>
 
@@ -305,11 +355,18 @@ import { useRoute, useRouter } from 'vue-router'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import SideNav from '../components/SideNav.vue'
 import MailComposer from '../components/MailComposer.vue'
+import MailFoldersDialog from '../components/MailFoldersDialog.vue'
+import MailRulesDialog from '../components/MailRulesDialog.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import {
   MAIL_DEFAULTS,
   deriveMailAccount,
   loadAccount,
+  mailArchive,
+  mailArchiveAttachment,
+  mailArchiveBody,
+  mailArchiveDelete,
+  mailArchivePage,
   mailAttachmentSave,
   mailBody,
   mailCachedBody,
@@ -323,6 +380,7 @@ import {
   mailDraftSave,
   mailDrafts,
   mailList,
+  mailMarkAllSeen,
   mailMarkSeen,
   mailMove,
   mailOutbox,
@@ -354,11 +412,18 @@ import {
 
 const route = useRoute()
 const router = useRouter()
+/** 虚拟文件夹：本地归档（不在 IMAP 里，服务端已删除）。 */
+const LOCAL_ARCHIVE = '__local_archive__'
 const account = ref<MailAccount | null>(loadAccount())
 const folders = ref<MailFolder[]>([])
 const mailbox = ref('')
 const messages = ref<MailSummary[]>([])
 const total = ref(0)
+/** 本地归档总数（侧栏徽标用，进过一次归档后保留）。 */
+const archiveBadge = ref(0)
+const isArchiveView = computed(() => mailbox.value === LOCAL_ARCHIVE)
+const folderDialog = reactive({ open: false })
+const rulesDialog = reactive({ open: false })
 const loading = ref(false)
 const busy = ref(false)
 const error = ref('')
@@ -366,6 +431,16 @@ const notice = ref('')
 const selected = ref<MailBody | null>(null)
 /** 当前正文所在文件夹（跨文件夹会话里的邮件不一定等于 `mailbox`）。 */
 const selectedMailbox = ref('')
+/** 正文来自本地归档：不能移动/改已读/再归档，删除也不是删服务端。 */
+const readingArchive = computed(() => selectedMailbox.value === LOCAL_ARCHIVE)
+/** 当前文件夹能不能一键已读（草稿箱和本地归档不需要）。 */
+const canMarkAllSeen = computed(
+  () => Boolean(mailbox.value) && !isDraftsView.value && !isArchiveView.value,
+)
+/** 当前正文能不能归档（草稿归档没意义）。 */
+const canArchiveSelected = computed(
+  () => Boolean(selected.value) && !readingArchive.value && !isDraftsView.value,
+)
 /** 当前正文的已读状态（`MailBody` 不带 flags，打开时记下）。 */
 const selectedSeen = ref(true)
 /** 移动目标与操作互斥标记。 */
@@ -420,6 +495,7 @@ const compose = reactive({
 const PAGE_SIZE = 30
 
 const currentFolderLabel = computed(() => {
+  if (isArchiveView.value) return '本地归档'
   const folder = folders.value.find((item) => item.name === mailbox.value)
   return folder?.display || '邮件'
 })
@@ -639,7 +715,7 @@ function toggleThread(key: string) {
  */
 async function loadRelatedThreads() {
   const request = ++threadRequest
-  if (!account.value || !messages.value.length) {
+  if (!account.value || !messages.value.length || isArchiveView.value) {
     extraMessages.value = []
     return
   }
@@ -717,6 +793,7 @@ async function submitSetup() {
     const inbox = pickInbox(result.folders)
     if (inbox) await openFolder(inbox.name)
     startPolling()
+    void refreshArchiveBadge()
     notice.value = result.smtpOk ? '账号已连接' : 'IMAP 已连接，但 SMTP 认证失败，发信可能不可用'
   } catch (e) {
     error.value = messageOf(e)
@@ -734,8 +811,13 @@ async function connectSaved() {
     folders.value = result.folders
     await Promise.all([refreshDrafts(), refreshOutbox()])
     const saved = localStorage.getItem(`yx.mail.mailbox.${account.value.email.toLowerCase()}`)
+    if (saved === LOCAL_ARCHIVE) {
+      await openFolder(LOCAL_ARCHIVE)
+      return
+    }
     const target = result.folders.find((folder) => folder.name === saved) ?? pickInbox(result.folders)
     if (target) await openFolder(target.name)
+    void refreshArchiveBadge()
   } catch (e) {
     const message = messageOf(e)
     error.value = message.includes('没有已保存的密码')
@@ -769,7 +851,7 @@ async function openFolder(name: string) {
 }
 
 async function loadCachedFirst() {
-  if (!account.value || !mailbox.value) return
+  if (!account.value || !mailbox.value || isArchiveView.value) return
   try {
     const page = await mailCachedPage(account.value.email, mailbox.value, 0, PAGE_SIZE)
     if (page.items.length || page.total) {
@@ -785,12 +867,18 @@ async function loadCachedFirst() {
 /** 增量同步 + 重新读缓存。 */
 async function refresh() {
   if (!account.value || !mailbox.value) return
+  // 归档只存在本地，不连 IMAP。
+  if (isArchiveView.value) {
+    await loadArchive(0, true)
+    return
+  }
   const current = account.value
   const mailboxName = mailbox.value
   loading.value = true
   clearTips()
   try {
-    await mailSync(current, mailboxName, 100)
+    const result = await mailSync(current, mailboxName, 100)
+    if (result.filed) notice.value = `已按规则处理 ${result.filed} 封新邮件`
     const page = await mailCachedPage(current.email, mailboxName, 0, PAGE_SIZE)
     messages.value = page.items.map((item) => ({ ...item, mailbox: mailboxName }))
     total.value = page.total
@@ -819,6 +907,10 @@ async function refresh() {
 
 async function loadMore() {
   if (!account.value || !mailbox.value) return
+  if (isArchiveView.value) {
+    await loadArchive(messages.value.length, false)
+    return
+  }
   const current = account.value
   const mailboxName = mailbox.value
   loading.value = true
@@ -857,6 +949,39 @@ function reload() {
   void refresh()
 }
 
+/** 本地归档总数：侧栏徽标用，取一页只要 `total`。 */
+async function refreshArchiveBadge() {
+  if (!account.value) return
+  try {
+    const page = await mailArchivePage(account.value.email, 0, 1)
+    archiveBadge.value = page.total
+  } catch {
+    // 归档库读不到不影响收信
+  }
+}
+
+/** 读一页本地归档（`offset = 0` 时重置列表）。 */
+async function loadArchive(offset: number, reset: boolean) {
+  if (!account.value) return
+  loading.value = true
+  clearTips()
+  try {
+    const page = await mailArchivePage(account.value.email, offset, PAGE_SIZE)
+    if (reset) {
+      messages.value = []
+      selection.value = new Set()
+    }
+    total.value = page.total
+    archiveBadge.value = page.total
+    mergePage(page.items)
+    offline.value = false
+  } catch (e) {
+    error.value = messageOf(e)
+  } finally {
+    loading.value = false
+  }
+}
+
 async function openMessage(item: MailSummary) {
   if (!account.value) return
   const current = account.value
@@ -868,10 +993,15 @@ async function openMessage(item: MailSummary) {
   deleteArmed.value = false
   clearTips()
   loading.value = true
+  const archived = mailboxName === LOCAL_ARCHIVE
   try {
-    selected.value = await mailBody(current, mailboxName, item.uid)
+    selected.value = archived
+      ? await mailArchiveBody(current.email, item.uid)
+      : await mailBody(current, mailboxName, item.uid)
   } catch (e) {
-    const cached = await mailCachedBody(current.email, mailboxName, item.uid).catch(() => null)
+    const cached = archived
+      ? null
+      : await mailCachedBody(current.email, mailboxName, item.uid).catch(() => null)
     if (cached) {
       selected.value = cached
       offline.value = true
@@ -882,7 +1012,7 @@ async function openMessage(item: MailSummary) {
   } finally {
     loading.value = false
   }
-  if (!item.seen) {
+  if (!item.seen && !archived) {
     item.seen = true
     selectedSeen.value = true
     // 交给全局未读统计重算，避免本地增减与服务端/库里的值漂移。
@@ -916,7 +1046,7 @@ function dropLocalMessage(mailboxName: string, uid: number) {
 }
 
 async function toggleSelectedSeen() {
-  if (!account.value || !selected.value || operating.value) return
+  if (!account.value || !selected.value || operating.value || readingArchive.value) return
   const current = account.value
   const box = selectedMailbox.value
   const uid = selected.value.uid
@@ -937,6 +1067,7 @@ async function toggleSelectedSeen() {
 
 async function moveSelected() {
   if (!account.value || !selected.value || !moveTarget.value || operating.value) return
+  if (readingArchive.value) return
   const current = account.value
   const box = selectedMailbox.value
   const uid = selected.value.uid
@@ -977,6 +1108,15 @@ async function deleteSelected() {
   operating.value = true
   clearTips()
   try {
+    if (box === LOCAL_ARCHIVE) {
+      const removed = await mailArchiveDelete(current.email, [uid])
+      dropLocalMessage(box, uid)
+      archiveBadge.value = Math.max(0, archiveBadge.value - removed)
+      selected.value = null
+      deleteArmed.value = false
+      notice.value = '已删除归档邮件'
+      return
+    }
     await mailDelete(current, box, uid)
     dropLocalMessage(box, uid)
     selected.value = null
@@ -994,7 +1134,9 @@ function askDeleteSelected() {
   if (!selectedCount.value) return
   confirm.kind = 'delete'
   confirm.title = '删除邮件'
-  confirm.message = `确定删除选中的 ${selectedCount.value} 封邮件吗？删除后会移入「已删除」。`
+  confirm.message = isArchiveView.value
+    ? `确定从本地归档删除选中的 ${selectedCount.value} 封邮件吗？此操作不可恢复。`
+    : `确定删除选中的 ${selectedCount.value} 封邮件吗？删除后会移入「已删除」。`
   confirm.okText = '删除'
   confirm.open = true
 }
@@ -1018,6 +1160,26 @@ function onConfirm() {
 async function deleteSelectedMany() {
   const current = account.value
   if (!current || !selection.value.size || operating.value) return
+  // 本地归档没有服务端副本，直接删库。
+  if (isArchiveView.value) {
+    const ids = [...selection.value]
+      .map((key) => Number(key.slice(key.lastIndexOf(':') + 1)))
+      .filter((id) => Number.isFinite(id))
+    operating.value = true
+    clearTips()
+    try {
+      const removed = await mailArchiveDelete(current.email, ids)
+      for (const id of ids) dropLocalMessage(LOCAL_ARCHIVE, id)
+      archiveBadge.value = Math.max(0, archiveBadge.value - removed)
+      clearSelection()
+      notice.value = `已删除 ${removed} 封归档邮件`
+    } catch (e) {
+      error.value = messageOf(e)
+    } finally {
+      operating.value = false
+    }
+    return
+  }
   const byMailbox = new Map<string, number[]>()
   for (const item of [...messages.value, ...extraMessages.value]) {
     if (!selection.value.has(itemKeyOf(item))) continue
@@ -1073,12 +1235,108 @@ async function refreshUnread() {
   await refreshMailUnread()
 }
 
-/** 页面打开期间每 60 秒增量同步一次（有正文打开时不打扰）。 */
+/** 页面打开期间每 60 秒增量同步一次（有正文打开时不打扰；归档不轮询）。 */
 function startPolling() {
   if (pollTimer) return
   pollTimer = setInterval(() => {
-    if (!selected.value && mailbox.value) void refresh()
+    if (!selected.value && mailbox.value && !isArchiveView.value) void refresh()
   }, 60000)
+}
+
+/** 整个文件夹一键已读（服务端 UNSEEN 全部打 \Seen，再刷本地缓存）。 */
+async function markAllSeen() {
+  const current = account.value
+  const box = mailbox.value
+  if (!current || !box || operating.value || isArchiveView.value) return
+  operating.value = true
+  clearTips()
+  try {
+    const changed = await mailMarkAllSeen(current, box)
+    for (const item of [...messages.value, ...extraMessages.value]) {
+      if ((item.mailbox || box) === box) item.seen = true
+    }
+    if (selected.value && selectedMailbox.value === box) selectedSeen.value = true
+    notice.value = changed ? `已把 ${changed} 封标为已读` : '这里已经没有未读邮件了'
+    await refreshMailUnread()
+  } catch (e) {
+    error.value = messageOf(e)
+  } finally {
+    operating.value = false
+  }
+}
+
+/** 归档当前打开的邮件：先存本地再删服务端。 */
+async function archiveCurrent() {
+  const current = account.value
+  if (!current || !selected.value || operating.value) return
+  const box = selectedMailbox.value
+  const uid = selected.value.uid
+  if (box === LOCAL_ARCHIVE) return
+  operating.value = true
+  clearTips()
+  try {
+    const count = await mailArchive(current, box, [uid])
+    dropLocalMessage(box, uid)
+    archiveBadge.value += count
+    selected.value = null
+    notice.value = count ? '已归档到本地，并从服务端删除' : '这封邮件已经不在服务端了'
+    await refreshMailUnread()
+  } catch (e) {
+    error.value = messageOf(e)
+  } finally {
+    operating.value = false
+  }
+}
+
+/** 批量归档选中的邮件（按文件夹分组，归档后服务端不再保留）。 */
+async function archiveSelected() {
+  const current = account.value
+  if (!current || !selection.value.size || operating.value || isArchiveView.value) return
+  const byMailbox = new Map<string, number[]>()
+  for (const item of [...messages.value, ...extraMessages.value]) {
+    if (!selection.value.has(itemKeyOf(item))) continue
+    const box = item.mailbox || mailbox.value
+    if (box === LOCAL_ARCHIVE) continue
+    const list = byMailbox.get(box) ?? []
+    list.push(item.uid)
+    byMailbox.set(box, list)
+  }
+  if (!byMailbox.size) return
+  operating.value = true
+  clearTips()
+  let archived = 0
+  try {
+    for (const [box, uids] of byMailbox) {
+      archived += await mailArchive(current, box, uids)
+      for (const uid of uids) dropLocalMessage(box, uid)
+    }
+    archiveBadge.value += archived
+    clearSelection()
+    notice.value = `已将 ${archived} 封归档到本地`
+    await refreshMailUnread()
+  } catch (e) {
+    error.value = messageOf(e)
+    // 失败前可能已经搬走了一部分，重新同步让列表回到真实状态。
+    clearSelection()
+    void refresh()
+  } finally {
+    operating.value = false
+  }
+}
+
+/** 文件夹增删改后同步侧栏；当前文件夹被删掉时退回收件箱。 */
+function onFoldersUpdated(next: MailFolder[]) {
+  folders.value = next
+  if (!mailbox.value || mailbox.value === LOCAL_ARCHIVE) return
+  if (next.some((folder) => folder.name === mailbox.value)) return
+  const inbox = pickInbox(next)
+  if (inbox) void openFolder(inbox.name)
+  else {
+    mailbox.value = ''
+    messages.value = []
+    total.value = 0
+    selected.value = null
+  }
 }
 
 function openCompose() {
@@ -1223,14 +1481,18 @@ async function saveAttachment(attachment: MailAttachment) {
   if (!path) return
   loading.value = true
   clearTips()
+  // 归档邮件的附件从 `mail.db` 里的原文取，不走 IMAP。
+  const archived = readingArchive.value
   try {
-    const size = await mailAttachmentSave(
-      account.value,
-      mailbox.value,
-      selected.value.uid,
-      attachment.index,
-      path,
-    )
+    const size = archived
+      ? await mailArchiveAttachment(account.value.email, selected.value.uid, attachment.index, path)
+      : await mailAttachmentSave(
+          account.value,
+          selectedMailbox.value,
+          selected.value.uid,
+          attachment.index,
+          path,
+        )
     notice.value = `已保存附件（${formatSize(size)}）：${path}`
   } catch (e) {
     error.value = messageOf(e)
@@ -1557,6 +1819,7 @@ onUnmounted(() => {
 }
 .folder-list li:hover { background: var(--hover); }
 .folder-list li.active { background: var(--primary-soft); color: var(--primary-soft-text); font-weight: 600; }
+.folder-badge.muted { background: var(--border-strong, var(--border)); color: var(--text-muted); }
 .folder-list li.empty { color: var(--text-muted); cursor: default; font-size: 12px; }
 .draft-section {
   border-top: 1px solid var(--border);

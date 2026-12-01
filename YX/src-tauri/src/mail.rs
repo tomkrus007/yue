@@ -16,11 +16,12 @@ use mail_parser::DateTime;
 use serde::{Deserialize, Serialize};
 use tauri::async_runtime::spawn_blocking;
 use tauri::State;
-use utf7_imap::decode_utf7_imap;
+use utf7_imap::{decode_utf7_imap, encode_utf7_imap};
 
 use crate::calendar::MailCalendar;
 use crate::calendar_store::CalendarDb;
-use crate::mail_store::MailDb;
+use crate::mail_rules::{self, MailHeaders, RuleAction};
+use crate::mail_store::{ArchiveEntry, MailDb};
 use crate::mail_transport::{smtp_transport, ImapPool, ImapSession};
 
 /// 钥匙串里的服务名；账号名用邮箱（小写）。
@@ -48,12 +49,17 @@ pub struct MailFolder {
     /// 给人看的中文名。
     pub display: String,
     pub attributes: Vec<String>,
+    /// 服务端声明的系统文件夹（收件箱/已发送/草稿箱/已删除/垃圾邮件/归档），
+    /// 不允许改名或删除；前端也据此隐藏管理入口。
+    pub system: bool,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VerifyResult {
     pub folders: Vec<MailFolder>,
+    /// 服务端层级分隔符（大多数是 `/`，供新建/重命名子文件夹拼路径）。
+    pub delimiter: String,
     pub smtp_ok: bool,
 }
 
@@ -90,6 +96,8 @@ pub struct SyncResult {
     pub added: u32,
     pub uid_validity: u32,
     pub total: u32,
+    /// 本批次被到达规则处理掉的邮件数（移走 / 删除 / 只标已读）。
+    pub filed: u32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -294,6 +302,53 @@ fn folder_display(name: &str, attributes: &[String]) -> String {
     }
 }
 
+/// Coremail/Exchange 会把「同步问题 / 本地故障 / 冲突 / 服务器故障」「发件箱」
+/// 「Virus Items」「personal」等系统或客户端内部文件夹也暴露在 `LIST` 里。
+/// 这些不是用户邮箱里的真实信件，显示出来只会干扰；返回列表前统一过滤，
+/// 服务端数据不动（仍可用 `mail_move` 等命令按原始名访问）。
+/// 「同步问题」按整棵子树过滤。
+pub(crate) fn is_hidden_mailbox(name: &str) -> bool {
+    let decoded = decode_utf7_imap(name.to_string()).replace('\\', "/");
+    let lower = decoded.trim().to_lowercase();
+    if lower == "sync issues" || lower.starts_with("sync issues/") {
+        return true;
+    }
+    if lower == "同步问题" || lower.starts_with("同步问题/") {
+        return true;
+    }
+    let leaf = lower.rsplit('/').next().unwrap_or(&lower).trim();
+    matches!(
+        leaf,
+        "outbox" | "发件箱" | "personal" | "virus items" | "virus" | "病毒邮件" | "病毒"
+    )
+}
+
+/// 列出可见文件夹（已过滤系统文件夹），同时带回层级分隔符。
+fn list_folders(session: &mut ImapSession) -> Result<(Vec<MailFolder>, String), String> {
+    let names = session
+        .list(None, Some("*"))
+        .map_err(|e| format!("读取文件夹失败：{e}"))?;
+    let delimiter = names
+        .iter()
+        .find_map(|name| name.delimiter())
+        .map(str::to_string)
+        .unwrap_or_else(|| "/".to_string());
+    let folders = names
+        .iter()
+        .filter(|name| !is_hidden_mailbox(name.name()))
+        .map(|name| {
+            let flags = attributes(name);
+            MailFolder {
+                display: folder_display(name.name(), &flags),
+                name: name.name().to_string(),
+                attributes: flags,
+                system: is_system_folder(name),
+            }
+        })
+        .collect();
+    Ok((folders, delimiter))
+}
+
 fn flag_names(flags: &[imap::types::Flag]) -> Vec<String> {
     flags
         .iter()
@@ -417,29 +472,198 @@ pub async fn mail_verify(
     let password = resolve_password(&account.email, password)?;
     spawn_blocking(move || {
         let mut session = pool.session(&account, &password)?;
-        let names = session
-            .list(None, Some("*"))
-            .map_err(|e| format!("读取文件夹失败：{e}"))?;
-        let folders: Vec<MailFolder> = names
-            .iter()
-            .map(|name| {
-                let attributes = attributes(name);
-                MailFolder {
-                    display: folder_display(name.name(), &attributes),
-                    name: name.name().to_string(),
-                    attributes,
-                }
-            })
-            .collect();
+        let (folders, delimiter) = list_folders(&mut session)?;
 
         let smtp_ok = match smtp_transport(&account, &password) {
             Ok(transport) => transport.test_connection().unwrap_or(false),
             Err(_) => false,
         };
-        Ok(VerifyResult { folders, smtp_ok })
+        Ok(VerifyResult {
+            folders,
+            delimiter,
+            smtp_ok,
+        })
     })
     .await
     .map_err(|e| format!("校验邮箱失败：{e}"))?
+}
+
+/// 只列文件夹（设置页新建/删除/重命名后刷新用），不重复测 SMTP。
+#[tauri::command]
+pub async fn mail_folders(
+    pool: State<'_, ImapPool>,
+    account: MailAccount,
+    password: Option<String>,
+) -> Result<VerifyResult, String> {
+    let pool = pool.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        let mut session = pool.session(&account, &password)?;
+        let (folders, delimiter) = list_folders(&mut session)?;
+        Ok(VerifyResult {
+            folders,
+            delimiter,
+            smtp_ok: true,
+        })
+    })
+    .await
+    .map_err(|e| format!("读取文件夹失败：{e}"))?
+}
+
+/// 把界面里的名称（用 `/` 分隔层级）编码成 IMAP 路径。
+fn encode_folder_path(name: &str) -> String {
+    name.split('/')
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| encode_utf7_imap(segment.to_string()))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// 新建文件夹；返回刷新后的可见文件夹列表。
+#[tauri::command]
+pub async fn mail_folder_create(
+    pool: State<'_, ImapPool>,
+    account: MailAccount,
+    password: Option<String>,
+    name: String,
+    parent: Option<String>,
+) -> Result<VerifyResult, String> {
+    let pool = pool.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        let path = encode_folder_path(&name);
+        if path.is_empty() {
+            return Err("文件夹名称不能为空".to_string());
+        }
+        let mut session = pool.session(&account, &password)?;
+        let full = match parent.filter(|value| !value.trim().is_empty()) {
+            Some(parent) => format!("{}/{}", parent.trim().trim_end_matches('/'), path),
+            None => path,
+        };
+        session
+            .create(&full)
+            .map_err(|e| format!("新建文件夹失败：{e}"))?;
+        let (folders, delimiter) = list_folders(&mut session)?;
+        Ok(VerifyResult {
+            folders,
+            delimiter,
+            smtp_ok: true,
+        })
+    })
+    .await
+    .map_err(|e| format!("新建文件夹失败：{e}"))?
+}
+
+/// 删除自定义文件夹。系统文件夹（收件箱/已发送/草稿/已删除/垃圾/归档）一律拒绝。
+#[tauri::command]
+pub async fn mail_folder_delete(
+    db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
+    account: MailAccount,
+    password: Option<String>,
+    name: String,
+) -> Result<VerifyResult, String> {
+    let db = db.inner().clone();
+    let pool = pool.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        let mut session = pool.session(&account, &password)?;
+        let names = session
+            .list(None, Some("*"))
+            .map_err(|e| format!("读取文件夹失败：{e}"))?;
+        let target = names
+            .iter()
+            .find(|item| item.name() == name)
+            .ok_or_else(|| "文件夹不存在或已被删除".to_string())?;
+        if is_system_folder(target) {
+            return Err("系统文件夹不能删除".to_string());
+        }
+        session
+            .delete(&name)
+            .map_err(|e| format!("删除文件夹失败：{e}"))?;
+        // 服务端文件夹没了，本地缓存与同步游标也必须清掉，否则未读角标会永远多一块。
+        let _ = db.clear_mailbox(&account.email, &name);
+        let (folders, delimiter) = list_folders(&mut session)?;
+        Ok(VerifyResult {
+            folders,
+            delimiter,
+            smtp_ok: true,
+        })
+    })
+    .await
+    .map_err(|e| format!("删除文件夹失败：{e}"))?
+}
+
+/// 重命名文件夹；`name` 是当前 IMAP 原始名，`new_name` 是界面上填的新名称。
+#[tauri::command]
+pub async fn mail_folder_rename(
+    db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
+    account: MailAccount,
+    password: Option<String>,
+    name: String,
+    new_name: String,
+) -> Result<VerifyResult, String> {
+    let db = db.inner().clone();
+    let pool = pool.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        let mut session = pool.session(&account, &password)?;
+        let names = session
+            .list(None, Some("*"))
+            .map_err(|e| format!("读取文件夹失败：{e}"))?;
+        let target = names
+            .iter()
+            .find(|item| item.name() == name)
+            .ok_or_else(|| "文件夹不存在或已被删除".to_string())?;
+        if is_system_folder(target) {
+            return Err("系统文件夹不能重命名".to_string());
+        }
+        let path = encode_folder_path(&new_name);
+        if path.is_empty() {
+            return Err("文件夹名称不能为空".to_string());
+        }
+        if path == name {
+            return Err("新名称与原名相同".to_string());
+        }
+        session
+            .rename(&name, &path)
+            .map_err(|e| format!("重命名文件夹失败：{e}"))?;
+        // 缓存按文件夹名索引：旧名与新名都要清，改名后重新同步。
+        let _ = db.clear_mailbox(&account.email, &name);
+        let _ = db.clear_mailbox(&account.email, &path);
+        let (folders, delimiter) = list_folders(&mut session)?;
+        Ok(VerifyResult {
+            folders,
+            delimiter,
+            smtp_ok: true,
+        })
+    })
+    .await
+    .map_err(|e| format!("重命名文件夹失败：{e}"))?
+}
+
+/// 系统文件夹：收件箱、已发送、草稿、已删除、垃圾、归档等特殊用途。
+fn is_system_folder(name: &imap::types::Name) -> bool {
+    let display = folder_display(name.name(), &attributes(name));
+    let special = name.attributes().iter().any(|attribute| {
+        matches!(attribute, imap::types::NameAttribute::Custom(value)
+            if value.eq_ignore_ascii_case("\\Inbox")
+                || value.eq_ignore_ascii_case("\\Sent")
+                || value.eq_ignore_ascii_case("\\Drafts")
+                || value.eq_ignore_ascii_case("\\Trash")
+                || value.eq_ignore_ascii_case("\\Junk")
+                || value.eq_ignore_ascii_case("\\Spam")
+                || value.eq_ignore_ascii_case("\\Archive")
+                || value.eq_ignore_ascii_case("\\All"))
+    });
+    special
+        || name.name().eq_ignore_ascii_case("INBOX")
+        || matches!(
+            display.as_str(),
+            "收件箱" | "已发送" | "草稿箱" | "已删除" | "垃圾邮件" | "归档"
+        )
 }
 
 /// 从 IMAP 拉一页列表头（最新在前）。`offset` 按服务端序列号倒推。
@@ -544,6 +768,7 @@ pub async fn mail_sync(
                 added: 0,
                 uid_validity: uidvalidity,
                 total: 0,
+                filed: 0,
             });
         }
 
@@ -556,6 +781,11 @@ pub async fn mail_sync(
         };
 
         let mut items = Vec::new();
+        // 规则只对收件箱的新信生效；头信息只在需要跑规则时才额外解析一次。
+        let apply_rules = mailbox.eq_ignore_ascii_case("INBOX");
+        let mut headers_by_uid: std::collections::HashMap<u32, MailHeaders> =
+            std::collections::HashMap::new();
+        let mut max_fetched = last_uid;
         if last_uid == 0 {
             let end = exists;
             let start = end.saturating_sub(limit - 1).max(1);
@@ -566,7 +796,12 @@ pub async fn mail_sync(
                 let uid = message.uid.unwrap_or(0);
                 let flags = flag_names(message.flags());
                 let seen = flags.iter().any(|f| f == "seen");
-                items.push(summary_from(uid, flags, message.header().unwrap_or(&[]), seen));
+                let header = message.header().unwrap_or(&[]);
+                items.push(summary_from(uid, flags, header, seen));
+                if apply_rules {
+                    headers_by_uid.insert(uid, rule_headers(header));
+                }
+                max_fetched = max_fetched.max(uid);
             }
         } else {
             let found = session
@@ -590,9 +825,41 @@ pub async fn mail_sync(
                     let uid = message.uid.unwrap_or(0);
                     let flags = flag_names(message.flags());
                     let seen = flags.iter().any(|f| f == "seen");
-                    items.push(summary_from(uid, flags, message.header().unwrap_or(&[]), seen));
+                    let header = message.header().unwrap_or(&[]);
+                    items.push(summary_from(uid, flags, header, seen));
+                    if apply_rules {
+                        headers_by_uid.insert(uid, rule_headers(header));
+                    }
+                    max_fetched = max_fetched.max(uid);
                 }
             }
+        }
+
+        // 到达规则：首条命中就执行，搬走/删除的邮件不进源文件夹缓存。
+        // 单封规则失败不拖垮整次同步，邮件留在收件箱等下次。
+        let rules = if items.is_empty() {
+            Vec::new()
+        } else {
+            db.rules(&account.email)?
+        };
+        let mut filed = 0u32;
+        if !rules.is_empty() {
+            let mut targets = RuleTargets::default();
+            let mut kept = Vec::with_capacity(items.len());
+            for mut item in items {
+                let headers = headers_by_uid.remove(&item.uid).unwrap_or_default();
+                match apply_rule(&mut session, &rules, &headers, item.uid, &mut targets) {
+                    Ok(RuleOutcome::Kept) => kept.push(item),
+                    Ok(RuleOutcome::MarkedRead) => {
+                        item.seen = true;
+                        kept.push(item);
+                        filed += 1;
+                    }
+                    Ok(RuleOutcome::Removed) => filed += 1,
+                    Err(_) => kept.push(item),
+                }
+            }
+            items = kept;
         }
         let added = items.len() as u32;
 
@@ -642,7 +909,8 @@ pub async fn mail_sync(
             .iter()
             .map(|item| item.uid)
             .max()
-            .unwrap_or(last_uid)
+            .unwrap_or(max_fetched)
+            .max(max_fetched)
             .max(last_uid);
         db.set_sync_state(&account.email, &mailbox, uidvalidity, max_uid)?;
         let total = db.total(&account.email, &mailbox)?;
@@ -650,6 +918,7 @@ pub async fn mail_sync(
             added,
             uid_validity: uidvalidity,
             total,
+            filed,
         })
     })
     .await
@@ -716,6 +985,185 @@ fn apply_seen(
         .uid_store(uid.to_string(), flags)
         .map_err(|e| format!("{}失败：{e}", if seen { "标记已读" } else { "标记未读" }))?;
     Ok(())
+}
+
+/// 整个文件夹一键已读。
+///
+/// 只对 `UNSEEN` 的 UID 分批 `STORE +FLAGS \\Seen`，不会把本来已读的邮件重写一遍；
+/// 服务端改完再回写缓存，返回缓存里被翻成已读的行数。
+#[tauri::command]
+pub async fn mail_mark_all_seen(
+    db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
+    account: MailAccount,
+    password: Option<String>,
+    mailbox: String,
+) -> Result<u32, String> {
+    let db = db.inner().clone();
+    let pool = pool.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        let mut session = pool.session(&account, &password)?;
+        session
+            .select(&mailbox)
+            .map_err(|e| format!("打开文件夹失败：{e}"))?;
+        let unseen = session
+            .uid_search("UNSEEN")
+            .map_err(|e| format!("查询未读邮件失败：{e}"))?;
+        // `STORE` 一次塞几千个 UID 会被服务端拒绝；按批走。
+        let mut uids: Vec<u32> = unseen.into_iter().collect();
+        uids.sort_unstable();
+        for chunk in uids.chunks(200) {
+            session
+                .uid_store(uid_set(chunk), "+FLAGS (\\Seen)")
+                .map_err(|e| format!("批量标记已读失败：{e}"))?;
+        }
+        db.mark_all_seen(&account.email, &mailbox)
+    })
+    .await
+    .map_err(|e| format!("标记全部已读失败：{e}"))?
+}
+
+/// 找「垃圾邮件」文件夹：优先特殊用途 `\Junk` / `\Spam`，再按常见名称匹配。
+fn junk_mailbox(session: &mut ImapSession) -> Option<String> {
+    let names = session.list(None, Some("*")).ok()?;
+    for name in &names {
+        let is_junk = name.attributes().iter().any(|attribute| {
+            matches!(attribute, imap::types::NameAttribute::Custom(value)
+                if value.eq_ignore_ascii_case("\\Junk") || value.eq_ignore_ascii_case("\\Spam"))
+        });
+        if is_junk {
+            return Some(name.name().to_string());
+        }
+    }
+    names
+        .iter()
+        .find(|name| {
+            let display = decode_utf7_imap(name.name().to_string()).to_lowercase();
+            matches!(
+                display.as_str(),
+                "junk" | "junk e-mail" | "junk email" | "spam" | "垃圾邮件"
+            )
+        })
+        .map(|name| name.name().to_string())
+}
+
+/// 从服务端永久删除一封（规则里的「直接删除」、归档后的清场）。
+fn delete_remote(session: &mut ImapSession, uid: u32) -> Result<(), String> {
+    session
+        .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
+        .map_err(|e| format!("标记删除失败：{e}"))?;
+    session
+        .uid_expunge(uid.to_string())
+        .or_else(|_| session.expunge())
+        .map(|_| ())
+        .map_err(|e| format!("清理邮件失败：{e}"))
+}
+
+/* ---------------- 到达规则 ---------------- */
+
+/// 一次同步内解析并缓存系统文件夹名（Trash/Junk 各 LIST 一次就够）。
+#[derive(Default)]
+struct RuleTargets {
+    trash: Option<Option<String>>,
+    junk: Option<Option<String>>,
+}
+
+impl RuleTargets {
+    fn trash(&mut self, session: &mut ImapSession) -> Option<String> {
+        self.trash
+            .get_or_insert_with(|| trash_mailbox(session))
+            .clone()
+    }
+
+    fn junk(&mut self, session: &mut ImapSession) -> Option<String> {
+        self.junk
+            .get_or_insert_with(|| junk_mailbox(session))
+            .clone()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RuleOutcome {
+    /// 没命中，留在收件箱。
+    Kept,
+    /// 已标记已读，邮件留在收件箱（缓存里的 seen 要跟着改）。
+    MarkedRead,
+    /// 已移走 / 删除，不该再进源文件夹缓存。
+    Removed,
+}
+
+fn rule_headers(raw: &[u8]) -> MailHeaders {
+    let Some(parsed) = mail_parser::MessageParser::default().parse(raw) else {
+        return MailHeaders::default();
+    };
+    MailHeaders {
+        from: address_text(parsed.from()),
+        to: address_text(parsed.to()),
+        cc: address_text(parsed.cc()),
+        subject: ok_or_empty(parsed.subject()),
+    }
+}
+
+/// 对一封新邮件执行首条命中的规则。失败时返回错误，调用方把邮件留在收件箱。
+fn apply_rule(
+    session: &mut ImapSession,
+    rules: &[crate::mail_rules::MailRule],
+    headers: &MailHeaders,
+    uid: u32,
+    targets: &mut RuleTargets,
+) -> Result<RuleOutcome, String> {
+    let Some(hit) = mail_rules::first_hit(rules, headers) else {
+        return Ok(RuleOutcome::Kept);
+    };
+    // 先打 \Seen 再搬：MOVE / COPY 都会带上旗标，目标文件夹里直接就是已读。
+    if hit.rule.mark_read && hit.action != RuleAction::MarkRead {
+        session
+            .uid_store(uid.to_string(), "+FLAGS (\\Seen)")
+            .map_err(|e| format!("标记已读失败：{e}"))?;
+    }
+    match hit.action {
+        RuleAction::Move(target) => {
+            // 规则只跑收件箱，搬到收件箱等于原地打转会让 UID 白变一次。
+            if target.eq_ignore_ascii_case("INBOX") {
+                return Ok(RuleOutcome::Kept);
+            }
+            move_remote(session, uid, &target)?;
+            Ok(RuleOutcome::Removed)
+        }
+        RuleAction::Trash => match targets.trash(session) {
+            Some(trash) => {
+                move_remote(session, uid, &trash)?;
+                Ok(RuleOutcome::Removed)
+            }
+            None => {
+                delete_remote(session, uid)?;
+                Ok(RuleOutcome::Removed)
+            }
+        },
+        RuleAction::Junk => {
+            if let Some(junk) = targets.junk(session) {
+                move_remote(session, uid, &junk)?;
+                Ok(RuleOutcome::Removed)
+            } else if let Some(trash) = targets.trash(session) {
+                // 没有垃圾箱退到已删除，但不直接销毁（垃圾邮件可能是误判）。
+                move_remote(session, uid, &trash)?;
+                Ok(RuleOutcome::Removed)
+            } else {
+                Ok(RuleOutcome::Kept)
+            }
+        }
+        RuleAction::Delete => {
+            delete_remote(session, uid)?;
+            Ok(RuleOutcome::Removed)
+        }
+        RuleAction::MarkRead => {
+            session
+                .uid_store(uid.to_string(), "+FLAGS (\\Seen)")
+                .map_err(|e| format!("标记已读失败：{e}"))?;
+            Ok(RuleOutcome::MarkedRead)
+        }
+    }
 }
 
 /// 把邮件移动到另一个文件夹。
@@ -992,60 +1440,64 @@ pub async fn mail_body(
         }
         let parsed =
             mail_parser::MessageParser::default().parse(raw).ok_or_else(|| "邮件解析失败".to_string())?;
-
-        let to = parsed
-            .to()
-            .map(|list| {
-                list.mailboxes()
-                    .filter_map(|mailbox| mailbox.address().map(str::to_string))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        let cc = parsed
-            .cc()
-            .map(|list| {
-                list.mailboxes()
-                    .filter_map(|mailbox| mailbox.address().map(str::to_string))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-
-        let body = MailBody {
-            uid,
-            subject: ok_or_empty(parsed.subject()),
-            from: address_text(parsed.from()),
-            from_name: first_name(parsed.from()),
-            to,
-            cc,
-            date: parsed.date().map(|d| format_date(&d)),
-            text: parsed.body_text(0).map(|s| s.to_string()),
-            html: parsed.body_html(0).map(|s| wrapped_html(&s)),
-            attachments: attachments_of(&parsed),
-            message_id: parsed.message_id().map(str::to_string),
-            references: parsed
-                .references()
-                .map(|list| list.iter().map(str::to_string).collect())
-                .unwrap_or_default(),
-            calendar: calendar_invite(&parsed).and_then(|ics| {
-                match crate::calendar::ingest_imip(&calendar_db, &account.email, &ics) {
-                    Ok(result) => result,
-                    Err(error) => Some(MailCalendar {
-                        method: String::new(),
-                        uid: String::new(),
-                        summary: String::new(),
-                        action: "error".into(),
-                        detail: format!("日程处理失败：{error}"),
-                    }),
-                }
-            }),
-        };
+        let mut body = body_from_parsed(uid, &parsed);
+        body.calendar = calendar_invite(&parsed).and_then(|ics| {
+            match crate::calendar::ingest_imip(&calendar_db, &account.email, &ics) {
+                Ok(result) => result,
+                Err(error) => Some(MailCalendar {
+                    method: String::new(),
+                    uid: String::new(),
+                    summary: String::new(),
+                    action: "error".into(),
+                    detail: format!("日程处理失败：{error}"),
+                }),
+            }
+        });
         db.save_body(&account.email, &mailbox, &body)?;
         Ok(body)
     })
     .await
     .map_err(|e| format!("读取邮件失败：{e}"))?
+}
+
+/// 把解析好的 MIME 消息转成前端要的正文结构（不含日历副作用，归档也能直接复用）。
+fn body_from_parsed(uid: u32, parsed: &mail_parser::Message) -> MailBody {
+    let to = parsed
+        .to()
+        .map(|list| {
+            list.mailboxes()
+                .filter_map(|mailbox| mailbox.address().map(str::to_string))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let cc = parsed
+        .cc()
+        .map(|list| {
+            list.mailboxes()
+                .filter_map(|mailbox| mailbox.address().map(str::to_string))
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    MailBody {
+        uid,
+        subject: ok_or_empty(parsed.subject()),
+        from: address_text(parsed.from()),
+        from_name: first_name(parsed.from()),
+        to,
+        cc,
+        date: parsed.date().map(|d| format_date(&d)),
+        text: parsed.body_text(0).map(|s| s.to_string()),
+        html: parsed.body_html(0).map(|s| wrapped_html(&s)),
+        attachments: attachments_of(parsed),
+        message_id: parsed.message_id().map(str::to_string),
+        references: parsed
+            .references()
+            .map(|list| list.iter().map(str::to_string).collect())
+            .unwrap_or_default(),
+        calendar: None,
+    }
 }
 
 /// 保存附件到指定路径。索引与 `MailBody.attachments[].index` 一致。
@@ -1109,6 +1561,131 @@ pub async fn mail_attachment_save(
     })
     .await
     .map_err(|e| format!("保存附件失败：{e}"))?
+}
+
+/* ---------------- 本地归档 ---------------- */
+
+/// 归档到本地：整封原文先落 `mail.db`，再从服务端永久删除。
+///
+/// 顺序不能倒：先删服务端再写本地，一旦写失败邮件就彻底没了。
+/// 删除失败时归档行保留（`(account_id, mailbox, uid)` 唯一），重试只是补删，
+/// 不会多出第二份。
+#[tauri::command]
+pub async fn mail_archive(
+    db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
+    account: MailAccount,
+    password: Option<String>,
+    mailbox: String,
+    uids: Vec<u32>,
+) -> Result<u32, String> {
+    let db = db.inner().clone();
+    let pool = pool.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        if uids.is_empty() {
+            return Ok(0);
+        }
+        let mut session = pool.session(&account, &password)?;
+        session
+            .select(&mailbox)
+            .map_err(|e| format!("打开文件夹失败：{e}"))?;
+        let mut done = 0u32;
+        for uid in uids {
+            let fetched = session
+                .uid_fetch(uid.to_string(), "(UID FLAGS BODY.PEEK[])")
+                .map_err(|e| format!("读取第 {uid} 封邮件失败：{e}"))?;
+            let Some(message) = fetched.iter().next() else {
+                // 服务端已经没有了：没东西可归档，跳过而不是报错。
+                continue;
+            };
+            let raw = message
+                .body()
+                .ok_or_else(|| format!("第 {uid} 封邮件正文不存在或已被删除"))?;
+            if raw.len() > MAX_ATTACHMENT_MESSAGE_BYTES {
+                return Err(format!(
+                    "第 {uid} 封邮件过大（{:.1} MB），已归档 {done} 封后停止",
+                    raw.len() as f64 / 1024.0 / 1024.0
+                ));
+            }
+            let flags = flag_names(message.flags());
+            let seen = flags.iter().any(|flag| flag == "seen");
+            let summary = summary_from(uid, flags.clone(), raw, seen);
+            db.archive_add(
+                &account.email,
+                &ArchiveEntry {
+                    mailbox: mailbox.clone(),
+                    uid,
+                    subject: summary.subject,
+                    from: summary.from,
+                    from_name: summary.from_name,
+                    date: summary.date,
+                    flags,
+                    seen,
+                    thread_id: summary.thread_id,
+                    threaded: summary.threaded,
+                    thread_index: summary.thread_index,
+                    raw: raw.to_vec(),
+                },
+            )
+            .map_err(|e| format!("已归档 {done} 封后失败：{e}"))?;
+            delete_remote(&mut session, uid)?;
+            db.remove_messages(&account.email, &mailbox, &[uid])?;
+            done += 1;
+        }
+        Ok(done)
+    })
+    .await
+    .map_err(|e| format!("归档邮件失败：{e}"))?
+}
+
+/// 读本地归档邮件的正文；完全不连服务端。
+#[tauri::command]
+pub async fn mail_archive_body(
+    db: State<'_, MailDb>,
+    account_id: String,
+    id: u32,
+) -> Result<MailBody, String> {
+    let db = db.inner().clone();
+    spawn_blocking(move || {
+        let raw = db
+            .archive_raw(&account_id, id)?
+            .ok_or_else(|| "归档邮件不存在或已被删除".to_string())?;
+        let parsed = mail_parser::MessageParser::default()
+            .parse(raw.as_slice())
+            .ok_or_else(|| "归档邮件解析失败".to_string())?;
+        Ok(body_from_parsed(id, &parsed))
+    })
+    .await
+    .map_err(|e| format!("读取归档邮件失败：{e}"))?
+}
+
+/// 保存归档邮件里的附件；索引与 `MailBody.attachments[].index` 一致。
+#[tauri::command]
+pub async fn mail_archive_attachment(
+    db: State<'_, MailDb>,
+    account_id: String,
+    id: u32,
+    index: usize,
+    path: String,
+) -> Result<u64, String> {
+    let db = db.inner().clone();
+    spawn_blocking(move || {
+        let raw = db
+            .archive_raw(&account_id, id)?
+            .ok_or_else(|| "归档邮件不存在或已被删除".to_string())?;
+        let parsed = mail_parser::MessageParser::default()
+            .parse(raw.as_slice())
+            .ok_or_else(|| "归档邮件解析失败".to_string())?;
+        let part = parsed
+            .attachments()
+            .nth(index)
+            .ok_or_else(|| "附件不存在或已被删除".to_string())?;
+        let bytes = part.decoded();
+        write_attachment(&path, bytes.as_ref())
+    })
+    .await
+    .map_err(|e| format!("保存归档附件失败：{e}"))?
 }
 
 fn write_attachment(path: &str, bytes: &[u8]) -> Result<u64, String> {
@@ -1717,6 +2294,46 @@ mod tests {
         assert_eq!(folder_display("Junk", &[]), "垃圾邮件");
         // 自定义文件夹保持服务端原名，不能为了中文化瞎猜。
         assert_eq!(folder_display("项目组", &[]), "项目组");
+    }
+
+    #[test]
+    fn hides_client_side_and_system_mailboxes() {
+        for hidden in [
+            "Outbox",
+            "发件箱",
+            "Virus Items",
+            "病毒邮件",
+            "personal",
+            "Sync Issues",
+            "Sync Issues/Conflicts",
+            "同步问题",
+            "同步问题/本地故障",
+            "同步问题/服务器故障",
+        ] {
+            assert!(is_hidden_mailbox(hidden), "应隐藏 {hidden}");
+        }
+        for visible in [
+            "INBOX",
+            "Sent Items",
+            "Drafts",
+            "Trash",
+            "Junk E-mail",
+            "Archive",
+            "项目组",
+            "Personal Work",
+        ] {
+            assert!(!is_hidden_mailbox(visible), "不应隐藏 {visible}");
+        }
+    }
+
+    #[test]
+    fn encodes_custom_folder_paths_per_segment() {
+        let path = encode_folder_path("项目 / 2026");
+        let segments: Vec<&str> = path.split('/').collect();
+        assert_eq!(segments.len(), 2, "{path}");
+        assert_eq!(decode_utf7_imap(segments[0].to_string()), "项目");
+        assert_eq!(decode_utf7_imap(segments[1].to_string()), "2026");
+        assert!(encode_folder_path("   ").is_empty());
     }
 
     #[test]

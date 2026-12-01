@@ -14,6 +14,7 @@ mod component;
 mod app_window;
 mod im_store;
 mod mail;
+mod mail_rules;
 mod mail_store;
 mod mail_transport;
 mod calendar;
@@ -312,16 +313,29 @@ pub fn run() {
             im_store::im_state_clear,
             im_store::im_state_trim,
             mail::mail_verify,
+            mail::mail_folders,
+            mail::mail_folder_create,
+            mail::mail_folder_delete,
+            mail::mail_folder_rename,
             mail::mail_list,
             mail::mail_sync,
             mail::mail_mark_seen,
             mail::mail_set_seen,
+            mail::mail_mark_all_seen,
             mail::mail_move,
             mail::mail_delete,
             mail::mail_delete_many,
             mail::mail_clear_trash,
             mail::mail_body,
             mail::mail_attachment_save,
+            mail::mail_archive,
+            mail::mail_archive_body,
+            mail::mail_archive_attachment,
+            mail_store::mail_archive_page,
+            mail_store::mail_archive_delete,
+            mail_store::mail_rule_list,
+            mail_store::mail_rule_save,
+            mail_store::mail_rule_delete,
             mail_store::mail_cached_page,
             mail_store::mail_thread,
             mail_store::mail_cached_body,

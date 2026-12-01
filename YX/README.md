@@ -47,10 +47,16 @@
 - 离线可读：同步失败回落到缓存并提示「离线」；打开邮件会回写服务端 `\Seen` 并更新本地
 - 未读聚合：按文件夹统计并在侧栏显示徽标；页面打开期间每 60 秒增量同步；正文工具栏可「标记已读 / 标记未读」，同时改服务端 `\Seen` 与本地缓存
 - 移动 / 删除：`mail_move` 优先 `UID MOVE`，服务端不支持时降级为 COPY + `\Deleted` + `UID EXPUNGE`；`mail_delete` 优先移入 `\Trash`（识别特殊用途或常见名称），没有回收站才原地删除；列表支持勾选多封后批量删除（`mail_delete_many`，同一文件夹只连一次），「已删除」文件夹另有「清空垃圾箱」（`mail_clear_trash`，只清该文件夹）；删除前走应用内确认弹窗
+- 一键已读：`mail_mark_all_seen` 先 `UID SEARCH UNSEEN`，按 200 个 UID 一批 `+FLAGS (\Seen)`（一次塞几千个会被服务端拒），再统一刷本地缓存；列表工具栏在任何非草稿文件夹都能用，收件箱与已删除是最常用的两个
+- 文件夹管理：`mail_folder_create/rename/delete` 只作用于自定义文件夹，系统文件夹（收件箱/已发送/草稿/已删除/垃圾/归档）由 `is_system_folder` 按 `\Inbox` 等特殊用途 + 中文显示名拦下；界面上的名称按 `/` 分层、逐段编码成 modified UTF-7，改名/删除会同步清掉旧名字的本地缓存
+- 隐藏客户端垃圾文件夹：`is_hidden_mailbox` 把 `同步问题` / `Sync Issues` 整棵子树（本地故障、冲突、服务器故障）以及 `发件箱` / `Outbox` / `personal` / `Virus Items` 等从列表和未读角标里一并过滤；服务端数据不动，只是不展示、不计未读
+- 到达规则：`mail_rules.rs` 纯匹配逻辑 + `mail.rs::apply_rule` 执行，规则存 `mail.db`，只对收件箱增量同步到的新信执行一次，按 `position` 取首条命中的启用规则；动作有移动到文件夹 / 移到已删除 / 移到垃圾邮件 / 直接删除 / 只标记已读，可顺带打 `\Seen`；条件为空、目标缺失等配置不完整时跳过（宁可漏判也不误删）
+- 本地归档：`mail_archive` 逐封 `BODY.PEEK[]` 取原文（上限 64 MB）写 `mail_archive` 表，**先写本地再删服务端**；`UNIQUE(account_id, mailbox, uid)` 让重试只补删不产生副本。归档列表走 `mail_archive_page`（`uid` 实为归档自增主键），正文/附件由 `mail_archive_body` / `mail_archive_attachment` 离线解析，侧栏「本地归档」独立入口，轮询与 IMAP 文件夹列表里都不出现
+- 本地缓存：独立 `mail.db`（`mail_store.rs`），列表头/正文/同步游标分表；打开文件夹先出缓存再增量同步，UIDVALIDITY 变化整体重建
 - 全局未读角标：邮件未读与 IM 未读合并后写托盘标题与 Dock 角标（`stores/badges.ts`），侧栏邮件入口同步显示；不在邮件页时后台每 3 分钟对 INBOX 做一次小批量同步（`stores/mailUnread.ts`），仅合并角标、不弹单封通知
 - 草稿：`mail.db` 的 `mail_drafts` 表，写信时 1.5 秒防抖自动保存；本地草稿直接显示在「草稿箱」文件夹顶部，不再在侧栏另开一份，已同步的副本按 `serverUid` 去重；点「存草稿」会额外把草稿 `APPEND` 到服务端草稿箱（同一份用固定 `Message-ID` 覆盖，不会越推越多），列表里带 ☁ 标记；关窗只落本地
 - 附件：收信时解析附件元数据（随正文缓存，离线可见），点附件用系统保存对话框落盘；写信用文件选择器添加，Rust 直接读文件拼 MIME multipart（前端不读字节，也不走 WebView IPC）
-- 已知限制：分段取附件失败时会回落整封下载（上限 64 MB）；Coremail 不广告 `MOVE`，移动/删除走 COPY 降级；同一会话 `EXPUNGE` 后 UID SEARCH 有可见性延迟，重连后确认
+- 已知限制：分段取附件失败时会回落整封下载（上限 64 MB）；Coremail 不广告 `MOVE`，移动/删除走 COPY 降级；同一会话 `EXPUNGE` 后 UID SEARCH 有可见性延迟，重连后确认；归档只存在本机（换机/重装即丢），规则只对收件箱增量同步到的新信生效、不改历史邮件
 - 回复带原文引用并写 `In-Reply-To` / `References`（最近 20 个），对方客户端能串会话；转发用 `Fwd:` 并附原邮件头，不带线程头；草稿保留线程头
 - 发信显式声明 `text/plain; charset=utf-8`（`lettre` 的 `builder.body()` 不带 `Content-Type`，会让中文正文在接收端乱码）
 - 会话折叠：同步时按 `References`/`In-Reply-To`/`Message-ID` 算会话根，并额外记录 Exchange `Thread-Index`（转发会继承）；前端把两类键并查集合并，转发也能并回原会话，两者都没有时退回按去前缀主题合并；列表刷新/翻页后按会话键回查本地 `mail.db`（`mail_thread`），把更早分页与「已发送」等其它文件夹里已缓存的同会话邮件并入同一组，条目标注来源文件夹
@@ -208,15 +214,16 @@ YX/
 │   │   ├── DiskView.vue         # 网盘页
 │   │   ├── AppsView.vue         # 我的应用
 │   │   ├── WemeetView.vue       # 会议（会前/快速会议/入会/邀请）
-│   │   ├── MailView.vue         # 邮件（列表/正文/附件/草稿/写信）
+│   │   ├── MailView.vue         # 邮件（列表/正文/附件/草稿/写信/归档）
 │   │   └── ZtView.vue           # 零信任（登录/状态）
 │   ├── assets/styles.css
 │   ├── App.vue
 │   └── main.ts
 └── src-tauri/
     ├── src/zt_sdk.rs            # 零信任：驱动官方客户端 SDK 的 JSON-RPC
-    ├── src/mail.rs              # 邮件：IMAP/SMTP/解析（附件、引用、线程头）
-    ├── src/mail_store.rs        # 邮件本地库 mail.db（列表/正文/草稿/同步游标）
+    ├── src/mail.rs              # 邮件：IMAP/SMTP/解析（附件、引用、线程头、文件夹、归档）
+    ├── src/mail_store.rs        # 邮件本地库 mail.db（列表/正文/草稿/同步游标/规则/归档）
+    ├── src/mail_rules.rs        # 邮件到达规则：纯匹配逻辑（字段/操作/动作，可单测）
     ├── src/wemeet.rs            # 腾讯会议：Tauri 命令 + 主线程投递 + 事件
     ├── wemeet/                  # 腾讯会议 C++ 桥（框架缺失时走 stub）
     ├── src/store_upload.rs      # 附件上传：Rust 流式读临时文件发 multipart（大文件不占 WebView 内存）

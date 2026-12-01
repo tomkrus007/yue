@@ -21,6 +21,8 @@ export interface MailFolder {
   name: string
   display: string
   attributes: string[]
+  /** 服务端声明的系统文件夹（收件箱/已发送/草稿箱/已删除/垃圾邮件/归档），不能改名或删除 */
+  system: boolean
 }
 
 export interface MailSummary {
@@ -84,6 +86,8 @@ export interface MailCalendar {
 
 export interface VerifyResult {
   folders: MailFolder[]
+  /** 服务端层级分隔符（多数是 `/`），新建/改名时按它拼路径。 */
+  delimiter: string
   smtpOk: boolean
 }
 
@@ -96,6 +100,42 @@ export interface SyncResult {
   added: number
   uidValidity: number
   total: number
+  /** 本批次被到达规则处理掉的封数（移走 / 删除 / 只标已读）。 */
+  filed: number
+}
+
+/** 到达规则：本地 `mail.db` 保存，收件箱增量同步到新邮件时执行。 */
+export interface MailRuleCondition {
+  /** from / to / cc / subject / any */
+  field: string
+  /** contains / equals */
+  op: string
+  value: string
+}
+
+export interface MailRule {
+  id: string
+  name: string
+  enabled: boolean
+  /** all（全部满足）/ any（任一满足） */
+  matchMode: string
+  conditions: MailRuleCondition[]
+  /** move / trash / junk / delete / read */
+  action: string
+  /** move 的目标文件夹（IMAP 原始名） */
+  target: string
+  markRead: boolean
+}
+
+export interface MailRuleInput {
+  id?: string
+  name: string
+  enabled: boolean
+  matchMode: string
+  conditions: MailRuleCondition[]
+  action: string
+  target: string
+  markRead: boolean
 }
 
 export interface MailDraft {
@@ -174,6 +214,30 @@ export function mailVerify(account: MailAccount, password?: string): Promise<Ver
   return call('连接邮箱', 'mail_verify', { account, password: password || null })
 }
 
+/** 新建自定义文件夹；名称可用 `/` 分层，返回刷新后的文件夹列表。 */
+export function mailFolderCreate(account: MailAccount, name: string): Promise<VerifyResult> {
+  return call('新建文件夹', 'mail_folder_create', { account, name, parent: null, password: null })
+}
+
+/** 删除自定义文件夹（系统文件夹会被 Rust 侧拒绝）。 */
+export function mailFolderDelete(account: MailAccount, name: string): Promise<VerifyResult> {
+  return call('删除文件夹', 'mail_folder_delete', { account, name, password: null })
+}
+
+/** 重命名自定义文件夹；`name` 是 IMAP 原始名。 */
+export function mailFolderRename(
+  account: MailAccount,
+  name: string,
+  newName: string,
+): Promise<VerifyResult> {
+  return call('重命名文件夹', 'mail_folder_rename', {
+    account,
+    name,
+    newName,
+    password: null,
+  })
+}
+
 /**
  * 登录云上越秀后把同一密码同步给邮箱。
  * - 同一用户重新登录：只刷新钥匙串密码，沿用用户可能改过的邮箱地址/服务器设置；
@@ -214,6 +278,11 @@ export function mailSync(account: MailAccount, mailbox: string, limit = 100): Pr
 /** 打开邮件时把服务端旗标置为已读。 */
 export function mailMarkSeen(account: MailAccount, mailbox: string, uid: number): Promise<void> {
   return call('标记已读', 'mail_mark_seen', { account, mailbox, uid, password: null })
+}
+
+/** 整个文件夹一键已读；返回缓存里被翻成已读的行数。 */
+export function mailMarkAllSeen(account: MailAccount, mailbox: string): Promise<number> {
+  return call('标记全部已读', 'mail_mark_all_seen', { account, mailbox, password: null })
 }
 
 /** 标记已读 / 未读（false 表示重新标记为未读）。 */
@@ -281,6 +350,58 @@ export function mailCachedBody(
 
 export function mailUnread(accountId: string): Promise<MailboxUnread[]> {
   return call('统计未读', 'mail_unread', { accountId })
+}
+
+/* ---------------- 本地归档 ---------------- */
+
+/** 归档到本地：整封原文存进 `mail.db` 后再从服务端永久删除。 */
+export function mailArchive(
+  account: MailAccount,
+  mailbox: string,
+  uids: number[],
+): Promise<number> {
+  return call('归档邮件', 'mail_archive', { account, mailbox, uids, password: null })
+}
+
+/** 本地归档列表；`items[].uid` 是归档主键。 */
+export function mailArchivePage(
+  accountId: string,
+  offset: number,
+  limit: number,
+): Promise<MessagePage> {
+  return call('读取归档', 'mail_archive_page', { accountId, offset, limit })
+}
+
+export function mailArchiveBody(accountId: string, id: number): Promise<MailBody> {
+  return call('读取归档正文', 'mail_archive_body', { accountId, id })
+}
+
+export function mailArchiveAttachment(
+  accountId: string,
+  id: number,
+  index: number,
+  path: string,
+): Promise<number> {
+  return call('保存归档附件', 'mail_archive_attachment', { accountId, id, index, path })
+}
+
+/** 从本地归档删除（服务端早已删除，不走 IMAP）。 */
+export function mailArchiveDelete(accountId: string, ids: number[]): Promise<number> {
+  return call('删除归档', 'mail_archive_delete', { accountId, ids })
+}
+
+/* ---------------- 到达规则 ---------------- */
+
+export function mailRules(accountId: string): Promise<MailRule[]> {
+  return call('读取规则', 'mail_rule_list', { accountId })
+}
+
+export function mailRuleSave(accountId: string, rule: MailRuleInput): Promise<string> {
+  return call('保存规则', 'mail_rule_save', { accountId, rule })
+}
+
+export function mailRuleDelete(accountId: string, id: string): Promise<void> {
+  return call('删除规则', 'mail_rule_delete', { accountId, id })
 }
 
 /** 跨文件夹会话回查：按会话键查本地缓存，返回同会话的其它邮件（含所在文件夹）。 */

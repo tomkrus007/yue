@@ -6,13 +6,15 @@
 //! 只存列表头、正文与同步游标；不做 SQL 直通，前端一律走命令。
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
-use crate::mail::{MailBody, MessagePage, MessageSummary};
+use crate::mail::{is_hidden_mailbox, MailBody, MessagePage, MessageSummary};
+use crate::mail_rules::{MailRule, MailRuleCondition};
 
 #[derive(Clone)]
 pub struct MailDb {
@@ -85,6 +87,49 @@ pub struct OutboxItem {
     pub error: String,
     pub attempts: i64,
     pub created_at: i64,
+}
+
+/// 规则的写入参数：没带 `id` 时由 Rust 生成。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailRuleInput {
+    pub id: Option<String>,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_match_mode")]
+    pub match_mode: String,
+    #[serde(default)]
+    pub conditions: Vec<MailRuleCondition>,
+    pub action: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub mark_read: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_match_mode() -> String {
+    "all".into()
+}
+
+/// 写入本地归档的一封完整邮件（原文保存，服务端删除后仍可离线读）。
+pub struct ArchiveEntry {
+    pub mailbox: String,
+    pub uid: u32,
+    pub subject: String,
+    pub from: String,
+    pub from_name: String,
+    pub date: Option<String>,
+    pub flags: Vec<String>,
+    pub seen: bool,
+    pub thread_id: Option<String>,
+    pub threaded: bool,
+    pub thread_index: Option<String>,
+    pub raw: Vec<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -369,7 +414,25 @@ impl MailDb {
             .map_err(|e| format!("统计未读失败：{e}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("统计未读失败：{e}"))?;
-        Ok(rows)
+        // 界面上被隐藏的系统文件夹（同步问题、发件箱、Virus Items 等）不计入角标，
+        // 否则用户看得到未读数却找不到能打开的文件夹。
+        Ok(rows
+            .into_iter()
+            .filter(|row| !is_hidden_mailbox(&row.mailbox))
+            .collect())
+    }
+
+    /// 整个文件夹一键已读（服务端 `\Seen` 由调用方先改完，这里只回写缓存）。
+    pub fn mark_all_seen(&self, account_id: &str, mailbox: &str) -> Result<u32, String> {
+        let conn = self.conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE mail_messages SET seen = 1
+                 WHERE account_id = ?1 AND mailbox = ?2 AND seen = 0",
+                params![account_id, mailbox],
+            )
+            .map_err(|e| format!("批量标记已读失败：{e}"))?;
+        Ok(changed as u32)
     }
 
     pub fn mark_seen(
@@ -490,6 +553,234 @@ impl MailDb {
         )
         .map(|_| ())
         .map_err(|e| format!("缓存正文失败：{e}"))
+    }
+
+    /* ---------------- 邮件规则 ---------------- */
+
+    pub fn rules(&self, account_id: &str) -> Result<Vec<MailRule>, String> {
+        let conn = self.conn()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT id, name, enabled, match_mode, conditions, action, target, mark_read
+                 FROM mail_rules WHERE account_id = ?1
+                 ORDER BY position ASC, id ASC",
+            )
+            .map_err(|e| format!("准备查询失败：{e}"))?;
+        statement
+            .query_map(params![account_id], |row| {
+                let conditions: String = row.get(4)?;
+                Ok(MailRule {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    enabled: row.get::<_, i64>(2)? != 0,
+                    match_mode: row.get(3)?,
+                    conditions: serde_json::from_str(&conditions).unwrap_or_default(),
+                    action: row.get(5)?,
+                    target: row.get(6)?,
+                    mark_read: row.get::<_, i64>(7)? != 0,
+                })
+            })
+            .map_err(|e| format!("读取规则失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取规则失败：{e}"))
+    }
+
+    /// 有 `id` 就更新，没有就追加到末尾。返回规则 id。
+    pub fn save_rule(&self, account_id: &str, input: &MailRuleInput) -> Result<String, String> {
+        let conn = self.conn()?;
+        // 毫秒级时间戳在同一毫秒内连续建两条规则会撞 id，拼一个进程内自增序号。
+        static RULE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = input
+            .id
+            .clone()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| {
+                format!(
+                    "r{}{}",
+                    now_millis(),
+                    RULE_SEQ.fetch_add(1, Ordering::Relaxed)
+                )
+            });
+        let position: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(position), -1) + 1 FROM mail_rules WHERE account_id = ?1",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("读取规则顺序失败：{e}"))?;
+        let conditions =
+            serde_json::to_string(&input.conditions).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT INTO mail_rules
+               (account_id, id, name, enabled, position, match_mode, conditions, action, target, mark_read)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(account_id, id) DO UPDATE SET
+               name = excluded.name, enabled = excluded.enabled,
+               match_mode = excluded.match_mode, conditions = excluded.conditions,
+               action = excluded.action, target = excluded.target,
+               mark_read = excluded.mark_read",
+            params![
+                account_id,
+                id,
+                input.name,
+                if input.enabled { 1i64 } else { 0 },
+                position,
+                if input.match_mode.is_empty() {
+                    "all"
+                } else {
+                    input.match_mode.as_str()
+                },
+                conditions,
+                input.action,
+                input.target,
+                if input.mark_read { 1i64 } else { 0 },
+            ],
+        )
+        .map_err(|e| format!("保存规则失败：{e}"))?;
+        Ok(id)
+    }
+
+    pub fn delete_rule(&self, account_id: &str, id: &str) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM mail_rules WHERE account_id = ?1 AND id = ?2",
+            params![account_id, id],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("删除规则失败：{e}"))
+    }
+
+    /* ---------------- 本地归档 ---------------- */
+
+    /// 归档一封：同一账号 + 原文件夹 + 原 UID 只保留一行（重试不会产生副本）。
+    /// 返回本地归档主键（列表里当 uid 用）。
+    pub fn archive_add(&self, account_id: &str, entry: &ArchiveEntry) -> Result<i64, String> {
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO mail_archive
+               (account_id, mailbox, uid, subject, from_addr, from_name, date, flags, seen,
+                thread_id, threaded, thread_index, size, raw, archived_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(account_id, mailbox, uid) DO UPDATE SET
+               subject = excluded.subject, from_addr = excluded.from_addr,
+               from_name = excluded.from_name, date = excluded.date, flags = excluded.flags,
+               seen = excluded.seen, thread_id = excluded.thread_id,
+               threaded = excluded.threaded, thread_index = excluded.thread_index,
+               size = excluded.size, raw = excluded.raw, archived_at = excluded.archived_at",
+            params![
+                account_id,
+                entry.mailbox,
+                entry.uid as i64,
+                entry.subject,
+                entry.from,
+                entry.from_name,
+                entry.date,
+                entry.flags.join(","),
+                if entry.seen { 1i64 } else { 0 },
+                entry.thread_id.as_deref().unwrap_or(""),
+                if entry.threaded { 1i64 } else { 0 },
+                entry.thread_index.as_deref().unwrap_or(""),
+                entry.raw.len() as i64,
+                entry.raw,
+                now(),
+            ],
+        )
+        .map_err(|e| format!("写入本地归档失败：{e}"))?;
+        conn.query_row(
+            "SELECT id FROM mail_archive WHERE account_id = ?1 AND mailbox = ?2 AND uid = ?3",
+            params![account_id, entry.mailbox, entry.uid as i64],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("读取归档主键失败：{e}"))
+    }
+
+    pub fn archive_page(
+        &self,
+        account_id: &str,
+        offset: u32,
+        limit: u32,
+    ) -> Result<MessagePage, String> {
+        let conn = self.conn()?;
+        let total: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM mail_archive WHERE account_id = ?1",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计归档失败：{e}"))?;
+        let mut statement = conn
+            .prepare(
+                "SELECT id, subject, from_addr, from_name, date, flags, seen,
+                        thread_id, threaded, thread_index
+                 FROM mail_archive WHERE account_id = ?1
+                 ORDER BY archived_at DESC, id DESC LIMIT ?2 OFFSET ?3",
+            )
+            .map_err(|e| format!("准备查询失败：{e}"))?;
+        let items = statement
+            .query_map(params![account_id, limit as i64, offset as i64], |row| {
+                let flags: String = row.get(5)?;
+                let thread_id: String = row.get(7)?;
+                let thread_index: String = row.get(9)?;
+                Ok(MessageSummary {
+                    uid: row.get::<_, i64>(0)? as u32,
+                    subject: row.get(1)?,
+                    from: row.get(2)?,
+                    from_name: row.get(3)?,
+                    date: row.get(4)?,
+                    flags: flags
+                        .split(',')
+                        .filter(|flag| !flag.is_empty())
+                        .map(str::to_string)
+                        .collect(),
+                    seen: row.get::<_, i64>(6)? != 0,
+                    thread_id: if thread_id.is_empty() {
+                        None
+                    } else {
+                        Some(thread_id)
+                    },
+                    threaded: row.get::<_, i64>(8)? != 0,
+                    thread_index: if thread_index.is_empty() {
+                        None
+                    } else {
+                        Some(thread_index)
+                    },
+                })
+            })
+            .map_err(|e| format!("读取归档失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取归档失败：{e}"))?;
+        Ok(MessagePage {
+            total: total as u32,
+            items,
+        })
+    }
+
+    pub fn archive_raw(&self, account_id: &str, id: u32) -> Result<Option<Vec<u8>>, String> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT raw FROM mail_archive WHERE account_id = ?1 AND id = ?2",
+            params![account_id, id as i64],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .map_err(|e| format!("读取归档原文失败：{e}"))
+    }
+
+    pub fn archive_delete(&self, account_id: &str, ids: &[u32]) -> Result<u32, String> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let marks = placeholders(ids.len(), 2);
+        let mut values: Vec<String> = vec![account_id.to_string()];
+        values.extend(ids.iter().map(u32::to_string));
+        let conn = self.conn()?;
+        let changed = conn
+            .execute(
+                &format!("DELETE FROM mail_archive WHERE account_id = ?1 AND id IN ({marks})"),
+                rusqlite::params_from_iter(values.iter()),
+            )
+            .map_err(|e| format!("删除归档失败：{e}"))?;
+        Ok(changed as u32)
     }
 
     pub fn sync_state(&self, account_id: &str, mailbox: &str) -> Result<Option<(u32, u32)>, String> {
@@ -958,6 +1249,53 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("迁移发件箱失败：{e}"))?;
     }
+    if version < 11 {
+        // 邮件规则 + 本地归档。
+        // - 规则只在「收件箱增量同步到新邮件」时执行一次，按 position 取首条命中；
+        // - 归档保存整封原文（含附件），服务端删除后仍能离线读正文与附件。
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS mail_rules (
+               account_id TEXT    NOT NULL,
+               id         TEXT    NOT NULL,
+               name       TEXT    NOT NULL,
+               enabled    INTEGER NOT NULL DEFAULT 1,
+               position   INTEGER NOT NULL DEFAULT 0,
+               match_mode TEXT    NOT NULL DEFAULT 'all',
+               conditions TEXT    NOT NULL DEFAULT '[]',
+               action     TEXT    NOT NULL,
+               target     TEXT    NOT NULL DEFAULT '',
+               mark_read  INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY (account_id, id)
+             );
+             CREATE INDEX IF NOT EXISTS mail_rules_order
+               ON mail_rules(account_id, position, id);
+             CREATE TABLE IF NOT EXISTS mail_archive (
+               account_id   TEXT    NOT NULL,
+               id           INTEGER PRIMARY KEY AUTOINCREMENT,
+               mailbox      TEXT    NOT NULL,
+               uid          INTEGER NOT NULL,
+               subject      TEXT    NOT NULL,
+               from_addr    TEXT    NOT NULL,
+               from_name    TEXT    NOT NULL,
+               date         TEXT,
+               flags        TEXT    NOT NULL DEFAULT '',
+               seen         INTEGER NOT NULL DEFAULT 0,
+               thread_id    TEXT    NOT NULL DEFAULT '',
+               threaded     INTEGER NOT NULL DEFAULT 0,
+               thread_index TEXT    NOT NULL DEFAULT '',
+               size         INTEGER NOT NULL DEFAULT 0,
+               raw          BLOB    NOT NULL,
+               archived_at  INTEGER NOT NULL,
+               UNIQUE (account_id, mailbox, uid)
+             );
+             CREATE INDEX IF NOT EXISTS mail_archive_page
+               ON mail_archive(account_id, archived_at DESC, id DESC);
+             PRAGMA user_version = 11;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移邮件规则与归档失败：{e}"))?;
+    }
     Ok(())
 }
 
@@ -1089,6 +1427,68 @@ pub async fn mail_unread(
 }
 
 #[tauri::command]
+pub async fn mail_rule_list(
+    db: State<'_, MailDb>,
+    account_id: String,
+) -> Result<Vec<MailRule>, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || db.rules(&account_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mail_rule_save(
+    db: State<'_, MailDb>,
+    account_id: String,
+    rule: MailRuleInput,
+) -> Result<String, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || db.save_rule(&account_id, &rule))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mail_rule_delete(
+    db: State<'_, MailDb>,
+    account_id: String,
+    id: String,
+) -> Result<(), String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || db.delete_rule(&account_id, &id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mail_archive_page(
+    db: State<'_, MailDb>,
+    account_id: String,
+    offset: u32,
+    limit: u32,
+) -> Result<MessagePage, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        db.archive_page(&account_id, offset, limit.clamp(1, 200))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mail_archive_delete(
+    db: State<'_, MailDb>,
+    account_id: String,
+    ids: Vec<u32>,
+) -> Result<u32, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || db.archive_delete(&account_id, &ids))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn mail_drafts(db: State<'_, MailDb>, account_id: String) -> Result<Vec<MailDraft>, String> {
     let db = db.inner().clone();
     tauri::async_runtime::spawn_blocking(move || db.drafts(&account_id))
@@ -1174,6 +1574,23 @@ mod tests {
         }
     }
 
+    fn archive_entry(uid: u32, raw: &[u8]) -> ArchiveEntry {
+        ArchiveEntry {
+            mailbox: "INBOX".into(),
+            uid,
+            subject: format!("归档 {uid}"),
+            from: "a@b.c".into(),
+            from_name: "A".into(),
+            date: Some("2026-11-30T10:00:00+08:00".into()),
+            flags: vec!["seen".into()],
+            seen: true,
+            thread_id: Some("tid".into()),
+            threaded: false,
+            thread_index: None,
+            raw: raw.to_vec(),
+        }
+    }
+
     #[test]
     fn pages_newest_first_and_counts_unread() {
         let db = MailDb::in_memory().unwrap();
@@ -1199,6 +1616,119 @@ mod tests {
         // 其它账号同名文件夹不受影响。
         db.upsert_summaries("other", "INBOX", 7, &[summary(2, false)]).unwrap();
         assert_eq!(db.page("other", "INBOX", 0, 10).unwrap().total, 1);
+    }
+
+    #[test]
+    fn mark_all_seen_only_touches_one_mailbox() {
+        let db = MailDb::in_memory().unwrap();
+        db.upsert_summaries(
+            "me",
+            "INBOX",
+            7,
+            &[summary(1, false), summary(2, false), summary(3, true)],
+        )
+        .unwrap();
+        db.upsert_summaries("me", "Trash", 7, &[summary(4, false)])
+            .unwrap();
+        db.upsert_summaries("other", "INBOX", 7, &[summary(5, false)])
+            .unwrap();
+
+        assert_eq!(db.mark_all_seen("me", "INBOX").unwrap(), 2);
+        assert_eq!(db.unread("me").unwrap().len(), 1);
+        assert_eq!(db.unread("me").unwrap()[0].mailbox, "Trash");
+        let kept = db.page("me", "INBOX", 0, 10).unwrap();
+        assert!(kept.items.iter().all(|item| item.seen));
+        // 其他账号不受影响。
+        assert_eq!(db.unread("other").unwrap()[0].unread, 1);
+        // 没有未读时返回 0，不报错。
+        assert_eq!(db.mark_all_seen("me", "INBOX").unwrap(), 0);
+    }
+
+    #[test]
+    fn hidden_mailboxes_do_not_count_towards_unread() {
+        let db = MailDb::in_memory().unwrap();
+        db.upsert_summaries("me", "INBOX", 7, &[summary(1, false)])
+            .unwrap();
+        db.upsert_summaries("me", "同步问题/冲突", 7, &[summary(2, false)])
+            .unwrap();
+        db.upsert_summaries("me", "Virus Items", 7, &[summary(3, false)])
+            .unwrap();
+        let unread = db.unread("me").unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].mailbox, "INBOX");
+    }
+
+    fn rule_input(name: &str, action: &str, target: &str) -> MailRuleInput {
+        MailRuleInput {
+            id: None,
+            name: name.into(),
+            enabled: true,
+            match_mode: "all".into(),
+            conditions: vec![MailRuleCondition {
+                field: "from".into(),
+                op: "contains".into(),
+                value: "boss".into(),
+            }],
+            action: action.into(),
+            target: target.into(),
+            mark_read: false,
+        }
+    }
+
+    #[test]
+    fn rules_keep_insertion_order_and_update_in_place() {
+        let db = MailDb::in_memory().unwrap();
+        let first = db.save_rule("me", &rule_input("归档老板", "move", "Projects")).unwrap();
+        let second = db.save_rule("me", &rule_input("已读", "read", "")).unwrap();
+        let rules = db.rules("me").unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].id, first);
+        assert_eq!(rules[0].target, "Projects");
+        assert_eq!(rules[1].id, second);
+
+        let mut edit = rule_input("归档老板（停用）", "move", "Projects");
+        edit.id = Some(first.clone());
+        edit.enabled = false;
+        edit.mark_read = true;
+        assert_eq!(db.save_rule("me", &edit).unwrap(), first);
+        let rules = db.rules("me").unwrap();
+        assert_eq!(rules.len(), 2, "更新不应插入新行");
+        assert_eq!(rules[0].name, "归档老板（停用）");
+        assert!(!rules[0].enabled);
+        assert!(rules[0].mark_read);
+
+        // 账号隔离，且删除只影响目标行。
+        assert!(db.rules("other").unwrap().is_empty());
+        db.delete_rule("me", &first).unwrap();
+        assert_eq!(db.rules("me").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn archive_saves_raw_and_dedupes_by_source_uid() {
+        let db = MailDb::in_memory().unwrap();
+        let raw = b"Subject: hi\r\n\r\nbody";
+        let id = db.archive_add("me", &archive_entry(9, raw)).unwrap();
+
+        let page = db.archive_page("me", 0, 10).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].uid, id as u32);
+        assert_eq!(page.items[0].subject, "归档 9");
+        assert!(page.items[0].seen);
+        assert_eq!(page.items[0].thread_id.as_deref(), Some("tid"));
+
+        // 同一封重试（服务端删除上次失败）只更新，不多一行。
+        let again = db.archive_add("me", &archive_entry(9, b"Subject: hi2\r\n\r\nbody")).unwrap();
+        assert_eq!(again, id);
+        assert_eq!(db.archive_page("me", 0, 10).unwrap().total, 1);
+        assert_eq!(db.archive_raw("me", id as u32).unwrap().unwrap(), b"Subject: hi2\r\n\r\nbody");
+
+        // 另一个账号看不到。
+        assert_eq!(db.archive_page("other", 0, 10).unwrap().total, 0);
+        assert!(db.archive_raw("other", id as u32).unwrap().is_none());
+
+        assert_eq!(db.archive_delete("me", &[id as u32]).unwrap(), 1);
+        assert_eq!(db.archive_page("me", 0, 10).unwrap().total, 0);
+        assert!(db.archive_raw("me", id as u32).unwrap().is_none());
     }
 
     #[test]
@@ -1535,6 +2065,26 @@ mod tests {
         }
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[test]
+    fn migrations_add_rules_and_archive_tables() {
+        let db = MailDb::in_memory().unwrap();
+        let conn = db.conn().unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert!(version >= 11, "当前迁移版本 {version}");
+        for table in ["mail_rules", "mail_archive"] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "缺少表 {table}");
         }
     }
 }
