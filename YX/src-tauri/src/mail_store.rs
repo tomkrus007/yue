@@ -69,6 +69,39 @@ pub struct DraftInput {
     pub references: Vec<String>,
 }
 
+/// 离线发件队列的一条待发邮件。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxItem {
+    pub id: String,
+    pub to: String,
+    pub cc: String,
+    pub subject: String,
+    pub body: String,
+    pub attachments: Vec<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    /// 最近一次重试失败的原因；还没试过就是空串。
+    pub error: String,
+    pub attempts: i64,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutboxInput {
+    pub to: String,
+    pub cc: String,
+    pub subject: String,
+    pub body: String,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub in_reply_to: Option<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+}
+
 fn database_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app
         .path()
@@ -626,6 +659,97 @@ impl MailDb {
         .map(|_| ())
         .map_err(|e| format!("清除草稿服务端位置失败：{e}"))
     }
+
+    /* ---------------- 发件箱 ---------------- */
+
+    pub fn outbox(&self, account_id: &str) -> Result<Vec<OutboxItem>, String> {
+        let conn = self.conn()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT id, to_addr, cc_addr, subject, body, attachments, in_reply_to, refs,
+                        error, attempts, created_at
+                 FROM mail_outbox WHERE account_id = ?1
+                 ORDER BY created_at ASC",
+            )
+            .map_err(|e| format!("准备查询失败：{e}"))?;
+        statement
+            .query_map(params![account_id], |row| {
+                let attachments: String = row.get(5)?;
+                let refs: String = row.get(7)?;
+                Ok(OutboxItem {
+                    id: row.get(0)?,
+                    to: row.get(1)?,
+                    cc: row.get(2)?,
+                    subject: row.get(3)?,
+                    body: row.get(4)?,
+                    attachments: serde_json::from_str(&attachments).unwrap_or_default(),
+                    in_reply_to: row.get(6)?,
+                    references: serde_json::from_str(&refs).unwrap_or_default(),
+                    error: row.get(8)?,
+                    attempts: row.get(9)?,
+                    created_at: row.get(10)?,
+                })
+            })
+            .map_err(|e| format!("读取发件箱失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取发件箱失败：{e}"))
+    }
+
+    pub fn outbox_item(&self, account_id: &str, id: &str) -> Result<Option<OutboxItem>, String> {
+        Ok(self
+            .outbox(account_id)?
+            .into_iter()
+            .find(|item| item.id == id))
+    }
+
+    pub fn add_to_outbox(&self, account_id: &str, input: &OutboxInput) -> Result<String, String> {
+        let conn = self.conn()?;
+        let id = format!("o{}", now_millis());
+        let attachments = serde_json::to_string(&input.attachments).unwrap_or_else(|_| "[]".into());
+        let references = serde_json::to_string(&input.references).unwrap_or_else(|_| "[]".into());
+        conn.execute(
+            "INSERT INTO mail_outbox
+               (account_id, id, to_addr, cc_addr, subject, body, attachments, in_reply_to, refs,
+                error, attempts, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', 0, ?10)",
+            params![
+                account_id,
+                id,
+                input.to,
+                input.cc,
+                input.subject,
+                input.body,
+                attachments,
+                input.in_reply_to,
+                references,
+                now(),
+            ],
+        )
+        .map_err(|e| format!("存入发件箱失败：{e}"))?;
+        Ok(id)
+    }
+
+    pub fn remove_from_outbox(&self, account_id: &str, id: &str) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM mail_outbox WHERE account_id = ?1 AND id = ?2",
+            params![account_id, id],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("移出发件箱失败：{e}"))
+    }
+
+    /// 记一次重试失败：次数 +1 并留下最近错误，方便界面显示。
+    pub fn mark_outbox_failed(&self, account_id: &str, id: &str, error: &str) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE mail_outbox SET error = ?3, attempts = attempts + 1
+               WHERE account_id = ?1 AND id = ?2",
+            params![account_id, id, error],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("更新发件箱状态失败：{e}"))
+    }
 }
 
 fn now_millis() -> u128 {
@@ -810,6 +934,30 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("迁移草稿服务端位置失败：{e}"))?;
     }
+    if version < 10 {
+        // 离线发件队列：发送失败时（多为断网）先把整封信留在本地，联网后手动重试。
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS mail_outbox (
+               account_id  TEXT    NOT NULL,
+               id          TEXT    NOT NULL,
+               to_addr     TEXT    NOT NULL,
+               cc_addr     TEXT    NOT NULL,
+               subject     TEXT    NOT NULL,
+               body        TEXT    NOT NULL,
+               attachments TEXT    NOT NULL DEFAULT '[]',
+               in_reply_to TEXT,
+               refs        TEXT    NOT NULL DEFAULT '[]',
+               error       TEXT    NOT NULL DEFAULT '',
+               attempts    INTEGER NOT NULL DEFAULT 0,
+               created_at  INTEGER NOT NULL,
+               PRIMARY KEY (account_id, id)
+             );
+             PRAGMA user_version = 10;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移发件箱失败：{e}"))?;
+    }
     Ok(())
 }
 
@@ -972,6 +1120,41 @@ pub async fn mail_draft_delete(
         .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+pub async fn mail_outbox_list(
+    db: State<'_, MailDb>,
+    account_id: String,
+) -> Result<Vec<OutboxItem>, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || db.outbox(&account_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mail_outbox_add(
+    db: State<'_, MailDb>,
+    account_id: String,
+    item: OutboxInput,
+) -> Result<String, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || db.add_to_outbox(&account_id, &item))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn mail_outbox_remove(
+    db: State<'_, MailDb>,
+    account_id: String,
+    id: String,
+) -> Result<(), String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || db.remove_from_outbox(&account_id, &id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1072,6 +1255,41 @@ mod tests {
 
         db.delete_draft("me", &first).unwrap();
         assert!(db.drafts("me").unwrap().is_empty());
+    }
+
+    #[test]
+    fn outbox_queues_and_tracks_retry_failures() {
+        let db = MailDb::in_memory().unwrap();
+        let id = db
+            .add_to_outbox(
+                "me",
+                &OutboxInput {
+                    to: "a@b.c".into(),
+                    cc: String::new(),
+                    subject: "离线".into(),
+                    body: "body".into(),
+                    attachments: vec!["/tmp/a.pdf".into()],
+                    in_reply_to: None,
+                    references: vec![],
+                },
+            )
+            .unwrap();
+        let items = db.outbox("me").unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].subject, "离线");
+        assert_eq!(items[0].attachments, vec!["/tmp/a.pdf".to_string()]);
+        assert_eq!(items[0].attempts, 0);
+        assert_eq!(items[0].error, "");
+
+        db.mark_outbox_failed("me", &id, "连接超时").unwrap();
+        let item = db.outbox_item("me", &id).unwrap().unwrap();
+        assert_eq!(item.attempts, 1);
+        assert_eq!(item.error, "连接超时");
+
+        // 别的账号看不到。
+        assert!(db.outbox("other").unwrap().is_empty());
+        db.remove_from_outbox("me", &id).unwrap();
+        assert!(db.outbox("me").unwrap().is_empty());
     }
 
     #[test]

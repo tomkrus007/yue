@@ -316,6 +316,49 @@ export function mailDraftDiscard(account: MailAccount, id: string): Promise<void
   return call('清理服务端草稿', 'mail_draft_discard', { account, id, password: null })
 }
 
+export interface OutboxItem {
+  id: string
+  to: string
+  cc: string
+  subject: string
+  body: string
+  attachments: string[]
+  inReplyTo: string | null
+  references: string[]
+  /** 最近一次重试失败的原因；还没试过就是空串。 */
+  error: string
+  attempts: number
+  createdAt: number
+}
+
+export function mailOutbox(accountId: string): Promise<OutboxItem[]> {
+  return call('读取发件箱', 'mail_outbox_list', { accountId })
+}
+
+export function mailOutboxAdd(
+  accountId: string,
+  item: {
+    to: string
+    cc: string
+    subject: string
+    body: string
+    attachments: string[]
+    inReplyTo?: string | null
+    references: string[]
+  },
+): Promise<string> {
+  return call('存入发件箱', 'mail_outbox_add', { accountId, item })
+}
+
+export function mailOutboxRemove(accountId: string, id: string): Promise<void> {
+  return call('移出发件箱', 'mail_outbox_remove', { accountId, id })
+}
+
+/** 重试发件箱里的一封；成功即从队列移除。 */
+export function mailOutboxSend(account: MailAccount, id: string): Promise<void> {
+  return call('重试发送', 'mail_outbox_send', { account, id, password: null })
+}
+
 export function mailSend(input: {
   account: MailAccount
   to: string[]

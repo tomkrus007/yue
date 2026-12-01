@@ -1181,20 +1181,68 @@ pub async fn mail_send(request: SendRequest) -> Result<(), String> {
     spawn_blocking(move || {
         let email = build_message(&request)?;
         let transport = smtp_transport(&request.account, &password)?;
-        transport.send(&email).map(|_| ()).map_err(|e| {
-            // 结果未知（4xx/超时/连接中断）时明确提示先查「已发送」，
-            // 避免用户以为没发出去又点一次造成重复投递。
-            if e.is_permanent() {
-                format!("服务器拒绝发送：{e}")
-            } else if e.is_transient() || e.is_timeout() || e.is_transport_shutdown() {
-                format!("发送结果未知：{e}；可能已发出，请先到「已发送」确认再决定是否重发")
-            } else {
-                format!("发送失败：{e}")
-            }
-        })
+        transport.send(&email).map(|_| ()).map_err(send_error)
     })
     .await
     .map_err(|e| format!("发送邮件失败：{e}"))?
+}
+
+/// 发信失败提示：明确区分「服务器拒收」「结果未知」「其它失败」。
+///
+/// 结果未知（4xx/超时/连接中断）时必须提示先查「已发送」：邮件可能已经投递，
+/// 用户再点一次就会重复发信。
+fn send_error(error: lettre::transport::smtp::Error) -> String {
+    if error.is_permanent() {
+        format!("服务器拒绝发送：{error}")
+    } else if error.is_transient() || error.is_timeout() || error.is_transport_shutdown() {
+        format!("发送结果未知：{error}；可能已发出，请先到「已发送」确认再决定是否重发")
+    } else {
+        format!("发送失败：{error}")
+    }
+}
+
+/// 重试发件箱里的一封：成功就移出发件箱，失败保留并记下原因。
+#[tauri::command]
+pub async fn mail_outbox_send(
+    db: State<'_, MailDb>,
+    account: MailAccount,
+    password: Option<String>,
+    id: String,
+) -> Result<(), String> {
+    let db = db.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        let item = db
+            .outbox_item(&account.email, &id)?
+            .ok_or_else(|| "发件箱里没有这封邮件".to_string())?;
+        let request = SendRequest {
+            account: account.clone(),
+            password: None,
+            to: split_addresses(&item.to),
+            cc: split_addresses(&item.cc),
+            subject: item.subject.clone(),
+            body: item.body.clone(),
+            in_reply_to: item.in_reply_to.clone(),
+            references: item.references.clone(),
+            attachments: item.attachments.clone(),
+        };
+        let result = build_message(&request).and_then(|email| {
+            let transport = smtp_transport(&account, &password)?;
+            transport.send(&email).map(|_| ()).map_err(send_error)
+        });
+        match result {
+            Ok(()) => {
+                db.remove_from_outbox(&account.email, &id)?;
+                Ok(())
+            }
+            Err(error) => {
+                db.mark_outbox_failed(&account.email, &id, &error).ok();
+                Err(error)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("发送失败：{e}"))?
 }
 
 /// 推草稿到服务端的结果。

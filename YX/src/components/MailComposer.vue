@@ -30,9 +30,20 @@
       <p class="hint">
         {{ savedHint || '草稿自动保存在本地；点「存草稿」会同时同步到服务器邮箱' }}
       </p>
+      <p v-if="error" class="compose-error">{{ error }}</p>
       <div class="actions">
         <button type="button" class="ghost" @click="emit('close')">取消</button>
         <button type="button" class="ghost" :disabled="busy" @click="emit('save-draft')">存草稿</button>
+        <button
+          v-if="error"
+          type="button"
+          class="ghost"
+          :disabled="busy"
+          title="发送失败时先把这封信留在本地，联网后再试"
+          @click="emit('queue-outbox')"
+        >
+          存入发件箱
+        </button>
         <button type="submit" class="primary" :disabled="busy">
           {{ busy ? '发送中…' : '发送' }}
         </button>
@@ -61,6 +72,8 @@ const props = defineProps<{
   attachments: string[]
   savedHint: string
   busy: boolean
+  /** 发送失败原因；非空时同时露出「存入发件箱」。 */
+  error: string
 }>()
 
 const emit = defineEmits<{
@@ -73,6 +86,7 @@ const emit = defineEmits<{
   (event: 'submit'): void
   (event: 'pick-attachments'): void
   (event: 'remove-attachment', index: number): void
+  (event: 'queue-outbox'): void
 }>()
 
 const to = computed({
@@ -119,6 +133,10 @@ function baseName(path: string): string {
 .modal input:focus, .modal textarea:focus { border-color: var(--primary); outline: none; }
 .modal textarea { resize: vertical; font-family: inherit; }
 .hint { font-size: 11px; color: var(--text-muted); line-height: 1.5; }
+.compose-error {
+  margin: 0; padding: 6px 9px; border-radius: 6px; font-size: 12px; line-height: 1.5;
+  background: var(--danger-soft); color: var(--danger);
+}
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
 .grow { flex: 1; }
 .attach-edit { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }

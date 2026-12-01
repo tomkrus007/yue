@@ -33,6 +33,25 @@
           </li>
         </ul>
       </div>
+      <div v-if="outbox.length" class="draft-section">
+        <div class="draft-head">
+          <span>发件箱</span>
+          <span class="draft-count">{{ outbox.length }}</span>
+        </div>
+        <ul class="draft-list">
+          <li
+            v-for="item in outbox"
+            :key="item.id"
+            :title="item.error ? `${item.error}（点击重试）` : '点击重试发送'"
+            @click="retryOutbox(item)"
+          >
+            <span class="draft-subject" :class="{ failed: item.error }">
+              {{ item.subject || '(无主题)' }}
+            </span>
+            <button class="draft-remove" title="移出发件箱" @click.stop="removeOutbox(item.id)">✕</button>
+          </li>
+        </ul>
+      </div>
       <div class="folder-footer">
         <span class="account" :title="account?.email">{{ account?.email || '未配置账号' }}</span>
         <button class="link" @click="openSetup()">设置</button>
@@ -214,9 +233,11 @@
       :attachments="compose.attachments"
       :saved-hint="compose.savedHint"
       :busy="busy"
+      :error="composeError"
       @close="closeCompose"
       @save-draft="saveDraftNow"
       @submit="submitSend"
+      @queue-outbox="queueFailedSend"
       @pick-attachments="pickAttachments"
       @remove-attachment="compose.attachments.splice($event, 1)"
     />
@@ -246,6 +267,10 @@ import {
   mailList,
   mailMarkSeen,
   mailMove,
+  mailOutbox,
+  mailOutboxAdd,
+  mailOutboxRemove,
+  mailOutboxSend,
   mailSend,
   mailSetSeen,
   mailSync,
@@ -259,6 +284,7 @@ import {
   type MailDraft,
   type MailFolder,
   type MailSummary,
+  type OutboxItem,
 } from '../services/mail'
 import { loadCreds } from '../services/credentials'
 import {
@@ -292,6 +318,11 @@ let deleteTimer: ReturnType<typeof setTimeout> | undefined
 /** 离线：同步失败但缓存里有内容时只读展示。 */
 const offline = ref(false)
 const drafts = ref<MailDraft[]>([])
+/** 离线发件队列（发送失败后手动存入）。 */
+const outbox = ref<OutboxItem[]>([])
+const outboxBusy = ref('')
+/** 写信弹窗内的错误（发送失败等）；主面板的 `error` 会被弹窗挡住。 */
+const composeError = ref('')
 let pollTimer: ReturnType<typeof setInterval> | undefined
 let draftTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -533,7 +564,7 @@ async function submitSetup() {
     setup.open = false
     // 账号变更后重启全局角标轮询，立刻按新账号统计未读。
     startMailBadge()
-    await refreshDrafts()
+    await Promise.all([refreshDrafts(), refreshOutbox()])
     const inbox = pickInbox(result.folders)
     if (inbox) await openFolder(inbox.name)
     startPolling()
@@ -552,7 +583,7 @@ async function connectSaved() {
   try {
     const result = await mailVerify(account.value)
     folders.value = result.folders
-    await refreshDrafts()
+    await Promise.all([refreshDrafts(), refreshOutbox()])
     const saved = localStorage.getItem(`yx.mail.mailbox.${account.value.email.toLowerCase()}`)
     const target = result.folders.find((folder) => folder.name === saved) ?? pickInbox(result.folders)
     if (target) await openFolder(target.name)
@@ -616,6 +647,7 @@ async function refresh() {
     void loadRelatedThreads()
     await refreshUnread()
     void refreshDrafts()
+    void refreshOutbox()
   } catch (e) {
     offline.value = true
     if (!messages.value.length) {
@@ -826,6 +858,7 @@ function openCompose() {
   compose.inReplyTo = ''
   compose.references = []
   compose.savedHint = ''
+  composeError.value = ''
 }
 
 /** 打开本地草稿继续写。 */
@@ -841,6 +874,7 @@ function openDraft(draft: MailDraft) {
   compose.inReplyTo = draft.inReplyTo ?? ''
   compose.references = [...draft.references]
   compose.savedHint = `草稿更新于 ${friendlyDate(new Date(draft.updatedAt).toISOString())}`
+  composeError.value = ''
   selected.value = null
 }
 
@@ -856,6 +890,7 @@ function replyTo(body: MailBody) {
   compose.inReplyTo = body.messageId ?? ''
   compose.references = threadReferences(body)
   compose.savedHint = ''
+  composeError.value = ''
 }
 
 /** 转发不带线程头，避免被归到原会话。 */
@@ -879,6 +914,7 @@ function forwardOf(body: MailBody) {
   compose.inReplyTo = ''
   compose.references = []
   compose.savedHint = ''
+  composeError.value = ''
 }
 
 function withPrefix(subject: string, pattern: RegExp, prefix: string): string {
@@ -1055,15 +1091,78 @@ async function refreshDrafts() {
   }
 }
 
+async function refreshOutbox() {
+  if (!account.value) return
+  try {
+    outbox.value = await mailOutbox(account.value.email)
+  } catch {
+    // 发件箱读取失败不打断主流程
+  }
+}
+
+/** 发送失败后把这封信留在本地，联网再从侧栏重试。 */
+async function queueFailedSend() {
+  const current = account.value
+  if (!current) return
+  try {
+    await mailOutboxAdd(current.email, {
+      to: compose.to,
+      cc: compose.cc,
+      subject: compose.subject,
+      body: compose.body,
+      attachments: [...compose.attachments],
+      inReplyTo: compose.inReplyTo || null,
+      references: [...compose.references],
+    })
+    // 内容已转移到发件箱，别让草稿再留一份。
+    const draftId = compose.draftId
+    if (draftId) {
+      await mailDraftDiscard(current, draftId).catch(() => {})
+      await mailDraftDelete(current.email, draftId).catch(() => {})
+    }
+    compose.open = false
+    compose.draftId = ''
+    composeError.value = ''
+    notice.value = '已存入发件箱，联网后点它重试'
+    await Promise.all([refreshDrafts(), refreshOutbox()])
+  } catch (e) {
+    composeError.value = messageOf(e)
+  }
+}
+
+/** 侧栏点发件箱条目 = 重试发送；成功即移出队列。 */
+async function retryOutbox(item: OutboxItem) {
+  const current = account.value
+  if (!current || outboxBusy.value) return
+  outboxBusy.value = item.id
+  clearTips()
+  try {
+    await mailOutboxSend(current, item.id)
+    notice.value = '发件箱里的邮件已发出'
+  } catch (e) {
+    error.value = messageOf(e)
+  } finally {
+    outboxBusy.value = ''
+    await refreshOutbox()
+  }
+}
+
+async function removeOutbox(id: string) {
+  if (!account.value) return
+  await mailOutboxRemove(account.value.email, id).catch(() => {})
+  await refreshOutbox()
+}
+
 async function submitSend() {
   if (!account.value || busy.value) return
   const to = splitAddresses(compose.to)
   if (!to.length) {
-    error.value = '请填写收件人'
+    composeError.value = '请填写收件人'
     return
   }
   busy.value = true
   clearTips()
+  composeError.value = ''
   const draftId = compose.draftId
   const current = account.value
   try {
@@ -1086,7 +1185,7 @@ async function submitSend() {
     await refreshDrafts()
     notice.value = '已发送；服务端约 20 秒后写入「已发送」'
   } catch (e) {
-    error.value = messageOf(e)
+    composeError.value = messageOf(e)
   } finally {
     busy.value = false
   }
@@ -1232,6 +1331,7 @@ onUnmounted(() => {
 .draft-list li:hover { background: var(--hover); }
 .draft-subject { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .draft-cloud { flex-shrink: 0; font-size: 11px; color: var(--text-muted); }
+.draft-subject.failed { color: var(--danger); }
 .draft-remove {
   width: 16px; height: 16px; border-radius: 4px; flex-shrink: 0;
   font-size: 10px; color: var(--text-muted);
