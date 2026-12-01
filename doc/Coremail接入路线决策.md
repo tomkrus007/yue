@@ -197,7 +197,7 @@
 - 跨页/跨文件夹会话回查：列表刷新或翻页后，前端把当前页的会话键（`thread_id` / `thread_index`）交给 `mail_thread` 查本地 `mail.db`，把更早的分页、以及「已发送」等其它文件夹里已缓存同会话邮件补进同一组（按 `mailbox + uid` 去重），展开时在条目上标注文件夹名。只查已同步过的数据，不额外建 IMAP 连接；`mail_thread` 对账号隔离、空键不查全表，单次上限 200 条。
 
 - 已读 / 未读：`mail_set_seen` 同时改服务端 `\Seen` 与本地；正文工具栏可在「标记已读 / 标记未读」之间切换，邮件页与侧栏未读同步重算。
-- 移动 / 删除：`mail_move` 先看 `CAPABILITY`，有 `MOVE` 用 `UID MOVE`，否则 COPY + `\Deleted` + `UID EXPUNGE`；`mail_delete` 优先移入 `\Trash`（特殊用途或常见名称），没有回收站才原地删除。前端删除需 3 秒内点两次确认（macOS WebView 不支持原生 `confirm()`）。Coremail 实测不广告 `MOVE`，且同一会话 `EXPUNGE` 后 UID SEARCH 有可见性延迟，验收须重连确认——细节见验收报告 §3。
+- 移动 / 删除：`mail_move` 先看 `CAPABILITY`，有 `MOVE` 用 `UID MOVE`，否则 COPY + `\Deleted` + `UID EXPUNGE`；`mail_delete` 优先移入 `\Trash`（特殊用途或常见名称），没有回收站才原地删除。列表支持勾选多封批量删除（`mail_delete_many`，同一文件夹一次连接）与垃圾箱一键清空（`mail_clear_trash`，只清 `\Trash`），删除前走应用内确认弹窗。Coremail 实测不广告 `MOVE`，且同一会话 `EXPUNGE` 后 UID SEARCH 有可见性延迟，验收须重连确认——细节见验收报告 §3。
 - 重启续读：路由 `afterEach` 记录 `lastRoute`，登录成功后回到上次页面；`MailView` 按账号记录 `mail.mailbox.<email>`，启动时优先恢复上次文件夹（不存在则回落 INBOX）。
 - 真机 UI 验收（2026-11-30）：§6 六项（标记未读/已读、移动、二次确认删除与 `Trash` 永久删除、退出重登不串、重启回到原文件夹）已在 `pnpm tauri dev` 中用 macOS Accessibility 点验并截图留证，结果见验收报告 §6。
 
@@ -205,6 +205,11 @@
 
 - 邮件到达的桌面通知（当前只合并进托盘/Dock 角标，不弹单封通知）；
 - 前端：附件拖拽、图片内联预览（离线发件箱 2026-12-01 已完成）；
+- 可用性修复（2026-12-01，真机反馈）：文件夹显示名中文化、草稿合并进「草稿箱」并按
+  `serverUid` 去重、本地发件队列改名「待发送」、收件箱/垃圾箱多选批量删除、垃圾箱一键清空
+  （`mail_delete_many` / `mail_clear_trash`）、邮件页按钮底色；日程只对组织者显示「发送邀请」、
+  收到的日程支持弹窗转发（`calendar_forward`，保留原组织者）、CalDAV 发现阶段过滤
+  「同步问题/冲突/本地失败/服务器失败」系统集合；
 - 服务端草稿 `APPEND`（需定义 id 与 UID 的映射，避免本地/服务端双份）——2026-12-01 已完成：
   显式「存草稿」才推，固定 `Message-ID` 覆盖旧副本，`mail_drafts` v9 记服务端位置；
 - IMAP 分段取附件（`BODY.PEEK[part]`），绕开 64 MB 整封限制（2026-12-01 已实现探测式版本）。
@@ -451,6 +456,6 @@ python3 scripts/coremail-probe/oab_rpc_probe.py
 1. ~~Stage 0：IMAP/SMTP、CalDAV、`oab` + sid 四项验证~~ —— 全部通过（见 §6.5）。
 2. ~~吊销测试专用密码~~ —— Stage 0 结束后由账号本人在网页版「设置 → 客户端/安全」吊销（脚本侧不再使用）。
 3. ~~Stage 1：邮件 MVP~~ —— **已完成并验收**（`doc/Coremail-Stage1验收报告.md`，含真机 UI 六项点验）：账号 + 钥匙串密码、文件夹、分页、正文、发信、本地缓存/离线、未读聚合、草稿、附件、回复线程头、会话折叠、跨页会话回查、已读/未读、移动、删除（含 `\Trash` 与 3 秒二次确认）、重启回到上次页面/文件夹。`mail.db` 为 v7，新增 `mail_set_seen` / `mail_move` / `mail_delete`。
-4. Stage 4（硬化）待办，不阻塞主线：桌面通知、附件拖拽/图片内联预览；连接池、IMAP 分段取附件、服务端草稿 `APPEND`、离线发件箱已于 2026-12-01 完成。
+4. Stage 4（硬化）待办，不阻塞主线：桌面通知、附件拖拽/图片内联预览；连接池、IMAP 分段取附件、服务端草稿 `APPEND`、离线队列（侧栏「待发送」）已于 2026-12-01 完成；同日补齐文件夹中文化、草稿合并、批量删除/清空垃圾箱、邮件按钮底色、日程组织者判断与转发、CalDAV 系统集合过滤。
 5. 并行开发按 `doc/Coremail并行开发规划.md` 执行：Stage 2 与 Stage 3 并行，Stage 4 先开「邮件专属硬化」；W0a（传输层）已完成并打 `stage1-ready`，W2/W3 分叉前还需完成 W0b（路由骨架、写信组件拆分、分库登记）。
 6. Stage 2 MVP 已在 `feat/stage2-calendar` 完成（见 `doc/Coremail-Stage2实施记录.md`）；下一步补 iMIP 入站自动处理与 `RRULE` 展开，同时可由另一条线推进 Stage 3（`oab` 通讯录）。任何一项失败按 §8 改判，不硬推。

@@ -41,20 +41,20 @@
 - 密码存系统钥匙串（`keyring`，服务名 `com.tom.YX.mail`），前端只存账号元信息；`mail_clear_password` 可清除
 - 读取统一用 `BODY.PEEK[...]`，看信不会误标已读；列表按序列号倒序分页
 - 正文：`mail-parser` 解析 MIME，优先 HTML；HTML 在 `sandbox` iframe 里渲染，并注入 CSP 默认阻断远程图片与脚本
-- 文件夹名按 IMAP modified UTF-7 解码（`utf7-imap`），中文目录正常显示；发信后服务端约 20 秒写入「已发送」
+- 文件夹名按 IMAP modified UTF-7 解码（`utf7-imap`），并把 `INBOX` / `Sent Items` / `Drafts` / `Trash` / `Junk` 等常见英文名统一显示为「收件箱 / 已发送 / 草稿箱 / 已删除 / 垃圾邮件」，自定义目录保持原名；发信后服务端约 20 秒写入「已发送」
 - 本地缓存：独立 `mail.db`（`mail_store.rs`），列表头/正文/同步游标分表；打开文件夹先出缓存再增量同步，UIDVALIDITY 变化整体重建
 - 重启续读：路由记录 `lastRoute`，登录后回到上次页面；邮件页按账号记录 `mail.mailbox.<email>`，恢复上次文件夹（不存在则回落 INBOX）
 - 离线可读：同步失败回落到缓存并提示「离线」；打开邮件会回写服务端 `\Seen` 并更新本地
 - 未读聚合：按文件夹统计并在侧栏显示徽标；页面打开期间每 60 秒增量同步；正文工具栏可「标记已读 / 标记未读」，同时改服务端 `\Seen` 与本地缓存
-- 移动 / 删除：`mail_move` 优先 `UID MOVE`，服务端不支持时降级为 COPY + `\Deleted` + `UID EXPUNGE`；`mail_delete` 优先移入 `\Trash`（识别特殊用途或常见名称），没有回收站才原地删除；删除需 3 秒内点两次确认（macOS WebView 不支持原生 `confirm()`）
+- 移动 / 删除：`mail_move` 优先 `UID MOVE`，服务端不支持时降级为 COPY + `\Deleted` + `UID EXPUNGE`；`mail_delete` 优先移入 `\Trash`（识别特殊用途或常见名称），没有回收站才原地删除；列表支持勾选多封后批量删除（`mail_delete_many`，同一文件夹只连一次），「已删除」文件夹另有「清空垃圾箱」（`mail_clear_trash`，只清该文件夹）；删除前走应用内确认弹窗
 - 全局未读角标：邮件未读与 IM 未读合并后写托盘标题与 Dock 角标（`stores/badges.ts`），侧栏邮件入口同步显示；不在邮件页时后台每 3 分钟对 INBOX 做一次小批量同步（`stores/mailUnread.ts`），仅合并角标、不弹单封通知
-- 草稿：`mail.db` 的 `mail_drafts` 表，写信时 1.5 秒防抖自动保存；侧栏可续写/删除，发送成功后自动清除。点「存草稿」会额外把草稿 `APPEND` 到服务端草稿箱（同一份用固定 `Message-ID` 覆盖，不会越推越多），列表里带 ☁ 标记；关窗只落本地
+- 草稿：`mail.db` 的 `mail_drafts` 表，写信时 1.5 秒防抖自动保存；本地草稿直接显示在「草稿箱」文件夹顶部，不再在侧栏另开一份，已同步的副本按 `serverUid` 去重；点「存草稿」会额外把草稿 `APPEND` 到服务端草稿箱（同一份用固定 `Message-ID` 覆盖，不会越推越多），列表里带 ☁ 标记；关窗只落本地
 - 附件：收信时解析附件元数据（随正文缓存，离线可见），点附件用系统保存对话框落盘；写信用文件选择器添加，Rust 直接读文件拼 MIME multipart（前端不读字节，也不走 WebView IPC）
-- 已知限制：取附件需要先拉整封原始邮件（上限 64 MB），大附件邮件会提示过大；暂未支持 IMAP 分段取 `BODY[part]`；Coremail 不广告 `MOVE`，移动/删除走 COPY 降级；同一会话 `EXPUNGE` 后 UID SEARCH 有可见性延迟，重连后确认
+- 已知限制：分段取附件失败时会回落整封下载（上限 64 MB）；Coremail 不广告 `MOVE`，移动/删除走 COPY 降级；同一会话 `EXPUNGE` 后 UID SEARCH 有可见性延迟，重连后确认
 - 回复带原文引用并写 `In-Reply-To` / `References`（最近 20 个），对方客户端能串会话；转发用 `Fwd:` 并附原邮件头，不带线程头；草稿保留线程头
 - 发信显式声明 `text/plain; charset=utf-8`（`lettre` 的 `builder.body()` 不带 `Content-Type`，会让中文正文在接收端乱码）
 - 会话折叠：同步时按 `References`/`In-Reply-To`/`Message-ID` 算会话根，并额外记录 Exchange `Thread-Index`（转发会继承）；前端把两类键并查集合并，转发也能并回原会话，两者都没有时退回按去前缀主题合并；列表刷新/翻页后按会话键回查本地 `mail.db`（`mail_thread`），把更早分页与「已发送」等其它文件夹里已缓存的同会话邮件并入同一组，条目标注来源文件夹
-- 发件箱：发送失败（断网/超时）时弹窗里可「存入发件箱」，整封信落 `mail.db` 的 `mail_outbox`；侧栏「发件箱」点条目手动重试，成功即移出。**不做自动重试**——「发送结果未知」时邮件可能已投递，自动重发会重复发信
+- 待发送：发送失败（断网/超时）时弹窗里可「存入发件箱」；整封信落 `mail.db` 的 `mail_outbox`，侧栏显示为「待发送」（与「已发送」区分），点条目手动重试，成功即移出。**不做自动重试**——「发送结果未知」时邮件可能已投递，自动重发会重复发信
 - 待办（Stage 4 硬化）：邮件到达弹系统通知、附件拖拽/图片内联预览；连接池、IMAP 分段取附件、服务端草稿 `APPEND`、离线发件箱已完成，详见 `doc/Coremail并行开发规划.md` W3
 
 ### 日程（CalDAV / iMIP）
@@ -63,6 +63,8 @@
 - 增量同步：集合级 `ctag` 相同直接复用缓存；变化时 `PROPFIND Depth:1` 取每事件 `etag`，只对变化项发 `calendar-multiget`
 - 本地库独立 `calendar.db`（`calendar_store.rs`，v1），与 `mail.db` / `yx.db` 分开，便于并行开发
 - 月视图 + 周看板；点日期数字新建、事件详情可编辑/删除（3 秒内二次确认）；参会人状态显示「已接受/待回复」等；参会人输入复用企业通讯录联想
+- 日程只显示当前选中日历集合的事件（邮件里临时导入的 `imip:` 副本始终显示）；Coremail/Exchange 暴露的「同步问题 / 冲突 / 本地失败 / 服务器失败」系统集合在发现阶段直接过滤，不进入选择器
+- 收到的日程不显示「发送邀请」（只有组织者才能发）；详情页「转发」会弹出新窗口选择收件人，保留原组织者发送 iMIP 邀请
 - iMIP：可把事件作为 `text/calendar; method=REQUEST` 邀请发给参会人；打开邮件时自动识别 `text/calendar`，`REPLY` 回写 `PARTSTAT`、`CANCEL` 标记取消、`REQUEST` 导入本地日程
 - 循环会议：查询窗口内展开 `DAILY`/`WEEKLY`/`MONTHLY`（含 `INTERVAL`/`COUNT`/`UNTIL`/`BYDAY`/`BYMONTHDAY`），`RECURRENCE-ID` 可覆盖或取消单次实例；编辑仍作用于整个系列
 - 已知限制：`If-Match` 在 Coremail 上返回 412，更新/删除不带条件头（最后写入胜出）；集合列表有缓存，新建事件 600 秒内不会被同步误删；周视图为看板式而非小时网格；`YEARLY/BYMONTH/BYSETPOS` 未展开
