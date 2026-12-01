@@ -96,8 +96,14 @@ export function calendarEvents(
   email: string,
   start: number,
   end: number,
+  collection?: string,
 ): Promise<CalendarEvent[]> {
-  return call('读取日程', 'calendar_events', { account: email, start, end })
+  return call('读取日程', 'calendar_events', {
+    account: email,
+    start,
+    end,
+    collection: collection || null,
+  })
 }
 
 export function calendarCreate(
@@ -127,6 +133,22 @@ export function calendarSendInvite(
   message?: string,
 ): Promise<void> {
   return call('发送邀请', 'calendar_send_invite', {
+    account,
+    href,
+    to,
+    message: message || null,
+    password: null,
+  })
+}
+
+/** 转发日程：把日历作为 iMIP 邀请发给新的收件人（别人发来的日程也能转发）。 */
+export function calendarForward(
+  account: MailAccount,
+  href: string,
+  to: string[],
+  message?: string,
+): Promise<void> {
+  return call('转发日程', 'calendar_forward', {
     account,
     href,
     to,

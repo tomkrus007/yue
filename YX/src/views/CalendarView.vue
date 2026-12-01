@@ -97,7 +97,7 @@
           </div>
         </div>
 
-        <div class="invite">
+        <div v-if="isOrganizer" class="invite">
           <label>邀请参会人</label>
           <RecipientField v-model="inviteTo" placeholder="输入姓名或邮箱联想" :limit="6" />
           <input v-model="inviteMessage" placeholder="附言（可选）" />
@@ -105,8 +105,12 @@
             {{ sending ? '发送中…' : '发送邀请' }}
           </button>
         </div>
+        <p v-else class="forward-hint">
+          这是别人发来的日程。需要把会议转给别人时，用下方「转发」选择新的收件人。
+        </p>
       </div>
       <footer class="detail-foot">
+        <button class="ghost" @click="openForward">转发</button>
         <button class="ghost" @click="openEdit(selected)">编辑</button>
         <button class="danger" @click="removeSelected">
           {{ deleteArmed ? '确认删除' : '删除' }}
@@ -145,7 +149,7 @@
         <textarea v-model="form.description" rows="3"></textarea>
         <label>参会人</label>
         <RecipientField v-model="form.attendees" placeholder="输入姓名或邮箱联想" :limit="6" />
-        <label v-if="form.attendees.trim()" class="check">
+        <label v-if="form.canInvite && form.attendees.trim()" class="check">
           <input v-model="form.invite" type="checkbox" />
           保存后发送会议邀请（iMIP）
         </label>
@@ -154,6 +158,24 @@
           <button type="button" class="ghost" @click="closeForm">取消</button>
           <button type="submit" class="primary" :disabled="form.saving">
             {{ form.saving ? '保存中…' : '保存' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <div v-if="forward.open" class="mask" @click.self="closeForward">
+      <form class="dialog" @submit.prevent="submitForward">
+        <h3>转发日程</h3>
+        <p class="forward-subject">{{ selected?.summary || '日程' }}</p>
+        <label>收件人</label>
+        <RecipientField v-model="forward.to" placeholder="输入姓名或邮箱联想" :limit="6" />
+        <label>附言</label>
+        <input v-model="forward.message" placeholder="可选" />
+        <p v-if="forward.error" class="banner error">{{ forward.error }}</p>
+        <div class="dialog-actions">
+          <button type="button" class="ghost" @click="closeForward">取消</button>
+          <button type="submit" class="primary" :disabled="forward.sending">
+            {{ forward.sending ? '发送中…' : '转发' }}
           </button>
         </div>
       </form>
@@ -170,6 +192,7 @@ import {
   calendarCreate,
   calendarDelete,
   calendarEvents,
+  calendarForward,
   calendarSendInvite,
   calendarSync,
   calendarUpdate,
@@ -196,6 +219,13 @@ const lastSync = ref('')
 const sending = ref(false)
 const inviteTo = ref('')
 const inviteMessage = ref('')
+const forward = reactive({
+  open: false,
+  to: '',
+  message: '',
+  sending: false,
+  error: '',
+})
 const deleteArmed = ref(false)
 let deleteTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -211,9 +241,24 @@ const form = reactive({
   description: '',
   attendees: '',
   invite: true,
+  canInvite: true,
   saving: false,
   error: '',
 })
+
+/** 组织者才是自己能发邀请的人；别人发来的日程不显示「发送邀请」。 */
+const isOrganizer = computed(() => {
+  const email = account.value?.email.trim().toLowerCase()
+  if (!email || !selected.value) return false
+  return organizerEmail(selected.value) === email
+})
+
+function organizerEmail(event: CalendarEvent): string {
+  if (event.organizer.includes('@')) return event.organizer.trim().toLowerCase()
+  const match = event.rawIcs.match(/^ORGANIZER[^:\r\n]*:\s*mailto:([^\r\n]+)/im)
+  if (match) return match[1].trim().toLowerCase()
+  return event.organizer.trim().toLowerCase()
+}
 
 function dayLabel(date: Date): string {
   return `${date.getFullYear()} 年 ${date.getMonth() + 1} 月 ${date.getDate()} 日`
@@ -365,7 +410,12 @@ async function load(): Promise<void> {
     : new Date(viewYear.value, viewMonth.value, 1).getTime()
   const end = start + 42 * 86_400_000
   try {
-    events.value = await calendarEvents(account.value.email, start, end)
+    events.value = await calendarEvents(
+      account.value.email,
+      start,
+      end,
+      collection.value || undefined,
+    )
     if (selected.value) {
       const current = selected.value
       selected.value =
@@ -470,6 +520,8 @@ function select(event: CalendarEvent): void {
   deleteArmed.value = false
   inviteTo.value = event.attendees.map((person) => person.email).join(', ')
   inviteMessage.value = ''
+  forward.open = false
+  forward.error = ''
   notice.value = ''
 }
 
@@ -495,6 +547,7 @@ function openCreate(date?: Date): void {
   form.description = ''
   form.attendees = ''
   form.invite = true
+  form.canInvite = true
   form.error = ''
 }
 
@@ -510,6 +563,9 @@ function openEdit(event: CalendarEvent): void {
   form.description = event.description
   form.attendees = event.attendees.map((person) => person.email).join(', ')
   form.invite = false
+  form.canInvite =
+    Boolean(account.value) &&
+    organizerEmail(event) === (account.value?.email.trim().toLowerCase() ?? '')
   form.error = ''
 }
 
@@ -564,7 +620,7 @@ async function save(): Promise<void> {
     const saved = form.editingHref
       ? await calendarUpdate(account.value, form.editingHref, draft)
       : await calendarCreate(account.value, collection.value, draft)
-    if (!form.editingHref && form.invite && attendees.length) {
+    if (!form.editingHref && form.canInvite && form.invite && attendees.length) {
       try {
         await calendarSendInvite(account.value, saved.href, attendees)
         notice.value = '日程已保存，会议邀请已发送'
@@ -598,6 +654,38 @@ async function sendInvite(): Promise<void> {
     error.value = messageOf(e)
   } finally {
     sending.value = false
+  }
+}
+
+function openForward(): void {
+  forward.open = true
+  forward.to = ''
+  forward.message = ''
+  forward.error = ''
+  notice.value = ''
+}
+
+function closeForward(): void {
+  if (!forward.sending) forward.open = false
+}
+
+async function submitForward(): Promise<void> {
+  if (!account.value || !selected.value) return
+  const to = splitAddresses(forward.to)
+  if (!to.length) {
+    forward.error = '请填写收件人'
+    return
+  }
+  forward.sending = true
+  forward.error = ''
+  try {
+    await calendarForward(account.value, selected.value.href, to, forward.message)
+    forward.open = false
+    notice.value = '日程已转发'
+  } catch (e) {
+    forward.error = messageOf(e)
+  } finally {
+    forward.sending = false
   }
 }
 
@@ -940,6 +1028,19 @@ button:disabled {
 }
 .invite label {
   font-size: 11px;
+  color: var(--text-dim);
+}
+.forward-hint {
+  margin: 12px 0 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-dim);
+}
+.forward-subject {
+  margin: 0 0 4px;
+  font-size: 12px;
   color: var(--text-dim);
 }
 .invite input,

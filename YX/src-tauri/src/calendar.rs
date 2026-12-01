@@ -312,9 +312,15 @@ async fn discover(client: &CaldavClient, host: &str) -> Result<Discovery, String
         {
             continue;
         }
+        let display = first_text(response, "displayname").unwrap_or_else(|| "未命名日历".into());
+        // Coremail / Exchange 会把「同步问题」等系统文件夹也当成日历集合暴露出来，
+        // 里面有冲突副本，混进日历选择器只会让人困惑，直接跳过。
+        if is_system_calendar(&display, &url) {
+            continue;
+        }
         collections.push(CalendarCollectionRow {
             href: url,
-            display: first_text(response, "displayname").unwrap_or_else(|| "未命名日历".into()),
+            display,
             ctag: first_text(response, "getctag").unwrap_or_default(),
             events: 0,
         });
@@ -332,6 +338,36 @@ async fn discover(client: &CaldavClient, host: &str) -> Result<Discovery, String
         home,
         collections,
     })
+}
+
+/// 日历选择器里要跳过的系统集合（冲突副本、同步失败记录等）。
+fn is_system_calendar(display: &str, href: &str) -> bool {
+    let name = display.trim().to_ascii_lowercase();
+    let known = [
+        "同步问题",
+        "冲突",
+        "本地失败",
+        "服务器失败",
+        "sync issues",
+        "conflicts",
+        "local failures",
+        "server failures",
+    ];
+    if known.iter().any(|item| name == *item) {
+        return true;
+    }
+    let href = href.to_ascii_lowercase();
+    [
+        "syncissues",
+        "sync-issues",
+        "conflicts",
+        "localfailures",
+        "local-failures",
+        "serverfailures",
+        "server-failures",
+    ]
+    .iter()
+    .any(|item| href.contains(item))
 }
 
 fn pick_collection<'a>(
@@ -570,8 +606,9 @@ pub async fn calendar_events(
     account: String,
     start: i64,
     end: i64,
+    collection: Option<String>,
 ) -> Result<Vec<CalendarEvent>, String> {
-    let base = db.events_between(&account, start, end)?;
+    let base = db.events_between(&account, start, end, collection.as_deref())?;
     let mut expanded: Vec<CalendarEvent> = Vec::new();
     for event in &base {
         expanded.extend(expand_series(event, start, end));
@@ -757,6 +794,50 @@ pub async fn calendar_send_invite(
         .send(&email)
         .map(|_| ())
         .map_err(|e| format!("发送邀请失败：{e}"))
+}
+
+/// 转发日程：把日历作为 iMIP 邀请发给新的收件人。
+///
+/// 与「发送邀请」不同，别人发来的邀请（`imip:` 临时副本或 organizer 不是自己）
+/// 也允许转发；ORGANIZER 保留原组织者，避免把别人的会议算到自己名下。
+#[tauri::command]
+pub async fn calendar_forward(
+    db: State<'_, CalendarDb>,
+    account: MailAccount,
+    password: Option<String>,
+    href: String,
+    to: Vec<String>,
+    message: Option<String>,
+) -> Result<(), String> {
+    let invitees: Vec<String> = to
+        .iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .collect();
+    if invitees.is_empty() {
+        return Err("转发收件人不能为空".into());
+    }
+    let password = resolve_password(&account.email, password)?;
+    let event = db
+        .event_by_href(&account.email, &href)?
+        .ok_or_else(|| "本地找不到该日程，请先同步".to_string())?;
+    let organizer = organizer_address(&event);
+    let organizer = if organizer.is_empty() {
+        account.email.clone()
+    } else {
+        organizer
+    };
+    let ics = build_invite_ics(&event, &invitees, &organizer, "REQUEST");
+    let subject = format!("转发：{}", event.summary);
+    let body = message
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| format!("{} 转发了会议邀请。", account.email));
+    let email = build_invite_message(&account.email, &invitees, &subject, &body, &ics)?;
+    let transport = smtp_transport(&account, &password)?;
+    transport
+        .send(&email)
+        .map(|_| ())
+        .map_err(|e| format!("转发日程失败：{e}"))
 }
 
 /// iMIP `REPLY`：按 UID + 参会人邮箱更新本地 `PARTSTAT`。
@@ -1525,6 +1606,27 @@ fn mailbox_label(value: &str, params: &HashMap<String, String>) -> String {
         .unwrap_or_else(|| mailbox_email(value))
 }
 
+/// 取组织者邮箱：`CALDAV` 事件通常只留了 `CN`，邮箱要从原始 ICS 里补回来。
+fn organizer_address(event: &CalendarEvent) -> String {
+    if event.organizer.contains('@') {
+        return event.organizer.clone();
+    }
+    for line in unfold(&event.raw_ics) {
+        let Some((head, value)) = split_property(&line) else {
+            continue;
+        };
+        let (name, _) = split_params(head);
+        if name != "ORGANIZER" {
+            continue;
+        }
+        let email = mailbox_email(value);
+        if email.contains('@') {
+            return email;
+        }
+    }
+    event.organizer.clone()
+}
+
 fn parse_reply(ics: &str) -> Result<ParsedReply, String> {
     let mut events = parse_events(ics);
     let event = events
@@ -1598,7 +1700,7 @@ fn build_ics(event: &CalendarEvent, sequence: i64) -> String {
         lines.push(format!("RRULE:{}", event.rrule));
     }
     if !event.organizer.is_empty() {
-        lines.push(format!("ORGANIZER:mailto:{}", event.organizer));
+        lines.push(format!("ORGANIZER:mailto:{}", organizer_address(event)));
     }
     for attendee in &event.attendees {
         let mut params = vec![
@@ -1726,6 +1828,14 @@ END:VCALENDAR\r\n";
         let event = parse_master(ics).unwrap();
         assert_eq!(event.summary, "很长的主题");
         assert!(event.all_day);
+    }
+
+    #[test]
+    fn skips_system_calendar_collections() {
+        assert!(is_system_calendar("同步问题", "https://example.com/cas/default/"));
+        assert!(is_system_calendar("Conflicts", "https://example.com/cas/conflicts/"));
+        assert!(is_system_calendar("普通日历", "https://example.com/cas/syncissues/"));
+        assert!(!is_system_calendar("工作", "https://example.com/cas/work/"));
     }
 
     #[test]
@@ -1909,7 +2019,7 @@ END:VCALENDAR\r\n";
         db.upsert_event(account, &remote).unwrap();
         db.remove_imip_duplicate(account, &remote.uid, &remote.href).unwrap();
         let all = db
-            .events_between(account, remote.start_at - 1, remote.start_at + 1)
+            .events_between(account, remote.start_at - 1, remote.start_at + 1, None)
             .unwrap();
         assert_eq!(all.len(), 1);
         assert!(all[0].href.starts_with("https://"));

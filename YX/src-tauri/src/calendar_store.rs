@@ -129,12 +129,13 @@ impl CalendarDb {
         })
     }
 
-    /// 按时间窗取事件（与 `[start, end)` 有交集）。
+    /// 按时间窗取事件（与 `[start, end)` 有交集）；给了集合就只取该日历。
     pub fn events_between(
         &self,
         account: &str,
         start: i64,
         end: i64,
+        collection: Option<&str>,
     ) -> Result<Vec<CalendarEvent>, String> {
         let conn = self.conn.lock().map_err(|_| "日程库被锁住".to_string())?;
         let mut stmt = conn
@@ -145,11 +146,12 @@ impl CalendarDb {
                   WHERE account_id = ?1
                     AND start_at < ?3
                     AND (COALESCE(end_at, start_at) >= ?2 OR rrule <> '')
+                    AND (?4 IS NULL OR collection = ?4 OR collection = 'imip:')
                   ORDER BY start_at, summary",
             )
             .map_err(|e| format!("查询日程失败：{e}"))?;
         let rows = stmt
-            .query_map(params![account, start, end], row_to_event)
+            .query_map(params![account, start, end, collection], row_to_event)
             .map_err(|e| format!("查询日程失败：{e}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("读取日程失败：{e}"))
@@ -515,13 +517,34 @@ mod tests {
         let account = "me@example.com";
         db.upsert_event(account, &event("a.ics", 1_000)).unwrap();
         db.upsert_event(account, &event("b.ics", 10_000_000)).unwrap();
-        let got = db.events_between(account, 0, 2_000).unwrap();
+        let got = db.events_between(account, 0, 2_000, None).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].href, "a.ics");
         assert_eq!(got[0].attendees.len(), 1);
         // 同一 href 覆盖写，不产生第二条。
         db.upsert_event(account, &event("a.ics", 1_500)).unwrap();
         assert_eq!(db.count(account, "https://example.com/cas/default/").unwrap(), 2);
+    }
+
+    #[test]
+    fn collection_filter_keeps_selected_and_imip_copies() {
+        let db = CalendarDb::open_memory().unwrap();
+        let account = "me@example.com";
+        let default = "https://example.com/cas/default/";
+        db.upsert_event(account, &event("a.ics", 1_000)).unwrap();
+        let mut work = event("b.ics", 2_000);
+        work.collection = "https://example.com/cas/work/".into();
+        db.upsert_event(account, &work).unwrap();
+        let mut imip = event("imip:x", 3_000);
+        imip.collection = "imip:".into();
+        db.upsert_event(account, &imip).unwrap();
+
+        let got = db.events_between(account, 0, 10_000, Some(default)).unwrap();
+        let hrefs: Vec<&str> = got.iter().map(|item| item.href.as_str()).collect();
+        assert!(hrefs.contains(&"a.ics"));
+        // 邮件里临时导入的日程没有真实集合，不能因为选了日历就藏起来。
+        assert!(hrefs.contains(&"imip:x"));
+        assert!(!hrefs.contains(&"b.ics"));
     }
 
     #[test]
