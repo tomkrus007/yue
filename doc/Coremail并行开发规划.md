@@ -40,7 +40,7 @@ cd YX/src-tauri && cargo test --lib && cargo check
 | W0a 分叉前置（Stage 2） | 直接在 `stage1` 上提交 | 抽取 IMAP/SMTP 传输层 `mail_transport.rs` | 无 | **已完成**（2026-11-30），标记 `stage1-ready` |
 | W0b 并行前置（W2/W3） | `stage1-ready` 之后 | 路由/导航骨架、写信组件拆分、数据库分库与迁移登记、通知/搜索接口 | W0a | 路由与分库登记已完成；`MailComposer.vue` 拆分 2026-12-01 随 W3 起手完成；`notify`/`search` 接口留到 W4 |
 | W1 日程 | `feat/stage2-calendar` | CalDAV 增量、本地日程库、月/周视图、事件增删改 → iMIP 收发与 PARTSTAT | W0 | **已合并到 `stage1`**（2026-11-30），含 iMIP 入站、RRULE 常用子集与参会人补全 |
-| W2 通讯录 | `feat/stage3-contacts` | `sid` 生命周期、`oab:getDirectories` / `oab:searchEx`、组织树、写信补全 | W0（补全另需 OAB 服务先完成） | **已合并到 `stage1`**（2026-11-30），部门成员支持翻页；真机会话待人工登录后复验，见 `doc/Coremail-Stage3验收报告.md` |
+| W2 通讯录 | `feat/stage3-contacts` | `sid` 生命周期、`oab:getDirectories` / `oab:searchEx`、组织树、写信补全 | W0（补全另需 OAB 服务先完成） | **已合并到 `stage1`**（2026-11-30），部门成员支持翻页；真机会话已于 2026-12-01 人工复验通过，见 `doc/Coremail-Stage3验收报告.md` |
 | W3 邮件硬化 | `feat/stage4-mail-hard` | 分段取附件、服务端草稿 `APPEND`、连接池、离线发件队列 | W0 | 与 W1、W2 并行 |
 | W4 共享层收口 | `feat/stage4-shared` | 桌面通知中心、全局搜索、零信任 E2E、更新兼容 | W1 + W2 + W3 | **暂不开**，等前三线合并后再排 |
 

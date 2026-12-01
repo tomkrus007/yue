@@ -76,7 +76,7 @@
 - 写信补全：`oab:autoMatch`（单数 `attrId`）+ `components/RecipientField.vue`，键盘 ↑↓/Enter/Tab 选择、退格删标签、粘贴自动拆分；补全不可用时静默降级成普通输入框，不阻塞写信
 - 缓存：独立 `contacts.db`（`contacts_store.rs`，schema v1），组织树 7 天、部门成员 24 小时；会话过期不清缓存，树照常可看
 - 写邮件入口支持 `/mail?to=<邮箱>`（通讯录点「写邮件」即走这里），供后续日程邀请复用
-- 待实测：真机会话链路需人工登录一次复验，步骤与证据见 `doc/Coremail-Stage3验收报告.md`
+- 会话链路已于 2026-12-01 人工登录复验通过；冷启动仍需要点一次「登录」让内嵌窗口打开，见 `doc/Coremail-Stage3验收报告.md`
 
 ### 本地设置
 - 入口在左侧导航「更多 → 设置」，配置存本机 SQLite（`settings` 表），重启保留，退出登录不清除
