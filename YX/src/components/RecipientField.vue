@@ -18,6 +18,8 @@
       autocomplete="off"
       spellcheck="false"
       @input="onInput"
+      @compositionstart="onCompositionStart"
+      @compositionend="onCompositionEnd"
       @keydown="onKeydown"
       @blur="onBlur"
       @paste="onPaste"
@@ -88,6 +90,8 @@ const tokens = computed(() => {
 })
 
 let timer: ReturnType<typeof setTimeout> | null = null
+/** 中文/日文输入法正在合成：拼音阶段不触发联想，等 `compositionend` 再查一次。 */
+let composing = false
 
 function emitTokens(list: string[]) {
   emit('update:modelValue', list.join(', '))
@@ -138,7 +142,27 @@ function onPaste(event: ClipboardEvent) {
 }
 
 function onInput(event: Event) {
-  const value = (event.target as HTMLInputElement).value
+  // 输入法合成阶段（如拼音 zhang）的 input 事件只更新输入框，不查联想；
+  // Safari 在 `compositionend` 之前也可能补发 input，这里同样跳过。
+  if (composing || (event as InputEvent).isComposing) return
+  handleValue((event.target as HTMLInputElement).value)
+}
+
+function onCompositionStart() {
+  composing = true
+  if (timer) {
+    clearTimeout(timer)
+    timer = null
+  }
+}
+
+function onCompositionEnd(event: CompositionEvent) {
+  composing = false
+  // 提交汉字后浏览器可能不再补发 input（WebKit），这里主动按最终文本查一次。
+  handleValue((event.target as HTMLInputElement).value)
+}
+
+function handleValue(value: string) {
   const parts = value.split(COMMIT)
   if (parts.length > 1) {
     // 敲/粘了分隔符：前面的部分直接落成标签（含「多个地址一起粘」的情况）
@@ -152,18 +176,20 @@ function onInput(event: Event) {
   draft.value = value
   const text = value.trim()
   if (timer) clearTimeout(timer)
-  if (!text || offline.value) {
+  if (!text) {
     open.value = false
     suggestions.value = []
     return
   }
+  // 本地库始终要查：`offline` 只表示通讯录会话不可用，不代表本地库不能搜。
   timer = setTimeout(() => void query(text), 220)
 }
 
 async function query(keyword: string) {
+  if (composing) return
   // 本地库先来：不联网、覆盖全公司，登录与否都能用
   const local = await oabSearchLocal(keyword, { limit: props.limit }).catch(() => null)
-  if (draft.value.trim() !== keyword) return
+  if (composing || draft.value.trim() !== keyword) return
   if (local && local.length) {
     applySuggestions(local)
     return
@@ -174,7 +200,7 @@ async function query(keyword: string) {
   }
   try {
     const found = await oabAutoMatch(keyword, { limit: props.limit })
-    if (draft.value.trim() !== keyword) return
+    if (composing || draft.value.trim() !== keyword) return
     applySuggestions(found.map((item) => ({ ...item, deptDn: '', deptName: '' })))
   } catch {
     // 没登录通讯录 / 网络不通：静默退化成普通输入框

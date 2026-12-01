@@ -380,6 +380,8 @@ watch(
   display: flex; align-items: center; gap: 8px;
   padding: 7px 8px; border: 1px solid var(--border); border-radius: 8px;
 }
+/* 全局 input 带 width:100%，勾选框必须显式收回尺寸，否则会撑满整行把名称挤没 */
+input[type='checkbox'] { flex: 0 0 14px; width: 14px; height: 14px; margin: 0; padding: 0; }
 .enable { flex-shrink: 0; }
 .rule-body { flex: 1; min-width: 0; }
 .rule-name { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
