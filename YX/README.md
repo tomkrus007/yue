@@ -48,13 +48,13 @@
 - 未读聚合：按文件夹统计并在侧栏显示徽标；页面打开期间每 60 秒增量同步；正文工具栏可「标记已读 / 标记未读」，同时改服务端 `\Seen` 与本地缓存
 - 移动 / 删除：`mail_move` 优先 `UID MOVE`，服务端不支持时降级为 COPY + `\Deleted` + `UID EXPUNGE`；`mail_delete` 优先移入 `\Trash`（识别特殊用途或常见名称），没有回收站才原地删除；删除需 3 秒内点两次确认（macOS WebView 不支持原生 `confirm()`）
 - 全局未读角标：邮件未读与 IM 未读合并后写托盘标题与 Dock 角标（`stores/badges.ts`），侧栏邮件入口同步显示；不在邮件页时后台每 3 分钟对 INBOX 做一次小批量同步（`stores/mailUnread.ts`），仅合并角标、不弹单封通知
-- 草稿：`mail.db` 的 `mail_drafts` 表，写信时 1.5 秒防抖自动保存；侧栏可续写/删除，发送成功后自动清除（首期仅本地草稿，不 `APPEND` 到服务端 `Drafts`）
+- 草稿：`mail.db` 的 `mail_drafts` 表，写信时 1.5 秒防抖自动保存；侧栏可续写/删除，发送成功后自动清除。点「存草稿」会额外把草稿 `APPEND` 到服务端草稿箱（同一份用固定 `Message-ID` 覆盖，不会越推越多），列表里带 ☁ 标记；关窗只落本地
 - 附件：收信时解析附件元数据（随正文缓存，离线可见），点附件用系统保存对话框落盘；写信用文件选择器添加，Rust 直接读文件拼 MIME multipart（前端不读字节，也不走 WebView IPC）
 - 已知限制：取附件需要先拉整封原始邮件（上限 64 MB），大附件邮件会提示过大；暂未支持 IMAP 分段取 `BODY[part]`；Coremail 不广告 `MOVE`，移动/删除走 COPY 降级；同一会话 `EXPUNGE` 后 UID SEARCH 有可见性延迟，重连后确认
 - 回复带原文引用并写 `In-Reply-To` / `References`（最近 20 个），对方客户端能串会话；转发用 `Fwd:` 并附原邮件头，不带线程头；草稿保留线程头
 - 发信显式声明 `text/plain; charset=utf-8`（`lettre` 的 `builder.body()` 不带 `Content-Type`，会让中文正文在接收端乱码）
 - 会话折叠：同步时按 `References`/`In-Reply-To`/`Message-ID` 算会话根，并额外记录 Exchange `Thread-Index`（转发会继承）；前端把两类键并查集合并，转发也能并回原会话，两者都没有时退回按去前缀主题合并；列表刷新/翻页后按会话键回查本地 `mail.db`（`mail_thread`），把更早分页与「已发送」等其它文件夹里已缓存的同会话邮件并入同一组，条目标注来源文件夹
-- 待办（Stage 4 硬化）：邮件到达弹系统通知、连接池、服务端草稿 `APPEND`、IMAP 分段取附件、离线发件队列、附件拖拽/图片内联预览；Stage 1 已验收，详见 `doc/Coremail-Stage1验收报告.md`
+- 待办（Stage 4 硬化）：邮件到达弹系统通知、离线发件队列、附件拖拽/图片内联预览；连接池、IMAP 分段取附件、服务端草稿 `APPEND` 已完成，详见 `doc/Coremail并行开发规划.md` W3
 
 ### 日程（CalDAV / iMIP）
 - 账号与密码复用邮件：`mail.account` 的邮箱/服务器 + 系统钥匙串，不新增密码存储

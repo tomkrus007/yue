@@ -28,6 +28,7 @@
         <ul class="draft-list">
           <li v-for="draft in drafts" :key="draft.id" @click="openDraft(draft)">
             <span class="draft-subject">{{ draft.subject || '(无主题)' }}</span>
+            <span v-if="draft.serverUid" class="draft-cloud" title="已保存到服务器草稿箱">☁</span>
             <button class="draft-remove" title="删除草稿" @click.stop="removeDraft(draft.id)">✕</button>
           </li>
         </ul>
@@ -238,6 +239,8 @@ import {
   mailCachedPage,
   mailDelete,
   mailDraftDelete,
+  mailDraftDiscard,
+  mailDraftPush,
   mailDraftSave,
   mailDrafts,
   mailList,
@@ -980,7 +983,9 @@ async function persistDraft(): Promise<void> {
   const accountId = account.value.email
   if (!composeHasContent()) {
     if (compose.draftId) {
-      await mailDraftDelete(accountId, compose.draftId).catch(() => {})
+      const id = compose.draftId
+      if (account.value) await mailDraftDiscard(account.value, id).catch(() => {})
+      await mailDraftDelete(accountId, id).catch(() => {})
       compose.draftId = ''
     }
     return
@@ -1003,19 +1008,39 @@ async function persistDraft(): Promise<void> {
   }
 }
 
+/** 点「存草稿」才把本地草稿推到服务器邮箱（自动保存仍然只落本地）。 */
+async function pushDraftToServer(): Promise<void> {
+  const current = account.value
+  const id = compose.draftId
+  if (!current || !id) return
+  compose.savedHint = '草稿已保存到本地，正在同步到服务器…'
+  try {
+    const result = await mailDraftPush(current, id)
+    compose.savedHint = `草稿已保存并同步到「${result.mailbox}」`
+    await refreshDrafts()
+  } catch (e) {
+    compose.savedHint = `草稿已保存到本地；同步到服务器失败：${messageOf(e)}`
+  }
+}
+
 async function saveDraftNow() {
   if (draftTimer) clearTimeout(draftTimer)
   draftTimer = undefined
   await persistDraft()
+  await pushDraftToServer()
 }
 
 async function closeCompose() {
-  await saveDraftNow()
+  // 关窗只落本地：推服务端是「存草稿」按钮的显式动作。
+  if (draftTimer) clearTimeout(draftTimer)
+  draftTimer = undefined
+  await persistDraft()
   compose.open = false
 }
 
 async function removeDraft(id: string) {
   if (!account.value) return
+  await mailDraftDiscard(account.value, id).catch(() => {})
   await mailDraftDelete(account.value.email, id).catch(() => {})
   if (compose.draftId === id) compose.draftId = ''
   await refreshDrafts()
@@ -1040,6 +1065,7 @@ async function submitSend() {
   busy.value = true
   clearTips()
   const draftId = compose.draftId
+  const current = account.value
   try {
     await mailSend({
       account: account.value,
@@ -1051,7 +1077,10 @@ async function submitSend() {
       inReplyTo: compose.inReplyTo || undefined,
       references: [...compose.references],
     })
-    if (draftId) await mailDraftDelete(account.value.email, draftId).catch(() => {})
+    if (draftId) {
+      await mailDraftDiscard(current, draftId).catch(() => {})
+      await mailDraftDelete(current.email, draftId).catch(() => {})
+    }
     compose.open = false
     compose.draftId = ''
     await refreshDrafts()
@@ -1202,6 +1231,7 @@ onUnmounted(() => {
 }
 .draft-list li:hover { background: var(--hover); }
 .draft-subject { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.draft-cloud { flex-shrink: 0; font-size: 11px; color: var(--text-muted); }
 .draft-remove {
   width: 16px; height: 16px; border-radius: 4px; flex-shrink: 0;
   font-size: 10px; color: var(--text-muted);

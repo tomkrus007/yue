@@ -28,7 +28,7 @@
         </ul>
       </div>
       <p class="hint">
-        {{ savedHint || '草稿自动保存在本地，发送成功后自动清除' }}
+        {{ savedHint || '草稿自动保存在本地；点「存草稿」会同时同步到服务器邮箱' }}
       </p>
       <div class="actions">
         <button type="button" class="ghost" @click="emit('close')">取消</button>

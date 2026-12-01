@@ -48,6 +48,9 @@ pub struct MailDraft {
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
     pub updated_at: i64,
+    /// 显式「保存到服务器」后记下的服务端位置；没推过就是 `None`。
+    pub server_uid: Option<u32>,
+    pub server_mailbox: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -513,7 +516,8 @@ impl MailDb {
         let conn = self.conn()?;
         let mut statement = conn
             .prepare(
-                "SELECT id, to_addr, cc_addr, subject, body, attachments, in_reply_to, refs, updated_at
+                "SELECT id, to_addr, cc_addr, subject, body, attachments, in_reply_to, refs, updated_at,
+                        server_uid, server_mailbox
                  FROM mail_drafts WHERE account_id = ?1
                  ORDER BY updated_at DESC",
             )
@@ -532,11 +536,20 @@ impl MailDb {
                     in_reply_to: row.get(6)?,
                     references: serde_json::from_str(&refs).unwrap_or_default(),
                     updated_at: row.get(8)?,
+                    server_uid: row.get(9)?,
+                    server_mailbox: row.get(10)?,
                 })
             })
             .map_err(|e| format!("读取草稿失败：{e}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("读取草稿失败：{e}"))
+    }
+
+    pub fn draft(&self, account_id: &str, id: &str) -> Result<Option<MailDraft>, String> {
+        Ok(self
+            .drafts(account_id)?
+            .into_iter()
+            .find(|draft| draft.id == id))
     }
 
     /// 有 `id` 就更新，没有就按时间戳生成新 id。返回草稿 id。
@@ -583,6 +596,35 @@ impl MailDb {
         )
         .map(|_| ())
         .map_err(|e| format!("删除草稿失败：{e}"))
+    }
+
+    /// 记下草稿在服务端的位置（显式推送成功后调用）。
+    pub fn set_draft_server(
+        &self,
+        account_id: &str,
+        id: &str,
+        mailbox: &str,
+        uid: u32,
+    ) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE mail_drafts SET server_uid = ?3, server_mailbox = ?4
+               WHERE account_id = ?1 AND id = ?2",
+            params![account_id, id, uid, mailbox],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("记录草稿服务端位置失败：{e}"))
+    }
+
+    pub fn clear_draft_server(&self, account_id: &str, id: &str) -> Result<(), String> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE mail_drafts SET server_uid = NULL, server_mailbox = NULL
+               WHERE account_id = ?1 AND id = ?2",
+            params![account_id, id],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("清除草稿服务端位置失败：{e}"))
     }
 }
 
@@ -754,7 +796,31 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("迁移日程邮件字段失败：{e}"))?;
     }
+    if version < 9 {
+        // 服务端草稿：显式「保存到服务器」后记下 IMAP 位置，便于下次替换同一封。
+        // 最小测试库只有 mail_messages，没有草稿表，跳过即可。
+        if table_exists(conn, "mail_drafts")? {
+            add_column_if_missing(conn, "mail_drafts", "server_uid", "INTEGER")?;
+            add_column_if_missing(conn, "mail_drafts", "server_mailbox", "TEXT")?;
+        }
+        conn.execute_batch(
+            "BEGIN;
+             PRAGMA user_version = 9;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移草稿服务端位置失败：{e}"))?;
+    }
     Ok(())
+}
+
+fn table_exists(conn: &Connection, table: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count > 0)
+    .map_err(|e| format!("检查表 {table} 失败：{e}"))
 }
 
 /// SQLite 没有 `ADD COLUMN IF NOT EXISTS`，按实际列名补，
@@ -1006,6 +1072,52 @@ mod tests {
 
         db.delete_draft("me", &first).unwrap();
         assert!(db.drafts("me").unwrap().is_empty());
+    }
+
+    #[test]
+    fn draft_remembers_server_position() {
+        let db = MailDb::in_memory().unwrap();
+        let id = db
+            .save_draft(
+                "me",
+                &DraftInput {
+                    id: None,
+                    to: "a@b.c".into(),
+                    cc: String::new(),
+                    subject: "hi".into(),
+                    body: "body".into(),
+                    attachments: vec![],
+                    in_reply_to: None,
+                    references: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(db.draft("me", &id).unwrap().unwrap().server_uid, None);
+
+        db.set_draft_server("me", &id, "Drafts", 42).unwrap();
+        let draft = db.draft("me", &id).unwrap().unwrap();
+        assert_eq!(draft.server_uid, Some(42));
+        assert_eq!(draft.server_mailbox.as_deref(), Some("Drafts"));
+
+        // 改内容不能把服务端位置冲掉，否则下次推送就找不到旧副本了。
+        db.save_draft(
+            "me",
+            &DraftInput {
+                id: Some(id.clone()),
+                to: "a@b.c".into(),
+                cc: String::new(),
+                subject: "hi2".into(),
+                body: "body2".into(),
+                attachments: vec![],
+                in_reply_to: None,
+                references: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(db.draft("me", &id).unwrap().unwrap().server_uid, Some(42));
+
+        db.clear_draft_server("me", &id).unwrap();
+        assert_eq!(db.draft("me", &id).unwrap().unwrap().server_uid, None);
     }
 
     #[test]

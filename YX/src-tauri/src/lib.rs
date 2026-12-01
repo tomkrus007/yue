@@ -327,6 +327,8 @@ pub fn run() {
             mail_store::mail_drafts,
             mail_store::mail_draft_save,
             mail_store::mail_draft_delete,
+            mail::mail_draft_push,
+            mail::mail_draft_discard,
             mail::mail_send,
             calendar::calendar_verify,
             calendar::calendar_sync,

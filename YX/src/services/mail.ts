@@ -108,6 +108,9 @@ export interface MailDraft {
   inReplyTo: string | null
   references: string[]
   updatedAt: number
+  /** 显式「保存到服务器」后记下的服务端位置；没推过就是 null。 */
+  serverUid: number | null
+  serverMailbox: string | null
 }
 
 const ACCOUNT_KEY = 'mail.account'
@@ -298,6 +301,19 @@ export function mailDraftSave(
 
 export function mailDraftDelete(accountId: string, id: string): Promise<void> {
   return call('删除草稿', 'mail_draft_delete', { accountId, id })
+}
+
+/** 显式「保存到服务器」：推到 IMAP 草稿箱，重复推送替换同一封。 */
+export function mailDraftPush(
+  account: MailAccount,
+  id: string,
+): Promise<{ mailbox: string; uid: number }> {
+  return call('同步草稿到服务器', 'mail_draft_push', { account, id, password: null })
+}
+
+/** 删掉草稿的服务端副本；没推过会直接返回，不会为了它特意连 IMAP。 */
+export function mailDraftDiscard(account: MailAccount, id: string): Promise<void> {
+  return call('清理服务端草稿', 'mail_draft_discard', { account, id, password: null })
 }
 
 export function mailSend(input: {

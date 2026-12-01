@@ -291,3 +291,17 @@
 - 分段取到的是**未解码**的传输编码字节，必须按 `BODYSTRUCTURE` 里的 `transfer_encoding`
   自己解（base64 / quoted-printable）；忘了解就会存出一个带换行的 base64 文本文件。
 
+## 服务端草稿 APPEND
+
+- IMAP 没有「替换」：改草稿只能先删旧副本再 `APPEND`。别存 UID 就完事——一旦本地映射丢了
+  就会在草稿箱堆多份。做法是给草稿一个**由本地 id 推导的固定 `Message-ID`**，每次推送先
+  `UID SEARCH HEADER Message-ID` 把旧的删掉，映射只当加速用。
+- `lettre` 的 `Message::builder()` 不设 `Message-ID` 时会自动生成一个，所以推草稿必须在
+  builder 阶段 `message_id(Some(...))` 覆盖；拼好的 `Message` 不能再改头。
+- `APPEND` 要带 `\Draft` 标志，否则 Coremail 网页端不会把它当草稿。`\Seen` 一起给上，
+  免得草稿箱冒出未读数。
+- 删旧副本只用 `UID EXPUNGE`，**不要**退回整文件夹 `EXPUNGE`：别的客户端可能已经给
+  其它邮件打了 `\Deleted`，全量清理会连它们一起删掉。服务器不支持就留着标记。
+- `imap` crate 的 `append` 不返回 `APPENDUID`，UID 只能 `APPEND` 后自己 `SEARCH` 回来；
+  搜不到（服务器不认 `SEARCH HEADER`）时返回 0、不写映射，功能不受影响。
+

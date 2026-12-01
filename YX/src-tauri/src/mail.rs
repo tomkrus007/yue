@@ -1197,14 +1197,197 @@ pub async fn mail_send(request: SendRequest) -> Result<(), String> {
     .map_err(|e| format!("发送邮件失败：{e}"))?
 }
 
+/// 推草稿到服务端的结果。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftSync {
+    /// 草稿实际写进了哪个文件夹（不同服务器上草稿箱的名字不一样）。
+    pub mailbox: String,
+    /// `APPEND` 之后的 UID；服务器不支持 `SEARCH HEADER` 时为 0。
+    pub uid: u32,
+}
+
+/// 草稿的 `Message-ID` 由本地草稿 id 推导。
+///
+/// 这样重复推送时能靠 `SEARCH HEADER Message-ID` 找回上一次的副本删掉，
+/// 即使本地映射（`server_uid`）丢了，草稿箱里也不会堆出好几份。
+fn draft_message_id(account_email: &str, id: &str) -> String {
+    let local = account_email.split('@').next().unwrap_or("draft");
+    format!("<{local}.{id}@draft.yx>")
+}
+
+fn split_addresses(value: &str) -> Vec<String> {
+    value
+        .split([',', ';', '，', '；'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// 找草稿箱：优先 `\Drafts` 特殊用途，再按常见名字兜底。
+fn drafts_mailbox(session: &mut ImapSession) -> Option<String> {
+    let names = session.list(None, Some("*")).ok()?;
+    let by_attribute = names
+        .iter()
+        .find(|name| attributes(name).iter().any(|attr| attr.contains("Drafts")))
+        .map(|name| name.name().to_string());
+    by_attribute.or_else(|| {
+        names
+            .iter()
+            .find(|name| {
+                let lower = name.name().to_lowercase();
+                ["drafts", "草稿箱", "草稿"]
+                    .iter()
+                    .any(|want| lower.contains(want))
+            })
+            .map(|name| name.name().to_string())
+    })
+}
+
+fn search_by_message_id(session: &mut ImapSession, message_id: &str) -> Vec<u32> {
+    session
+        .uid_search(format!("HEADER Message-ID \"{message_id}\""))
+        .map(|found| found.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// `UID STORE +FLAGS (\Deleted)` 后只清理这一封。
+///
+/// 不用整文件夹 `EXPUNGE`：别的客户端可能已经给其它邮件打了 `\Deleted`，
+/// 全量清理会把它们一起删掉。`UID EXPUNGE` 不支持时留着标记即可。
+fn remove_uid(session: &mut ImapSession, uid: u32) -> Result<(), String> {
+    session
+        .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
+        .map_err(|e| format!("标记草稿删除失败：{e}"))?;
+    session.uid_expunge(uid.to_string()).ok();
+    Ok(())
+}
+
+/// 把本地草稿推到服务端草稿箱（只有显式「保存到服务器」才会调用）。
+///
+/// 同一份草稿重复推送会用固定 `Message-ID` 覆盖旧副本，不会越推越多。
+#[tauri::command]
+pub async fn mail_draft_push(
+    db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
+    account: MailAccount,
+    password: Option<String>,
+    id: String,
+) -> Result<DraftSync, String> {
+    let db = db.inner().clone();
+    let pool = pool.inner().clone();
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        let draft = db
+            .draft(&account.email, &id)?
+            .ok_or_else(|| "草稿不存在".to_string())?;
+        let request = SendRequest {
+            account: account.clone(),
+            password: None,
+            to: split_addresses(&draft.to),
+            cc: split_addresses(&draft.cc),
+            subject: draft.subject.clone(),
+            body: draft.body.clone(),
+            in_reply_to: draft.in_reply_to.clone(),
+            references: draft.references.clone(),
+            attachments: draft.attachments.clone(),
+        };
+        let message_id = draft_message_id(&account.email, &draft.id);
+        let raw = build_message_with_id(&request, Some(message_id.clone()))?.formatted();
+
+        let mut session = pool.session(&account, &password)?;
+        let mailbox = drafts_mailbox(&mut session).ok_or_else(|| "找不到草稿箱文件夹".to_string())?;
+        session
+            .select(&mailbox)
+            .map_err(|e| format!("打开草稿箱失败：{e}"))?;
+
+        // 先清掉上一次推的同一份草稿（映射里的 UID + 兜底按 Message-ID 找）。
+        if let Some(uid) = draft.server_uid {
+            remove_uid(&mut session, uid).ok();
+        }
+        for uid in search_by_message_id(&mut session, &message_id) {
+            remove_uid(&mut session, uid).ok();
+        }
+
+        session
+            .append_with_flags(
+                &mailbox,
+                raw.as_slice(),
+                &[imap::types::Flag::Draft, imap::types::Flag::Seen],
+            )
+            .map_err(|e| format!("写入草稿箱失败：{e}"))?;
+
+        let uid = search_by_message_id(&mut session, &message_id)
+            .into_iter()
+            .next()
+            .unwrap_or(0);
+        if uid > 0 {
+            db.set_draft_server(&account.email, &draft.id, &mailbox, uid)?;
+        } else {
+            // 服务器不认 `SEARCH HEADER` 也能用，只是下次推送要靠 Message-ID 去重。
+            db.clear_draft_server(&account.email, &draft.id)?;
+        }
+        Ok(DraftSync { mailbox, uid })
+    })
+    .await
+    .map_err(|e| format!("同步草稿失败：{e}"))?
+}
+
+/// 删掉草稿的服务端副本（本地删除、发送成功后调用）。
+/// 没推过就直接返回，不为此特意连一次 IMAP。
+#[tauri::command]
+pub async fn mail_draft_discard(
+    db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
+    account: MailAccount,
+    password: Option<String>,
+    id: String,
+) -> Result<(), String> {
+    let db = db.inner().clone();
+    let pool = pool.inner().clone();
+    let pushed = db
+        .draft(&account.email, &id)?
+        .is_some_and(|draft| draft.server_uid.is_some());
+    if !pushed {
+        return Ok(());
+    }
+    let password = resolve_password(&account.email, password)?;
+    spawn_blocking(move || {
+        let message_id = draft_message_id(&account.email, &id);
+        let mut session = pool.session(&account, &password)?;
+        if let Some(mailbox) = drafts_mailbox(&mut session) {
+            if session.select(&mailbox).is_ok() {
+                for uid in search_by_message_id(&mut session, &message_id) {
+                    remove_uid(&mut session, uid).ok();
+                }
+            }
+        }
+        db.clear_draft_server(&account.email, &id)
+    })
+    .await
+    .map_err(|e| format!("清理服务端草稿失败：{e}"))?
+}
+
 /// 组装完整邮件（头 + 正文 + 附件），与 SMTP 连接解耦，便于单测会话头。
 fn build_message(request: &SendRequest) -> Result<Message, String> {
+    build_message_with_id(request, None)
+}
+
+/// `message_id` 只有推草稿时用：固定 id 才能在重复推送时找回旧副本替换。
+fn build_message_with_id(
+    request: &SendRequest,
+    message_id: Option<String>,
+) -> Result<Message, String> {
     let from: Mailbox = request
         .account
         .email
         .parse()
         .map_err(|e| format!("发件地址无效：{e}"))?;
     let mut builder = Message::builder().from(from).subject(&request.subject);
+    if let Some(message_id) = message_id {
+        builder = builder.message_id(Some(message_id));
+    }
     for address in &request.to {
         builder = builder.to(address
             .parse::<Mailbox>()
@@ -1781,5 +1964,55 @@ BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u2\r\nDTSTART:20260105T
     fn decodes_encoded_word_file_name() {
         assert_eq!(decode_param("=?UTF-8?B?5Lit5paH?="), "中文");
         assert_eq!(decode_param("plain.pdf"), "plain.pdf");
+    }
+
+    #[test]
+    fn draft_message_id_is_stable_per_account_and_draft() {
+        let first = draft_message_id("peng.zhiqiang@yuexiu-finance.com", "d1723");
+        assert_eq!(first, "<peng.zhiqiang.d1723@draft.yx>");
+        // 同一账号同一草稿必须稳定，否则重复推送会留下多份。
+        assert_eq!(
+            first,
+            draft_message_id("peng.zhiqiang@yuexiu-finance.com", "d1723")
+        );
+        assert_ne!(first, draft_message_id("other@yuexiu-finance.com", "d1723"));
+    }
+
+    #[test]
+    fn splits_draft_addresses_on_all_separators() {
+        assert_eq!(
+            split_addresses(" a@b.c, d@e.f；g@h.i ;; "),
+            vec!["a@b.c", "d@e.f", "g@h.i"]
+        );
+        assert!(split_addresses("   ").is_empty());
+    }
+
+    #[test]
+    fn draft_message_carries_fixed_message_id() {
+        let request = SendRequest {
+            account: MailAccount {
+                email: "me@example.com".into(),
+                username: "me@example.com".into(),
+                host: "mail.example.com".into(),
+                imap_port: 993,
+                smtp_port: 465,
+            },
+            password: None,
+            to: vec!["you@example.com".into()],
+            cc: vec![],
+            subject: "草稿".into(),
+            body: "body".into(),
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+        };
+        let message_id = draft_message_id("me@example.com", "d1");
+        let raw = String::from_utf8(
+            build_message_with_id(&request, Some(message_id.clone()))
+                .unwrap()
+                .formatted(),
+        )
+        .unwrap();
+        assert!(raw.contains(&format!("Message-ID: {message_id}")), "{raw}");
     }
 }
