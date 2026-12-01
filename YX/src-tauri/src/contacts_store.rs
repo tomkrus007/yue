@@ -21,7 +21,7 @@ use tauri::{AppHandle, Manager};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirNode {
-    /// 服务端用的全路径 dn，`listEx` / `searchEx` 都拿它当入参。
+    /// 组织树全路径（本地主键 / 面包屑）；发给 `listEx` 前要用 `oab::remote_dn` 折算。
     pub dn: String,
     /// 父节点 dn，根节点为空串（前端按它组树）。
     pub parent_dn: String,
@@ -47,9 +47,29 @@ pub struct Member {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeSnapshot {
+    /// 实际读到的是哪个账号的缓存（请求的账号没数据时会回退到最近同步的账号）。
+    pub account: String,
     pub nodes: Vec<DirNode>,
-    /// 上次同步时间（Unix 秒）；0 表示从未同步。
+    /// 组织树上次同步时间（Unix 秒）；0 表示从未同步。
     pub synced_at: i64,
+    /// 全量成员上次同步时间（Unix 秒）；0 表示还没做过全量同步。
+    pub members_synced_at: i64,
+    /// 本地库里的成员总数。
+    pub member_total: u32,
+}
+
+/// 本地搜索命中：成员 + 所在部门（写信/日程补全、通讯录搜索都用它）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberHit {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub email: String,
+    /// 直属部门 dn（组织树的完整路径）。
+    pub dept_dn: String,
+    /// 直属部门名；组织树里查不到时为空串。
+    pub dept_name: String,
 }
 
 /// 一个部门的成员读取结果。
@@ -162,18 +182,35 @@ impl ContactsDb {
         Ok(())
     }
 
+    /// 最近同步过的账号（所有账号都没数据时返回空串）。
+    ///
+    /// 写信补全、日程参会人拿不到通讯录会话，不知道当前是哪个账号，靠它回退。
+    pub fn latest_account(&self) -> Result<String, String> {
+        let conn = self.conn()?;
+        conn.query_row(
+            "SELECT account_id FROM oab_meta
+              ORDER BY MAX(members_synced_at, tree_synced_at) DESC LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .map(|value| value.unwrap_or_default())
+        .map_err(|e| format!("读取通讯录账号失败：{e}"))
+    }
+
     /// 读缓存的组织树（按写入顺序，父节点一定在前）。
     pub fn tree(&self, account_id: &str) -> Result<TreeSnapshot, String> {
         let conn = self.conn()?;
-        let synced_at: i64 = conn
+        let (synced_at, members_synced_at, member_total): (i64, i64, i64) = conn
             .query_row(
-                "SELECT tree_synced_at FROM oab_meta WHERE account_id = ?1",
+                "SELECT tree_synced_at, members_synced_at, member_total
+                   FROM oab_meta WHERE account_id = ?1",
                 params![account_id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()
             .map_err(|e| format!("读取组织树同步时间失败：{e}"))?
-            .unwrap_or(0);
+            .unwrap_or((0, 0, 0));
         let mut stmt = conn
             .prepare(
                 "SELECT dn, parent_dn, name, child_count, email
@@ -193,7 +230,13 @@ impl ContactsDb {
             .map_err(|e| format!("读取组织树失败：{e}"))?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("读取组织树失败：{e}"))?;
-        Ok(TreeSnapshot { nodes, synced_at })
+        Ok(TreeSnapshot {
+            account: account_id.to_string(),
+            nodes,
+            synced_at,
+            members_synced_at,
+            member_total: member_total.max(0) as u32,
+        })
     }
 
     /// 写某个部门的成员列表（整体替换，避免分页残留）。
@@ -289,6 +332,140 @@ impl ContactsDb {
         }))
     }
 
+    /// 全量成员同步收尾：删掉组织树里已经没有的部门成员，重算总数，必要时记同步时间。
+    ///
+    /// 单个部门在同步过程中就会 `put_members` 落盘，所以中途取消也能留下已拿到的部分；
+    /// 只有真正跑完（`synced_at = Some(..)`）才更新「上次全量同步」。
+    pub fn finalize_members(
+        &self,
+        account_id: &str,
+        synced_at: Option<i64>,
+    ) -> Result<(u32, i64), String> {
+        let mut conn = self.conn()?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开始成员收尾事务失败：{e}"))?;
+        tx.execute(
+            "DELETE FROM oab_member
+              WHERE account_id = ?1
+                AND dn NOT IN (SELECT dn FROM oab_directory WHERE account_id = ?1)",
+            params![account_id],
+        )
+        .map_err(|e| format!("清理过期部门成员失败：{e}"))?;
+        tx.execute(
+            "DELETE FROM oab_member_meta
+              WHERE account_id = ?1
+                AND dn NOT IN (SELECT dn FROM oab_directory WHERE account_id = ?1)",
+            params![account_id],
+        )
+        .map_err(|e| format!("清理过期部门成员时间失败：{e}"))?;
+        let total: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM oab_member WHERE account_id = ?1",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("统计成员数失败：{e}"))?;
+        if let Some(stamp) = synced_at {
+            tx.execute(
+                "INSERT INTO oab_meta (account_id, tree_synced_at, tree_nodes, members_synced_at, member_total)
+                 VALUES (?1, 0, 0, ?2, ?3)
+                 ON CONFLICT(account_id) DO UPDATE SET
+                   members_synced_at = excluded.members_synced_at,
+                   member_total      = excluded.member_total",
+                params![account_id, stamp, total],
+            )
+            .map_err(|e| format!("记录成员同步时间失败：{e}"))?;
+        } else {
+            tx.execute(
+                "UPDATE oab_meta SET member_total = ?2 WHERE account_id = ?1",
+                params![account_id, total],
+            )
+            .map_err(|e| format!("更新成员总数失败：{e}"))?;
+        }
+        let stamp: i64 = tx
+            .query_row(
+                "SELECT members_synced_at FROM oab_meta WHERE account_id = ?1",
+                params![account_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("读取成员同步时间失败：{e}"))?
+            .unwrap_or(0);
+        tx.commit()
+            .map_err(|e| format!("提交成员收尾失败：{e}"))?;
+        Ok((total.max(0) as u32, stamp))
+    }
+
+    /// 本地搜索（姓名 / 邮箱 / 账号，子串匹配）。
+    ///
+    /// `account_id` 为空时用「最近同步过成员的那个账号」：写信补全、日程参会人这些
+    /// 调用点拿不到通讯录会话，不该逼它们先算账号。
+    pub fn search_members(
+        &self,
+        account_id: Option<&str>,
+        keyword: &str,
+        limit: u32,
+    ) -> Result<Vec<MemberHit>, String> {
+        let keyword = keyword.trim();
+        if keyword.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        let account = match account_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => id.to_ascii_lowercase(),
+            None => conn
+                .query_row(
+                    "SELECT account_id FROM oab_meta
+                      ORDER BY MAX(members_synced_at, tree_synced_at) DESC LIMIT 1",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| format!("读取通讯录账号失败：{e}"))?
+                .unwrap_or_default(),
+        };        if account.is_empty() {
+            return Ok(Vec::new());
+        }
+        let contains = format!("%{}%", escape_like(keyword));
+        let prefix = format!("{}%", escape_like(keyword));
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.member_id, m.kind, m.name, m.email, m.dn, COALESCE(d.name, '')
+                   FROM oab_member m
+                   LEFT JOIN oab_directory d
+                     ON d.account_id = m.account_id AND d.dn = m.dn
+                  WHERE m.account_id = ?1
+                    AND (m.name LIKE ?2 ESCAPE '\\'
+                      OR m.email LIKE ?2 ESCAPE '\\'
+                      OR m.member_id LIKE ?2 ESCAPE '\\')
+                  ORDER BY
+                    CASE WHEN m.name LIKE ?3 ESCAPE '\\'
+                           OR m.email LIKE ?3 ESCAPE '\\' THEN 0 ELSE 1 END,
+                    m.name ASC, m.email ASC
+                  LIMIT ?4",
+            )
+            .map_err(|e| format!("准备本地搜索失败：{e}"))?;
+        let hits = stmt
+            .query_map(
+                params![account, contains, prefix, limit.max(1) as i64],
+                |row| {
+                    Ok(MemberHit {
+                        id: row.get(0)?,
+                        kind: row.get(1)?,
+                        name: row.get(2)?,
+                        email: row.get(3)?,
+                        dept_dn: row.get(4)?,
+                        dept_name: row.get(5)?,
+                    })
+                },
+            )
+            .map_err(|e| format!("本地搜索失败：{e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("本地搜索失败：{e}"))?;
+        Ok(hits)
+    }
+
     /// 退出通讯录会话时清掉本人缓存（组织树是公司公开信息，但缓存跟着账号走更安全）。
     pub fn clear(&self, account_id: &str) -> Result<(), String> {
         let conn = self.conn()?;
@@ -305,6 +482,18 @@ impl ContactsDb {
             .map_err(|e| format!("清理组织树时间失败：{e}"))?;
         Ok(())
     }
+}
+
+/// `LIKE` 的通配符转义（`ESCAPE '\'`）。
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    for ch in input.chars() {
+        if ch == '\\' || ch == '%' || ch == '_' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn migrate(conn: &Connection) -> Result<(), String> {
@@ -353,6 +542,23 @@ fn migrate(conn: &Connection) -> Result<(), String> {
              COMMIT;",
         )
         .map_err(|e| format!("迁移通讯录库失败：{e}"))?;
+    }
+    let version: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| format!("读取通讯录库版本失败：{e}"))?;
+    if version < 2 {
+        // v2：全量成员同步（整库可搜索）。`oab_meta` 记「上次全量同步 / 本地总人数」，
+        // 搜索按姓名、邮箱走索引。
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE oab_meta ADD COLUMN members_synced_at INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE oab_meta ADD COLUMN member_total      INTEGER NOT NULL DEFAULT 0;
+             CREATE INDEX IF NOT EXISTS oab_member_search
+               ON oab_member(account_id, name, email);
+             PRAGMA user_version = 2;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移通讯录库到 v2 失败：{e}"))?;
     }
     Ok(())
 }
@@ -455,6 +661,135 @@ mod tests {
         assert_eq!(db.tree("a@x").unwrap().synced_at, 0);
         assert!(db.members("a@x", "a").unwrap().is_none());
         assert_eq!(db.tree("b@x").unwrap().nodes.len(), 1);
+    }
+
+    #[test]
+    fn finalize_prunes_stale_departments_and_counts() {
+        let db = ContactsDb::in_memory().unwrap();
+        db.replace_tree("me@x", &[node("a", "", "甲"), node("a/1", "a", "子")], 10)
+            .unwrap();
+        db.put_members("me@x", "a/1", &[member("u1", "张三")], 1, 10)
+            .unwrap();
+        // 组织树里已经没有的部门：同步末尾应当被清掉
+        db.put_members("me@x", "a/9", &[member("u2", "李四")], 1, 10)
+            .unwrap();
+        let (total, stamp) = db.finalize_members("me@x", Some(20)).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(stamp, 20);
+        assert!(db.members("me@x", "a/9").unwrap().is_none());
+        let snapshot = db.tree("me@x").unwrap();
+        assert_eq!(snapshot.members_synced_at, 20);
+        assert_eq!(snapshot.member_total, 1);
+    }
+
+    #[test]
+    fn finalize_without_stamp_keeps_previous_sync_time() {
+        let db = ContactsDb::in_memory().unwrap();
+        db.replace_tree("me@x", &[node("a", "", "甲")], 1).unwrap();
+        db.finalize_members("me@x", Some(30)).unwrap();
+        let (total, stamp) = db.finalize_members("me@x", None).unwrap();
+        assert_eq!(total, 0);
+        assert_eq!(stamp, 30);
+    }
+
+    #[test]
+    fn search_matches_name_email_and_member_id() {
+        let db = ContactsDb::in_memory().unwrap();
+        db.replace_tree("me@x", &[node("a/1", "a", "信息技术部")], 1)
+            .unwrap();
+        db.put_members(
+            "me@x",
+            "a/1",
+            &[
+                member("peng.zhiqiang", "彭志强"),
+                member("li.si", "李四"),
+            ],
+            2,
+            1,
+        )
+        .unwrap();
+        let by_name = db.search_members(Some("me@x"), "彭", 10).unwrap();
+        assert_eq!(by_name.len(), 1);
+        assert_eq!(by_name[0].email, "peng.zhiqiang@yuexiu-finance.com");
+        assert_eq!(by_name[0].dept_name, "信息技术部");
+        assert_eq!(by_name[0].dept_dn, "a/1");
+        // 邮箱不分大小写；账号也能搜
+        assert_eq!(db.search_members(Some("me@x"), "PENG.ZHI", 10).unwrap().len(), 1);
+        assert_eq!(db.search_members(Some("me@x"), "li.si", 10).unwrap().len(), 1);
+        // 前缀命中排在子串命中之前
+        let hits = db.search_members(Some("me@x"), "li", 10).unwrap();
+        assert_eq!(hits[0].name, "李四");
+        assert!(db.search_members(Some("me@x"), "王", 10).unwrap().is_empty());
+        assert!(db.search_members(Some("me@x"), "", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_without_account_uses_latest_synced() {
+        let db = ContactsDb::in_memory().unwrap();
+        for (account, stamp) in [("old@x", 10), ("new@x", 20)] {
+            db.replace_tree(account, &[node("a/1", "a", "部门")], stamp)
+                .unwrap();
+            db.put_members(account, "a/1", &[member("u1", "张三")], 1, stamp)
+                .unwrap();
+        }
+        let hits = db.search_members(None, "张三", 10).unwrap();
+        assert_eq!(hits.len(), 1, "只该命中最近同步的账号，不该两个账号各一条");
+        let hits = db.search_members(Some("old@x"), "张三", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(db.search_members(None, "%", 10).unwrap().is_empty(), "通配符要转义");
+    }
+
+    #[test]
+    fn migrate_upgrades_v1_database_in_place() {
+        let dir = std::env::temp_dir().join(format!("yx-contacts-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("contacts.db");
+        {
+            // 手搓一个 v1 库（只建迁移会用到的表与列）
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE oab_meta (
+                   account_id TEXT NOT NULL PRIMARY KEY,
+                   tree_synced_at INTEGER NOT NULL,
+                   tree_nodes INTEGER NOT NULL);
+                 CREATE TABLE oab_member (
+                   account_id TEXT NOT NULL,
+                   dn TEXT NOT NULL,
+                   member_id TEXT NOT NULL,
+                   kind TEXT NOT NULL,
+                   name TEXT NOT NULL,
+                   email TEXT NOT NULL,
+                   seq INTEGER NOT NULL,
+                   PRIMARY KEY (account_id, dn, member_id));
+                 CREATE TABLE oab_directory (
+                   account_id TEXT NOT NULL,
+                   dn TEXT NOT NULL,
+                   parent_dn TEXT NOT NULL,
+                   name TEXT NOT NULL,
+                   child_count INTEGER NOT NULL DEFAULT 0,
+                   email TEXT,
+                   seq INTEGER NOT NULL,
+                   PRIMARY KEY (account_id, dn));
+                 CREATE TABLE oab_member_meta (
+                   account_id TEXT NOT NULL,
+                   dn TEXT NOT NULL,
+                   fetched_at INTEGER NOT NULL,
+                   total INTEGER NOT NULL,
+                   PRIMARY KEY (account_id, dn));
+                 INSERT INTO oab_meta VALUES ('me@x', 5, 1);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let db = ContactsDb::from_path(&path).unwrap();
+        let snapshot = db.tree("me@x").unwrap();
+        assert_eq!(snapshot.synced_at, 5, "升级不该丢 v1 的同步时间");
+        assert_eq!(snapshot.members_synced_at, 0);
+        db.put_members("me@x", "a/1", &[member("u1", "张三")], 1, 9)
+            .unwrap();
+        assert_eq!(db.search_members(Some("me@x"), "张三", 5).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

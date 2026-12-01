@@ -15,7 +15,7 @@
 | 层 | 文件 | 说明 |
 | --- | --- | --- |
 | 协议 + 会话 | `src-tauri/src/oab.rs`（新增，约 900 行含测试） | Cookie 取会话、`oab:*` 四个接口、会话状态机、错误码映射 |
-| 缓存库 | `src-tauri/src/contacts_store.rs`（新增） | 独立库 `contacts.db`，组织树 + 部门成员 + 同步时间，`user_version = 1` |
+| 缓存库 | `src-tauri/src/contacts_store.rs`（新增） | 独立库 `contacts.db`，组织树 + 部门成员 + 同步时间，`user_version = 2`（v1 → v2 只加列/索引） |
 | 注册 | `src-tauri/src/lib.rs` | `ContactsDb` / `OabState` 托管 + 9 个命令注册 |
 | 前端协议 | `src/services/oab.ts`（新增） | 命令封装、`OabError`（带 `needsLogin`） |
 | 前端状态 | `src/stores/contactsOab.ts`（新增） | 会话轮询、树/成员缓存、搜索、展开态持久化 |
@@ -111,11 +111,13 @@ cd YX/src-tauri && cargo check      # 无 error
    里做了，但那是验收工具，不该进产品）。
 2. **成员只列直属成员**：`listEx` 不递归，深部门要一层层展开；单页 200 人已改为按
    `start` 自动翻页，最多取 5000 人，超过才提示「用搜索查其他人」。
-3. **部门没有成员列表时不能全公司拉人**：`getDirectories` 只给部门，成员必须按 `dn` 拉
-   或搜索，所以首次全量「所有人」视图没做（会退化成 3865 次请求）。
+3. **全公司视图靠本地索引**：`getDirectories` 只给部门，成员必须按 `dn` 拉；现在用
+   「同步」把 3881 个部门的直属成员全量镜像到 `contacts.db`（4 路并发约 2 分钟），之后
+   搜索/补全都读本地。离线可用，但首次同步前本地是空的。
 4. **私有接口无版本承诺**：整套能力只挂在通讯录页与写信补全，失败只降级不阻塞邮件；
-   会话过期时缓存的组织树继续可看。
-5. **搜索命中数受限**：`searchEx` 每个根目录最多 30 条，合并后截断到 `limit`。
+   会话过期时本地数据继续可用，只影响「同步」。
+5. **服务端搜索只做备用**：`searchEx` 每个根目录最多 30 条；本地库里一条都没命中时才
+   回源，结果会标成「无部门」。
 
 ## 6. 真机验收（需要人在场，约 3 分钟）
 
@@ -165,13 +167,38 @@ python3 scripts/coremail-probe/oab_rpc_probe.py --from-app
 - **未做的降级**：「在网页版中搜索」的按钮没加，因为同一窗口已经在那儿了（横幅里
   「显示窗口」即是），再加一个跳外链反而更绕。
 
+## 7.1 补丁：只能看目录、看不到人 → 本地全量镜像（2026-12-01）
+
+验收后发现的三个问题（目录能展开但成员全空、邮件/日程选人依赖联网、页面每次进来都回源）
+一起改掉了：
+
+1. **根因：`listEx` 的 dn 形状**。我们一直把组织树的完整路径（`b/<dept>/<sub>`）当 `dn`
+   发给 `oab:listEx`，而它只认**两段** `<根目录>/<部门 id>`——网页版 `X.fe3ef.js` 的
+   `ztFmt` 就是取 dn 第一段做前缀（`id = 根 + '/' + 子id`）。完整路径不报错、只回空数组，
+   所以界面像是「部门里没有人」。`oab::remote_dn(dn, DnScheme::Flat)` 现在负责折算；
+   交互式展开遇到空结果会退回 `Full` 再试，全量同步则先探几个叶子部门，整轮 0 人换形状重跑。
+2. **本地全量镜像**。新命令 `oab_sync_all`：组织树（`getDirectories`）+ 3881 个部门逐个
+   `listEx` 翻页，4 路并发写 `contacts.db`，进度走 `oab-sync-progress` 事件（按完成部门数
+   每 8 个推一次），`oab_cancel_sync` 可中途停（已拉到的保留）；结束时
+   `finalize_members` 清掉已不在树里的部门成员并记 `members_synced_at` / 成员总数。
+   服务端 4 路并发实测约 2 分钟。
+3. **本地优先**。页面默认只读 `contacts.db`（`oab_tree`，秒开、离线可用），只有点「同步」
+   才回源；部门成员展开也读本地（`oab_members` 不再按 24 小时过期自动回源，详情页
+   「从服务器刷新本部门」才 `force`）。新增 `oab_search_local`：按姓名/邮箱/账号子串匹配，
+   `oab_member` 上建了 `(account_id, name, email)` 索引；`RecipientField`（写信、抄送、
+   日程参会人）先查本地，本地没命中才回 `oab:autoMatch`，两边都不可用就退化成纯输入框。
+
+`contacts.db` v2 迁移：`oab_meta` 加 `members_synced_at` / `member_total`（默认 0，
+旧库打开即补列），新增索引 `oab_member_search`。单测覆盖 v1 → v2 升级、成员清理收尾、
+本地搜索（含通配符转义、账号回退）与 `remote_dn` 折算。
+
 ## 8. 迁移登记
 
 | 库 | 版本 | 归属 | 内容 |
 | --- | --- | --- | --- |
 | `mail.db` | 1…8（v8 = iMIP 正文缓存列） | W1 / W3 | 不得修改已发布版本，只增 |
-| `contacts.db` | **v1 / W2** | W2 独占 | `oab_meta`、`oab_directory`、`oab_member_meta`、`oab_member` |
+| `contacts.db` | **v1 → v2 / W2** | W2 独占 | v1：`oab_meta`、`oab_directory`、`oab_member_meta`、`oab_member`；v2：`oab_meta.members_synced_at` / `member_total` + 索引 `oab_member_search` |
 | `yx.db` | 现状 | IM / 配置 | W2 不碰 |
 | `calendar.db` | **v1 / W1** | W1 独占 | `calendar_events`、`calendar_sync` |
 
-下一个可用的 `contacts.db` 版本号：**v2**（W2 内需要改表时新开，不改 v1）。
+下一个可用的 `contacts.db` 版本号：**v3**（W2 内需要改表时新开，不改 v1/v2）。

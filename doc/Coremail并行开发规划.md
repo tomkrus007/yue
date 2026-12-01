@@ -82,7 +82,7 @@ W1 + W2 + W3 ─────────────────────► 
 
 - `mail.db`：邮件专属，W1/W3 共用；迁移版本号串行分配（W0 在文档里登记下一个可用版本）。
 - 日程：**新建 `calendar.db`**（建议），不要塞进 `mail.db` 或 `yx.db`。
-- 通讯录缓存：**已定为独立 `contacts.db`**（W2 独占，`user_version = 1`）；不要与别的线混用同一 `user_version`。
+- 通讯录缓存：**独立 `contacts.db`**（W2 独占，`user_version = 1/2`）；不要与别的线混用同一 `user_version`。
 - 任何跨库查询只在 Rust 侧做，前端不直连数据库。
 
 ## 6. W0 前置（分批）
@@ -112,7 +112,7 @@ W1 + W2 + W3 ─────────────────────► 
    - 在本文档维护“下一个可用 `user_version`”；
    - 创建 `calendar.db` 初始化骨架（可选）；
    - 验收：`mail.db` 现有数据不受影响。
-   - 现状：`mail.db` 1…7 已发布；`contacts.db` v1 归 W2（下一个可用 v2）；`calendar.db` 由 W1 开局登记。
+   - 现状：`mail.db` 1…7 已发布；`contacts.db` v1/v2 已发布（v2 = 全量成员同步的列与索引，下一个可用 v3）；`calendar.db` 由 W1 开局登记。
 5. **定义通知与搜索接口（只定接口，不实现）**
    - `notify(kind, title, body, action)`、`search(query, scope)` 的最小签名；
    - 验收：接口文档 + 空实现，`pnpm build` 通过。

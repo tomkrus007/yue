@@ -7,8 +7,9 @@
 //!   一张**完整的 Web 会话 Cookie**（`Coremail.sid` / `uid` / `JSESSIONID` /
 //!   `tgw_l7_route` / `X-BackEndCookie` …），只带 sid 会被判 `FA_SECURITY`。这些 Cookie
 //!   是 HttpOnly，页面 JS 读不到，浏览器之外也拼不出来；
-//! - 因此会话由**一个内嵌 WebView 登录一次**得到（用户自己输密码，YX 不碰密码、不存
-//!   sid），Cookie 由 `WebviewWindow::cookies()` 从 WebView 的 Cookie 仓库整体读出；
+//! - 会话由**内嵌 WebView** 取得：默认用系统钥匙串里的邮箱密码在隐藏窗口里自动填表
+//!   （`oab_auto_login`，密码不经过前端、不落盘），失败或需要二次验证时再亮出窗口让
+//!   用户自己登录；Cookie 由 `WebviewWindow::cookies()` 从 WebView 的 Cookie 仓库整体读出；
 //! - 读 Cookie 之后 HTTP 请求放 Rust 侧发：前端直连要进 capability 白名单，而且会把
 //!   Cookie 暴露给页面上下文；Rust 侧只把结构化通讯录结果交给前端。
 //!
@@ -20,16 +21,19 @@
 //!   心跳继续跑，会话能撑得更久（能撑多久取决于服务端策略，未实测，所以过期是常态路径）；
 //! - 私有接口没有版本承诺，所以整套能力只挂在通讯录页，失败不影响邮件与日程。
 
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::async_runtime::spawn_blocking;
 use tauri::webview::cookie::Cookie;
-use tauri::{AppHandle, Emitter, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Emitter, Manager, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+};
 
-use crate::contacts_store::{ContactsDb, DirNode, Member, MemberSnapshot, TreeSnapshot};
+use crate::contacts_store::{ContactsDb, DirNode, Member, MemberHit, MemberSnapshot, TreeSnapshot};
 
 /// 会话窗口标签（capability 里只给 `main` 授权，本窗口不需要任何命令权限）。
 pub const WINDOW_LABEL: &str = "oab-session";
@@ -43,14 +47,20 @@ const UID_COOKIE: &str = "uid";
 const PROBE_TTL_SECONDS: i64 = 30;
 /// 「窗口还开着、登录没完成」的缓存时间要短：用户刚点完登录，不能让他等 30 秒。
 const PENDING_PROBE_TTL_SECONDS: i64 = 3;
-/// 组织树整体过期时间（部门变动不频繁，7 天足够）。
-const TREE_TTL_SECONDS: i64 = 7 * 24 * 3600;
-/// 单个部门成员缓存过期时间。
-const MEMBER_TTL_SECONDS: i64 = 24 * 3600;
+/// 自动登录最多等多久；超时后把隐藏窗口亮出来交给用户。
+const AUTO_LOGIN_TIMEOUT_MS: u64 = 15_000;
+/// 自动登录的轮询间隔（每轮重新注入一次填表脚本，兼容登录重定向）。
+const AUTO_LOGIN_POLL_MS: u64 = 400;
+/// 检测到会话 Cookie 后再等一会儿，避开登录重定向中途（此时 probe 会误判）。
+const AUTO_LOGIN_SETTLE_MS: u64 = 600;
 /// 单部门一次拉取的成员上限。
 const MEMBER_LIMIT: u32 = 200;
 /// 单个部门最多翻页取多少人，防止异常 total 把请求拖死。
 const MAX_MEMBER_FETCH: usize = 5000;
+/// 全量同步的并发数（再多对服务端不礼貌，也没快多少）。
+const SYNC_WORKERS: usize = 4;
+/// 全量同步时进度事件的最小间隔（按完成部门数计）。
+const SYNC_PROGRESS_STEP: u32 = 8;
 /// 这些返回码都表示「会话不可用」，需要让用户重新登录。
 const SESSION_CODES: [&str; 4] = [
     "FA_INVALID_SESSION",
@@ -211,6 +221,10 @@ fn read_jar(app: &AppHandle, host: &str) -> Result<Option<CookieJar>, String> {
 #[derive(Default)]
 pub struct OabState {
     inner: Mutex<Inner>,
+    /// 全量同步的取消开关（worker 线程共享同一份）。
+    cancel: Arc<AtomicBool>,
+    /// 是否已有一场全量同步在跑（同一时刻只允许一场，否则写库会互相踩）。
+    syncing: Mutex<bool>,
 }
 
 #[derive(Default)]
@@ -291,6 +305,30 @@ impl OabState {
             inner.jar = None;
             inner.probe = None;
         }
+    }
+
+    /// 开始一场全量同步；已有一场在跑时返回 `busy`。
+    fn begin_sync(&self) -> Result<Arc<AtomicBool>, OabError> {
+        let mut guard = self
+            .syncing
+            .lock()
+            .map_err(|_| OabError::new("internal", "通讯录同步状态不可用"))?;
+        if *guard {
+            return Err(OabError::new("busy", "企业通讯录正在同步，等这一轮跑完再试"));
+        }
+        *guard = true;
+        self.cancel.store(false, Ordering::SeqCst);
+        Ok(self.cancel.clone())
+    }
+
+    fn end_sync(&self) {
+        if let Ok(mut guard) = self.syncing.lock() {
+            *guard = false;
+        }
+    }
+
+    fn request_cancel(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
     }
 }
 
@@ -543,29 +581,320 @@ fn session_window_url(host: &str) -> Result<Url, String> {
     Url::parse(&format!("https://{host}/")).map_err(|e| format!("通讯录站点地址不合法：{e}"))
 }
 
+// ------------------------------------------------------- 部门与成员拉取
+
+/// `oab:listEx` 认的部门 dn 形状。
+///
+/// 网页版自己的组织树（`X.fe3ef.js` 里的 `ztFmt`）只拼**两段**：
+/// `<根目录>/<部门 id>`，即使部门在树的第 7 层也一样（`o` = 把 dn 从第一个 `/`
+/// 处截断）。早期实现按完整路径拼 dn，深层部门的 `listEx` 永远返回 0，这才
+/// 是「只能看到目录、看不到人」的根因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnScheme {
+    /// `<根目录>/<部门 id>`（与网页版一致，默认）。
+    Flat,
+    /// 完整路径 `<根>/<子>/<孙>`（旧行为，留作服务端漂移时的兜底）。
+    Full,
+}
+
+impl DnScheme {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",
+            Self::Full => "full",
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Flat => Self::Full,
+            Self::Full => Self::Flat,
+        }
+    }
+}
+
+/// 把组织树里存的完整路径折算成 `listEx` 要的 dn。
+pub fn remote_dn(dn: &str, scheme: DnScheme) -> String {
+    match scheme {
+        DnScheme::Full => dn.to_string(),
+        DnScheme::Flat => {
+            if !dn.contains('/') {
+                return dn.to_string();
+            }
+            let root = dn.split('/').next().unwrap_or(dn);
+            let id = dn.rsplit('/').next().unwrap_or(dn);
+            format!("{root}/{id}")
+        }
+    }
+}
+
+/// 拉一页 `listEx`（`total` 是服务端给的直属成员总数）。
+fn list_ex_page(
+    client: &reqwest::blocking::Client,
+    jar: &CookieJar,
+    dn: &str,
+    start: u32,
+    limit: u32,
+) -> Result<(Vec<Member>, u32), OabError> {
+    let envelope = rpc_call(
+        client,
+        jar,
+        "oab:listEx",
+        &serde_json::json!({
+            "dn": dn,
+            "returnAttrs": ["@id", "@type", "email", "true_name"],
+            "start": start,
+            "limit": limit,
+        }),
+    )?;
+    Ok((parse_people(&envelope.var()), envelope.total()))
+}
+
+/// 按 `start` 翻页取全某个部门的直属成员。
+fn fetch_members(
+    client: &reqwest::blocking::Client,
+    jar: &CookieJar,
+    dn: &str,
+    limit: u32,
+) -> Result<(Vec<Member>, u32), OabError> {
+    let mut members: Vec<Member> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total = 0u32;
+    let mut start = 0u32;
+    loop {
+        let (page, page_total) = list_ex_page(client, jar, dn, start, limit)?;
+        let page_len = page.len() as u32;
+        total = page_total.max(total).max(members.len() as u32 + page_len);
+        if page.is_empty() {
+            break;
+        }
+        let mut added = 0usize;
+        for member in page {
+            if seen.insert(member.email.to_ascii_lowercase()) {
+                members.push(member);
+                added += 1;
+            }
+        }
+        start = start.saturating_add(page_len.max(1));
+        if members.len() >= total as usize || members.len() >= MAX_MEMBER_FETCH {
+            break;
+        }
+        // 服务端忽略 start 时翻页会原地打转（全是被去重过的同一页），立即收手。
+        if added == 0 {
+            break;
+        }
+    }
+    total = total.max(members.len() as u32);
+    Ok((members, total))
+}
+
+/// 交互式取一个部门：先按网页版的 dn 形状要，空结果再退回完整路径。
+///
+/// 空部门会多打一次请求（很少），换来「服务端改回完整路径也不致于看不到人」。
+fn fetch_members_any(
+    client: &reqwest::blocking::Client,
+    jar: &CookieJar,
+    dn: &str,
+) -> Result<(Vec<Member>, u32), OabError> {
+    let mut last = (Vec::new(), 0u32);
+    for scheme in [DnScheme::Flat, DnScheme::Full] {
+        let (members, total) = fetch_members(client, jar, &remote_dn(dn, scheme), MEMBER_LIMIT)?;
+        if !members.is_empty() {
+            return Ok((members, total));
+        }
+        last = (members, total);
+    }
+    Ok(last)
+}
+
+/// 全量同步前先用几个部门试一下服务端认哪种 dn（大概率一次就中）。
+///
+/// 只拿**叶子部门**探：深层部门的 dn 在两种形状下不一样，探它才能分辨；浅层部门
+/// 两种形状拼出来一样，拿它探测会误判成 Flat。
+fn pick_scheme(
+    client: &reqwest::blocking::Client,
+    jar: &CookieJar,
+    nodes: &[DirNode],
+) -> DnScheme {
+    let leaves: Vec<&DirNode> = nodes.iter().filter(|node| node.child_count == 0).collect();
+    let mut candidates: Vec<&DirNode> = leaves.iter().copied().take(4).collect();
+    if candidates.is_empty() {
+        candidates = nodes.iter().take(5).collect();
+    }
+    for scheme in [DnScheme::Flat, DnScheme::Full] {
+        for node in &candidates {
+            if let Ok((members, total)) = list_ex_page(client, jar, &remote_dn(&node.dn, scheme), 0, 5) {
+                if total > 0 || !members.is_empty() {
+                    return scheme;
+                }
+            }
+        }
+    }
+    DnScheme::Flat
+}
+
+/// 全量同步的进度事件（前端监听 `oab-sync-progress`）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncProgress {
+    /// `tree`（组织树）或 `members`（各部门成员）。
+    pub stage: String,
+    pub done: u32,
+    pub total: u32,
+    /// 已落库的成员数。
+    pub members: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncSummary {
+    pub directories: u32,
+    /// 同步后本地库里的成员总数（不是本轮新增）。
+    pub members: u32,
+    /// 拉取失败但被跳过的部门数（下一轮同步会重试）。
+    pub failed: u32,
+    pub synced_at: i64,
+    pub members_synced_at: i64,
+    /// 实际使用的 dn 形状（`flat` / `full`），排障用。
+    pub scheme: String,
+    pub cancelled: bool,
+}
+
+#[derive(Default)]
+struct SyncCounters {
+    done: AtomicU32,
+    members: AtomicU32,
+    failed: AtomicU32,
+}
+
+/// 并行拉全所有部门的成员并逐个落库。
+///
+/// 返回 `(本轮拿到的成员数, 失败部门数)`；会话失效会作为 `Err` 返回（已拿到的部分
+/// 保留在库里）。取消时提前返回，不报错。
+fn sync_members(
+    app: &AppHandle,
+    db: &ContactsDb,
+    jar: &CookieJar,
+    account: &str,
+    dirs: &[String],
+    scheme: DnScheme,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(u32, u32), OabError> {
+    let total = dirs.len() as u32;
+    let counters = SyncCounters::default();
+    let stop = Mutex::new(None::<OabError>);
+    let next = AtomicU32::new(0);
+    let workers = SYNC_WORKERS.min(dirs.len()).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let client = match http_client() {
+                    Ok(client) => client,
+                    Err(error) => {
+                        if let Ok(mut guard) = stop.lock() {
+                            guard.get_or_insert(error);
+                        }
+                        return;
+                    }
+                };
+                loop {
+                    if cancel.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if stop.lock().map(|guard| guard.is_some()).unwrap_or(false) {
+                        return;
+                    }
+                    let index = next.fetch_add(1, Ordering::SeqCst) as usize;
+                    let Some(dn) = dirs.get(index) else {
+                        return;
+                    };
+                    match fetch_members(&client, jar, &remote_dn(dn, scheme), MEMBER_LIMIT) {
+                        Ok((members, member_total)) => {
+                            match db.put_members(account, dn, &members, member_total, now_seconds()) {
+                                Ok(()) => {
+                                    counters.members.fetch_add(members.len() as u32, Ordering::SeqCst);
+                                }
+                                Err(error) => {
+                                    counters.failed.fetch_add(1, Ordering::SeqCst);
+                                    eprintln!("[oab] 写入部门成员失败（{dn}）：{error}");
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if error.code == "session_expired" {
+                                if let Ok(mut guard) = stop.lock() {
+                                    guard.get_or_insert(error);
+                                }
+                                return;
+                            }
+                            counters.failed.fetch_add(1, Ordering::SeqCst);
+                            eprintln!("[oab] 拉取部门成员失败（{dn}）：{}", error.message);
+                        }
+                    }
+                    let done = counters.done.fetch_add(1, Ordering::SeqCst) + 1;
+                    if done % SYNC_PROGRESS_STEP == 0 || done == total {
+                        let _ = app.emit(
+                            "oab-sync-progress",
+                            SyncProgress {
+                                stage: "members".to_string(),
+                                done,
+                                total,
+                                members: counters.members.load(Ordering::SeqCst),
+                            },
+                        );
+                    }
+                }
+            });
+        }
+    });
+    if let Some(error) = stop.into_inner().unwrap_or(None) {
+        return Err(error);
+    }
+    Ok((
+        counters.members.load(Ordering::SeqCst),
+        counters.failed.load(Ordering::SeqCst),
+    ))
+}
+
 // ----------------------------------------------------------------- 命令
 
-/// 打开（或聚焦）企业通讯录的登录窗口。用户在里面登录一次即可。
-#[tauri::command]
-pub async fn oab_open_window(app: AppHandle, host: Option<String>) -> Result<(), String> {
-    let host = host
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| DEFAULT_HOST.to_string());
-    if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        return Ok(());
+/// 组装一个会话状态。
+fn session_status(
+    state: SessionState,
+    jar: &CookieJar,
+    window_open: bool,
+    message: Option<String>,
+) -> SessionStatus {
+    SessionStatus {
+        state,
+        account: jar.account.clone(),
+        window_open,
+        checked_at: Some(now_seconds()),
+        message,
     }
-    let target = session_window_url(&host)?;
+}
+
+/// 建（或复用）通讯录会话窗口。`visible = false` 时先隐藏，供自动登录用。
+///
+/// 关窗一律改成隐藏：WebView 一销毁就读不到会话 Cookie 了，所以只有「退出会话」才
+/// `destroy()`；隐藏期间关掉后台节流，让页面自己的保活心跳继续跑。
+fn session_window(app: &AppHandle, host: &str, visible: bool) -> Result<WebviewWindow, String> {
+    if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
+        if visible {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        return Ok(window);
+    }
+    let target = session_window_url(host)?;
     let handle = app.clone();
-    let window = WebviewWindowBuilder::new(&app, WINDOW_LABEL, WebviewUrl::External(target))
+    let window = WebviewWindowBuilder::new(app, WINDOW_LABEL, WebviewUrl::External(target))
         .title("登录企业通讯录")
         .inner_size(1000.0, 760.0)
         .min_inner_size(720.0, 520.0)
         .center()
-        // 隐藏后别让 WebKit 把页面挂起：会话靠页面自己的心跳保活。
+        .visible(visible)
         .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
         .build()
         .map_err(|e| format!("打开通讯录登录窗口失败：{e}"))?;
@@ -578,8 +907,156 @@ pub async fn oab_open_window(app: AppHandle, host: Option<String>) -> Result<(),
             let _ = handle.emit("oab-window-hidden", ());
         }
     });
-    let _ = app.emit("oab-window-opened", host);
-    Ok(())
+    let _ = app.emit("oab-window-opened", host.to_string());
+    Ok(window)
+}
+
+/// 打开（或聚焦）企业通讯录的登录窗口。用户在里面登录一次即可。
+#[tauri::command]
+pub async fn oab_open_window(app: AppHandle, host: Option<String>) -> Result<(), String> {
+    let host = host
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_HOST.to_string());
+    session_window(&app, &host, true).map(|_| ())
+}
+
+/// 往登录页注入「填账号密码 + 点登录」的脚本。
+///
+/// 只做 DOM 赋值与点击：SM2 加密由页面自己的提交逻辑完成，YX 不碰加密、也不存
+/// 密码。`__oabAutoLogin` 保证同一张页面只提交一次（登录重定向后会重新注入）。
+fn login_fill_script(uid: &str, password: &str) -> String {
+    let uid = serde_json::to_string(uid).unwrap_or_else(|_| "\"\"".to_string());
+    let password = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(function () {{
+  try {{
+    if (window.__oabAutoLogin) return 'done';
+    // 页面没加载完时按钮事件还没绑，点了也没用：等 readyState 变 complete 再填。
+    if (document.readyState !== 'complete') return 'loading';
+    var uid = document.querySelector('#uid');
+    var pwd = document.querySelector('#password');
+    var btn = document.querySelector('button.j-submit');
+    if (!uid || !pwd || !btn) return 'wait';
+    window.__oabAutoLogin = true;
+    uid.value = {uid};
+    pwd.value = {password};
+    var fake = document.querySelector('#fakePassword');
+    if (fake) fake.value = {password};
+    [uid, pwd, fake].forEach(function (el) {{
+      if (!el) return;
+      el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+    }});
+    btn.click();
+    return 'submitted';
+  }} catch (e) {{
+    window.__oabAutoLogin = false;
+    return 'error';
+  }}
+}})();"#
+    )
+}
+
+/// 自动登录：用系统钥匙串里的邮箱密码，在**隐藏**窗口里替用户填表登录。
+///
+/// - 成功：隐藏窗口并返回 `ready`，整个流程用户无感；
+/// - 需要二次验证 / 超时：把窗口亮出来交给用户，返回 `pending`；
+/// - 钥匙串里没有密码：返回 `not_logged_in`，前端回退到手动登录窗口。
+///
+/// 密码只在 Rust 内存里过一遍，不经过前端 IPC、不落盘、不进日志。
+#[tauri::command]
+pub async fn oab_auto_login(
+    app: AppHandle,
+    state: State<'_, OabState>,
+    account_email: Option<String>,
+    host: Option<String>,
+    timeout_ms: Option<u64>,
+) -> Result<SessionStatus, OabError> {
+    let host = host
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_HOST.to_string());
+    let email = account_email
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(OabError::not_logged_in)?;
+    let password = spawn_blocking({
+        let email = email.clone();
+        move || crate::mail::resolve_password(&email, None)
+    })
+    .await
+    .map_err(|e| OabError::new("internal", format!("读取系统钥匙串失败：{e}")))?
+    .map_err(|_| OabError::not_logged_in())?;
+    let window = session_window(&app, &host, false).map_err(|e| OabError::new("internal", e))?;
+    let script = login_fill_script(&email, &password);
+    let timeout = Duration::from_millis(
+        timeout_ms
+            .unwrap_or(AUTO_LOGIN_TIMEOUT_MS)
+            .clamp(3_000, 60_000),
+    );
+    let deadline = Instant::now() + timeout;
+    // 同一份 Cookie 只 probe 一次：登录重定向中途 probe 可能误判，别反复打服务端。
+    let mut probed_sid: Option<String> = None;
+    loop {
+        let _ = window.eval(&script);
+        if let Some(jar) = read_jar(&app, &host).map_err(|e| OabError::new("internal", e))? {
+            if probed_sid.as_deref() != Some(jar.sid.as_str()) {
+                // 等重定向稳定后再 probe：登录后可能还要走二次验证。
+                tokio::time::sleep(Duration::from_millis(AUTO_LOGIN_SETTLE_MS)).await;
+                let settled = read_jar(&app, &host)
+                    .map_err(|e| OabError::new("internal", e))?
+                    .unwrap_or_else(|| jar.clone());
+                probed_sid = Some(settled.sid.clone());
+                let probe = settled.clone();
+                let result = spawn_blocking(move || {
+                    let client = http_client()?;
+                    probe_session(&client, &probe)
+                })
+                .await
+                .map_err(|e| OabError::new("internal", format!("探测通讯录会话失败：{e}")))?;
+                match result {
+                    Ok(()) => {
+                        let _ = window.hide();
+                        state.store_probe(&settled, SessionState::Ready, None);
+                        return Ok(session_status(SessionState::Ready, &settled, true, None));
+                    }
+                    // 明确要二次验证：立刻亮出窗口让用户完成。
+                    Err(error) if error.message.starts_with("FA_NEED_VERIFY_CODE") => {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                        state.store_probe(
+                            &settled,
+                            SessionState::Pending,
+                            Some(error.message.clone()),
+                        );
+                        return Ok(session_status(
+                            SessionState::Pending,
+                            &settled,
+                            true,
+                            Some(error.message),
+                        ));
+                    }
+                    // 其他失败（重定向中途 / 网络）：继续等，同一份 Cookie 不再重复 probe。
+                    Err(_) => {}
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(AUTO_LOGIN_POLL_MS)).await;
+    }
+    // 超时：亮出窗口让用户接管。
+    let _ = window.show();
+    let _ = window.set_focus();
+    Ok(SessionStatus {
+        state: SessionState::Pending,
+        account: Some(email),
+        window_open: true,
+        checked_at: Some(now_seconds()),
+        message: Some("自动登录超时，请手动完成登录".to_string()),
+    })
 }
 
 /// 隐藏登录窗口（会话保留）。
@@ -626,7 +1103,14 @@ pub async fn oab_status(
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| DEFAULT_HOST.to_string());
-    let window_open = app.get_webview_window(WINDOW_LABEL).is_some();
+    let window = app.get_webview_window(WINDOW_LABEL);
+    let window_open = window.is_some();
+    // 只有「窗口可见」才说明用户正处在登录流程里；自动登录成功后窗口是隐藏的，
+    // 此时 probe 失败应当如实报 expired，而不是永远挂成 pending。
+    let window_visible = window
+        .as_ref()
+        .map(|item| item.is_visible().unwrap_or(false))
+        .unwrap_or(false);
     let jar = match read_jar(&app, &host)? {
         Some(jar) => Some(jar),
         None => state.stored_jar(&host),
@@ -668,7 +1152,7 @@ pub async fn oab_status(
     // 窗口还开着 = 用户可能正处在「登录页 → 邮箱首页」的重定向里，Cookie 还没换全
     // （这时探测会拿到 `FA_SECURITY`）。先报 pending 让前端继续轮询，不要一上来就
     // 告诉用户「会话已过期」。
-    let session_state = if window_open && session_state != SessionState::Ready {
+    let session_state = if window_visible && session_state != SessionState::Ready {
         SessionState::Pending
     } else {
         session_state
@@ -690,9 +1174,22 @@ pub async fn oab_tree(
     account_id: String,
 ) -> Result<TreeSnapshot, String> {
     let db = db.inner().clone();
-    spawn_blocking(move || db.tree(&account_id))
-        .await
-        .map_err(|e| format!("读取通讯录缓存失败：{e}"))?
+    spawn_blocking(move || {
+        let requested = account_id.trim().to_ascii_lowercase();
+        let snapshot = db.tree(&requested)?;
+        if !snapshot.nodes.is_empty() || requested.is_empty() {
+            return Ok(snapshot);
+        }
+        // 冷启动时拿不到通讯录会话，前端只能用邮箱账号猜缓存键；猜不中时回退到
+        // 最近同步过的账号，免得本地明明有数据却显示为空。
+        let latest = db.latest_account()?;
+        if latest.is_empty() || latest == requested {
+            return Ok(snapshot);
+        }
+        db.tree(&latest)
+    })
+    .await
+    .map_err(|e| format!("读取通讯录缓存失败：{e}"))?
 }
 
 /// 从服务端整体同步组织树（`oab:getDirectories`，实测 3865 节点约 403KB / 150ms）。
@@ -733,7 +1230,11 @@ pub async fn oab_sync_tree(
         let synced_at = now_seconds();
         db.replace_tree(&account, &nodes, synced_at)
             .map_err(|e| OabError::new("internal", e))?;
-        Ok::<TreeSnapshot, OabError>(TreeSnapshot { nodes, synced_at })
+        // 同步组织树不会动成员，把库里已有的成员元信息一并带回去。
+        let snapshot = db
+            .tree(&account)
+            .map_err(|e| OabError::new("internal", e))?;
+        Ok::<TreeSnapshot, OabError>(snapshot)
     })
     .await
     .map_err(|e| OabError::new("internal", format!("同步通讯录失败：{e}")))?;
@@ -748,6 +1249,9 @@ pub async fn oab_sync_tree(
 }
 
 /// 某个部门的直属成员（有缓存先给缓存）。
+///
+/// 默认**不再因为缓存过期就联网**：数据新鲜度由页面上的「同步」统一负责，展开部门
+/// 应该秒开（离线也一样）。要强制回源就传 `force`。
 #[tauri::command]
 pub async fn oab_members(
     app: AppHandle,
@@ -769,9 +1273,7 @@ pub async fn oab_members(
             .members(&account, &dn)
             .map_err(|e| OabError::new("internal", e))?;
         if let Some(snapshot) = cached {
-            if now_seconds() - snapshot.fetched_at < MEMBER_TTL_SECONDS {
-                return Ok(snapshot);
-            }
+            return Ok(snapshot);
         }
     }
     let jar = active_jar(&app, &state, &host)?;
@@ -779,49 +1281,7 @@ pub async fn oab_members(
     let member_dn = dn.clone();
     let result = spawn_blocking(move || {
         let client = http_client()?;
-        // `listEx` 单页最多 200 人；部门人数可能更多，按 `start` 翻页取全。
-        let mut members: Vec<Member> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        let mut total = 0u32;
-        let mut start = 0u32;
-        loop {
-            let envelope = rpc_call(
-                &client,
-                &jar,
-                "oab:listEx",
-                &serde_json::json!({
-                    "dn": member_dn,
-                    "returnAttrs": ["@id", "@type", "email", "true_name"],
-                    "start": start,
-                    "limit": MEMBER_LIMIT,
-                }),
-            )?;
-            let page = parse_people(&envelope.var());
-            let page_len = page.len() as u32;
-            total = envelope
-                .total()
-                .max(total)
-                .max(members.len() as u32 + page_len);
-            if page.is_empty() {
-                break;
-            }
-            let mut added = 0usize;
-            for member in page {
-                if seen.insert(member.email.to_ascii_lowercase()) {
-                    members.push(member);
-                    added += 1;
-                }
-            }
-            start = start.saturating_add(page_len.max(1));
-            if members.len() >= total as usize || members.len() >= MAX_MEMBER_FETCH {
-                break;
-            }
-            // 服务端忽略 start 时翻页会原地打转（全是被去重过的同一页），立即收手。
-            if added == 0 {
-                break;
-            }
-        }
-        total = total.max(members.len() as u32);
+        let (members, total) = fetch_members_any(&client, &jar, &member_dn)?;
         let fetched_at = now_seconds();
         db.put_members(&account, &member_dn, &members, total, fetched_at)
             .map_err(|e| OabError::new("internal", e))?;
@@ -840,6 +1300,147 @@ pub async fn oab_members(
         }
     }
     result
+}
+
+/// 全量同步：组织树 + 所有部门的直属成员，全部落 `contacts.db`。
+///
+/// 部门数上千，所以是后台线程池（`SYNC_WORKERS`）慢慢跑，过程通过
+/// `oab-sync-progress` 推给前端；`oab_cancel_sync` 可以中途停。
+#[tauri::command]
+pub async fn oab_sync_all(
+    app: AppHandle,
+    state: State<'_, OabState>,
+    db: State<'_, ContactsDb>,
+    account_id: String,
+    host: Option<String>,
+) -> Result<SyncSummary, OabError> {
+    let host = host
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_HOST.to_string());
+    let jar = active_jar(&app, &state, &host)?;
+    let db = db.inner().clone();
+    let account = if account_id.trim().is_empty() {
+        jar.account.clone().unwrap_or_default()
+    } else {
+        account_id.trim().to_ascii_lowercase()
+    };
+    if account.is_empty() {
+        return Err(OabError::new(
+            "internal",
+            "还没拿到通讯录账号，请重新登录一次",
+        ));
+    }
+    let cancel = state.begin_sync()?;
+    let probe_jar = jar.clone();
+    let app_handle = app.clone();
+    let result = spawn_blocking(move || -> Result<SyncSummary, OabError> {
+        let client = http_client()?;
+        let _ = app_handle.emit(
+            "oab-sync-progress",
+            SyncProgress {
+                stage: "tree".to_string(),
+                done: 0,
+                total: 1,
+                members: 0,
+            },
+        );
+        let envelope = rpc_call(
+            &client,
+            &jar,
+            "oab:getDirectories",
+            &serde_json::json!({
+                "recursive": true,
+                "attrIds": ["email"],
+                "needChildCount": true,
+                "depth": 6,
+            }),
+        )?;
+        let nodes = flatten_tree(envelope.var().as_array().cloned().unwrap_or_default().as_slice());
+        // 空树一律当成异常：不能让 replace_tree 把本地已有的组织树抹掉。
+        if nodes.is_empty() {
+            return Err(OabError::new(
+                "server",
+                "服务端没有返回任何部门，已放弃本次同步（本地数据不变）",
+            ));
+        }
+        let synced_at = now_seconds();
+        db.replace_tree(&account, &nodes, synced_at)
+            .map_err(|e| OabError::new("internal", e))?;
+        let dirs: Vec<String> = nodes.iter().map(|node| node.dn.clone()).collect();
+        let _ = app_handle.emit(
+            "oab-sync-progress",
+            SyncProgress {
+                stage: "members".to_string(),
+                done: 0,
+                total: dirs.len() as u32,
+                members: 0,
+            },
+        );
+        let mut scheme = pick_scheme(&client, &jar, &nodes);
+        let mut outcome = sync_members(&app_handle, &db, &jar, &account, &dirs, scheme, &cancel)?;
+        // 一个成员都没拿到 = dn 形状猜错了（服务端改回完整路径等），换另一种再跑一遍。
+        if outcome.0 == 0 && !cancel.load(Ordering::SeqCst) && !dirs.is_empty() {
+            let previous = scheme;
+            scheme = scheme.other();
+            eprintln!(
+                "[oab] 按 {} 形状没拉到成员，改用 {} 重跑一轮",
+                previous.label(),
+                scheme.label()
+            );
+            outcome = sync_members(&app_handle, &db, &jar, &account, &dirs, scheme, &cancel)?;
+        }
+        let cancelled = cancel.load(Ordering::SeqCst);
+        let (total, members_synced_at) = db
+            .finalize_members(
+                &account,
+                if cancelled { None } else { Some(now_seconds()) },
+            )
+            .map_err(|e| OabError::new("internal", e))?;
+        Ok(SyncSummary {
+            directories: nodes.len() as u32,
+            members: total,
+            failed: outcome.1,
+            synced_at,
+            members_synced_at,
+            scheme: scheme.label().to_string(),
+            cancelled,
+        })
+    })
+    .await
+    .map_err(|e| OabError::new("internal", format!("同步通讯录失败：{e}")));
+    state.end_sync();
+    let summary = result?;
+    if let Err(error) = &summary {
+        if error.code == "session_expired" {
+            state.store_probe(&probe_jar, SessionState::Expired, Some(error.message.clone()));
+        }
+    }
+    summary
+}
+
+/// 请求停止正在跑的全量同步（已拉到的部分保留）。
+#[tauri::command]
+pub async fn oab_cancel_sync(state: State<'_, OabState>) -> Result<(), String> {
+    state.request_cancel();
+    Ok(())
+}
+
+/// 本地通讯录搜索（不联网）：姓名 / 邮箱 / 账号子串匹配。
+///
+/// 写信补全与日程参会人优先用它；`account_id` 为空时 Rust 侧取最近同步的账号。
+#[tauri::command]
+pub async fn oab_search_local(
+    db: State<'_, ContactsDb>,
+    account_id: Option<String>,
+    keyword: String,
+    limit: Option<u32>,
+) -> Result<Vec<MemberHit>, String> {
+    let db = db.inner().clone();
+    let limit = limit.unwrap_or(8).clamp(1, 50);
+    spawn_blocking(move || db.search_members(account_id.as_deref(), &keyword, limit))
+        .await
+        .map_err(|e| format!("本地搜索通讯录失败：{e}"))?
 }
 
 /// 全局搜索（`oab:searchEx`：必须带 `dn` + `recursive`，否则永远空）。
@@ -1202,9 +1803,27 @@ mod tests {
     }
 
     #[test]
-    fn cache_ttl_constants_are_sane() {
-        assert!(MEMBER_TTL_SECONDS < TREE_TTL_SECONDS);
-        assert!(PROBE_TTL_SECONDS < MEMBER_TTL_SECONDS);
+    fn probe_ttl_constants_are_sane() {
         assert!(PENDING_PROBE_TTL_SECONDS < PROBE_TTL_SECONDS);
+        assert!(MEMBER_LIMIT > 0);
+        assert!(MAX_MEMBER_FETCH as u32 >= MEMBER_LIMIT);
+        assert!(SYNC_WORKERS >= 1);
+    }
+
+    #[test]
+    fn remote_dn_uses_two_segments_like_webmail() {
+        // 网页版组织树只拼 `<根>/<部门 id>`，深层部门也一样。
+        assert_eq!(remote_dn("a", DnScheme::Flat), "a");
+        assert_eq!(remote_dn("a/1", DnScheme::Flat), "a/1");
+        assert_eq!(
+            remote_dn("b/0141d2336dfb5b498535ec61023716c0/2ed94c40c1b31a4e8f2817eec0bf9fa8", DnScheme::Flat),
+            "b/2ed94c40c1b31a4e8f2817eec0bf9fa8"
+        );
+        assert_eq!(
+            remote_dn("b/0141d2336dfb5b498535ec61023716c0/2ed94c40c1b31a4e8f2817eec0bf9fa8", DnScheme::Full),
+            "b/0141d2336dfb5b498535ec61023716c0/2ed94c40c1b31a4e8f2817eec0bf9fa8"
+        );
+        assert_eq!(DnScheme::Flat.other(), DnScheme::Full);
+        assert_eq!(DnScheme::Full.other(), DnScheme::Flat);
     }
 }
