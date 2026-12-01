@@ -203,46 +203,22 @@
     </div>
 
     <!-- 写信 -->
-    <div v-if="compose.open" class="modal-backdrop" @click.self="closeCompose">
-      <form class="modal compose" @submit.prevent="submitSend">
-        <h3>{{ compose.draftId ? '编辑草稿' : '写信' }}</h3>
-        <label>
-          收件人
-          <RecipientField v-model="compose.to" placeholder="多个地址用逗号分隔，可输入姓名联想" />
-        </label>
-        <label>
-          抄送
-          <RecipientField v-model="compose.cc" placeholder="可留空" :limit="5" />
-        </label>
-        <label>
-          主题
-          <input v-model.trim="compose.subject" placeholder="可留空" />
-        </label>
-        <label class="grow">
-          正文
-          <textarea v-model="compose.body" rows="10" placeholder="纯文本正文"></textarea>
-        </label>
-        <div class="attach-edit">
-          <button type="button" class="ghost" @click="pickAttachments">添加附件</button>
-          <ul v-if="compose.attachments.length" class="attach-edit-list">
-            <li v-for="(path, index) in compose.attachments" :key="path">
-              <span class="attach-name">{{ baseName(path) }}</span>
-              <button type="button" class="draft-remove" @click="compose.attachments.splice(index, 1)">✕</button>
-            </li>
-          </ul>
-        </div>
-        <p class="hint">
-          {{ compose.savedHint || '草稿自动保存在本地，发送成功后自动清除' }}
-        </p>
-        <div class="actions">
-          <button type="button" class="ghost" @click="closeCompose">取消</button>
-          <button type="button" class="ghost" :disabled="busy" @click="saveDraftNow">存草稿</button>
-          <button type="submit" class="primary" :disabled="busy">
-            {{ busy ? '发送中…' : '发送' }}
-          </button>
-        </div>
-      </form>
-    </div>
+    <MailComposer
+      v-model:to="compose.to"
+      v-model:cc="compose.cc"
+      v-model:subject="compose.subject"
+      v-model:body="compose.body"
+      :open="compose.open"
+      :draft-id="compose.draftId"
+      :attachments="compose.attachments"
+      :saved-hint="compose.savedHint"
+      :busy="busy"
+      @close="closeCompose"
+      @save-draft="saveDraftNow"
+      @submit="submitSend"
+      @pick-attachments="pickAttachments"
+      @remove-attachment="compose.attachments.splice($event, 1)"
+    />
   </div>
 </template>
 
@@ -251,7 +227,7 @@ import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import SideNav from '../components/SideNav.vue'
-import RecipientField from '../components/RecipientField.vue'
+import MailComposer from '../components/MailComposer.vue'
 import {
   MAIL_DEFAULTS,
   deriveMailAccount,
@@ -963,11 +939,6 @@ async function pickAttachments() {
   }
 }
 
-function baseName(path: string): string {
-  const parts = path.split(/[/\\]/)
-  return parts[parts.length - 1] || path
-}
-
 async function saveAttachment(attachment: MailAttachment) {
   if (!account.value || !selected.value) return
   const path = await save({ defaultPath: attachment.name })
@@ -1327,9 +1298,6 @@ onUnmounted(() => {
 .attach-chip:hover { background: var(--hover); }
 .attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attach-size { color: var(--text-muted); font-size: 11px; flex-shrink: 0; }
-.attach-edit { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
-.attach-edit-list { list-style: none; display: flex; flex-direction: column; gap: 4px; width: 100%; }
-.attach-edit-list li { display: flex; align-items: center; gap: 8px; font-size: 12px; }
 .mail-html { flex: 1; width: 100%; border: 0; background: #fff; }
 .mail-text {
   flex: 1; margin: 0; padding: 16px; overflow: auto;
@@ -1350,7 +1318,6 @@ onUnmounted(() => {
   border-radius: 12px; box-shadow: var(--shadow-2); padding: 18px 20px;
   display: flex; flex-direction: column; gap: 10px;
 }
-.modal.compose { width: 520px; }
 .modal h3 { font-size: 15px; font-weight: 600; }
 .modal label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-muted); }
 .modal input, .modal textarea {
@@ -1363,5 +1330,4 @@ onUnmounted(() => {
 .advanced summary { font-size: 12px; color: var(--text-muted); cursor: pointer; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
-.grow { flex: 1; }
 </style>

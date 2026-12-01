@@ -149,18 +149,16 @@ python3 scripts/coremail-probe/oab_rpc_probe.py --from-app
   上限 5000 人，避免异常 `total` 拖死请求。
 - **日程参会人补全**：Stage 2 的新建/邀请表单已复用 `RecipientField`，与本线共用
   `oab:autoMatch`；没有新增会话或缓存入口。
-- **未补齐**：`MailComposer.vue` 拆分（W0b 第 3 条）仍未做。本次合并没有 UI 自动化，
-  拆分只能靠人眼回归写信/草稿/附件/发送四条主路径，风险高于收益；留到 W3（邮件硬化）
-  起手第一件事，届时一并做离线队列与附件 UI。`notify`/`search` 接口占位仍随 W4 统一设计，
+- **`MailComposer.vue` 拆分**：合并时未做，2026-12-01 已作为 W3 起手提交完成（只搬写信区
+  UI，草稿/发送逻辑仍留在 `MailView`）。`notify`/`search` 接口占位仍随 W4 统一设计，
   暂不引入空实现。
 
 ## 7. 偏差与后续
 
 - **W0b 三项现状**（规划 §6.1 第 2/3/5 条）：
   - `/calendar` 路由与导航：已由 Stage 2 分支落地，合并后生效；
-  - `MailComposer.vue` 拆分：仍未做。本轮只碰了写信表单的**输入行**（`RecipientField`），
-    没有动 `MailView.vue` 的其余逻辑；拆分本身缺 UI 自动化，改完只能靠人眼回归
-    写信/草稿/附件/发送四条主路径，留到 W3 起手第一件事做。
+  - `MailComposer.vue` 拆分：2026-12-01 已在 W3 起手提交完成，行为不变（组件只负责渲染与
+    回传编辑，草稿落盘与发送仍在 `MailView`）。
   - `notify`/`search` 接口空实现：暂不引入。通知与搜索的入口 UI 同时服务邮件/日程/通讯录，
     等 W4 统一设计后再定签名，避免先写空壳后返工。
 - **写邮件入口**新增了 `/mail?to=<邮箱>` 约定（`MailView.onMounted` 读 query 后立即

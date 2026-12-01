@@ -38,7 +38,7 @@ cd YX/src-tauri && cargo test --lib && cargo check
 | 工作流 | 分支 | 范围 | 依赖 | 建议 |
 | --- | --- | --- | --- | --- |
 | W0a 分叉前置（Stage 2） | 直接在 `stage1` 上提交 | 抽取 IMAP/SMTP 传输层 `mail_transport.rs` | 无 | **已完成**（2026-11-30），标记 `stage1-ready` |
-| W0b 并行前置（W2/W3） | `stage1-ready` 之后 | 路由/导航骨架、写信组件拆分、数据库分库与迁移登记、通知/搜索接口 | W0a | 路由与分库登记已完成；`MailComposer.vue` 拆分与 `notify`/`search` 接口留到 W3/W4 起手 |
+| W0b 并行前置（W2/W3） | `stage1-ready` 之后 | 路由/导航骨架、写信组件拆分、数据库分库与迁移登记、通知/搜索接口 | W0a | 路由与分库登记已完成；`MailComposer.vue` 拆分 2026-12-01 随 W3 起手完成；`notify`/`search` 接口留到 W4 |
 | W1 日程 | `feat/stage2-calendar` | CalDAV 增量、本地日程库、月/周视图、事件增删改 → iMIP 收发与 PARTSTAT | W0 | **已合并到 `stage1`**（2026-11-30），含 iMIP 入站、RRULE 常用子集与参会人补全 |
 | W2 通讯录 | `feat/stage3-contacts` | `sid` 生命周期、`oab:getDirectories` / `oab:searchEx`、组织树、写信补全 | W0（补全另需 OAB 服务先完成） | **已合并到 `stage1`**（2026-11-30），部门成员支持翻页；真机会话待人工登录后复验，见 `doc/Coremail-Stage3验收报告.md` |
 | W3 邮件硬化 | `feat/stage4-mail-hard` | 分段取附件、服务端草稿 `APPEND`、连接池、离线发件队列 | W0 | 与 W1、W2 并行 |
@@ -91,11 +91,9 @@ W1 + W2 + W3 ─────────────────────► 
 
 - **W0a（已完成）**：`YX/src-tauri/src/mail_transport.rs` 抽出 `connect_imap` / `smtp_transport` / `ImapSession`，
   `mail.rs` 改为复用；`cargo check`、`cargo test --lib mail` 通过。日程的 iMIP 发信直接复用该层。
-- **W0b（部分完成）**：第 1～5 条中的路由/导航骨架已随 W1 落地，数据库分库与迁移登记
-  已随 W2 补上（`contacts.db` v1 归 W2，`calendar.db` v1 归 W1）；`MailComposer.vue` 拆分与
-  `notify`/`search` 接口仍欠，取舍见 `doc/Coremail-Stage3验收报告.md` §7。**W3 起手第一件事**
-  是完成写信区拆分（`MailComposer.vue`），否则两线会在 `MailView.vue` 上抢同一批行；
-  `notify`/`search` 签名等 W4 统一设计。
+- **W0b（已完成 5 项中的 4 项）**：路由/导航骨架随 W1 落地，数据库分库与迁移登记随 W2 补上
+  （`contacts.db` v1 归 W2，`calendar.db` v1 归 W1），写信区已在 W3 起手提交拆成
+  `MailComposer.vue`（只搬 UI，行为不变）；`notify`/`search` 签名等 W4 统一设计。
 
 ### 6.1 明细
 
@@ -109,6 +107,7 @@ W1 + W2 + W3 ─────────────────────► 
 3. **拆分写信组件**
    - 把 `MailView.vue` 的写信区拆为 `MailComposer.vue`（不改行为）；
    - 验收：写信、草稿、附件、发送回归通过。
+   - 现状：2026-12-01 已完成（W3 起手提交）；`MailView` 保留草稿/发送逻辑，组件只做渲染与回传。
 4. **数据库归属与迁移登记**
    - 在本文档维护“下一个可用 `user_version`”；
    - 创建 `calendar.db` 初始化骨架（可选）；
