@@ -19,20 +19,20 @@
         :key="'m:' + member.id"
         class="member-row"
         :class="{ active: oab.selectedMember?.email === member.email }"
-        :style="{ paddingLeft: 26 + depth * 14 + 'px' }"
+        :style="{ paddingLeft: 44 + depth * 14 + 'px' }"
         @click="oab.selectMember(member)"
       >
         <span class="member-name">{{ member.name }}</span>
         <span class="member-mail" :title="member.email">{{ member.email }}</span>
         <span v-if="member.kind === 'X'" class="badge" title="外部联系人">外</span>
       </li>
-      <li v-if="oab.isLoadingMembers(node.dn)" class="tip" :style="{ paddingLeft: 26 + depth * 14 + 'px' }">
+      <li v-if="oab.isLoadingMembers(node.dn)" class="tip" :style="{ paddingLeft: 44 + depth * 14 + 'px' }">
         加载成员…
       </li>
       <li
         v-else-if="oab.membersError(node.dn)"
         class="tip error"
-        :style="{ paddingLeft: 26 + depth * 14 + 'px' }"
+        :style="{ paddingLeft: 44 + depth * 14 + 'px' }"
         @click="oab.loadMembers(node.dn, true)"
       >
         {{ oab.membersError(node.dn) }}（点击重试）
@@ -40,14 +40,14 @@
       <li
         v-else-if="page && page.members.length === 0 && !hasChildren"
         class="tip"
-        :style="{ paddingLeft: 26 + depth * 14 + 'px' }"
+        :style="{ paddingLeft: 44 + depth * 14 + 'px' }"
       >
         该部门没有直属成员
       </li>
       <li
         v-else-if="page && page.total > page.members.length"
         class="tip"
-        :style="{ paddingLeft: 26 + depth * 14 + 'px' }"
+        :style="{ paddingLeft: 44 + depth * 14 + 'px' }"
       >
         仅显示前 {{ page.members.length }} 人（共 {{ page.total }} 人），用搜索查其他人
       </li>
@@ -66,7 +66,7 @@
  * 组织树的一个部门节点（递归）。
  *
  * 为什么递归而不是一次性拍平：部门数量上千，但用户一次只展开几条路径；成员按部门
- * 懒加载，展开时才回源，收起不丢缓存。
+ * 读本地（全量同步时已落库），没同步过的部门才临时回源，收起不丢内存里的快照。
  */
 import { computed } from 'vue'
 import { useContactsOabStore } from '../stores/contactsOab'
@@ -84,6 +84,7 @@ const knownMembers = computed(() => !!page.value && page.value.members.length > 
 
 function onRowClick() {
   oab.selectDept({ dn: props.node.dn, name: props.node.name })
+  // 点节点右侧就要展示成员列表；toggle 会在没有缓存时回源。
   void oab.toggle(props.node.dn)
 }
 </script>

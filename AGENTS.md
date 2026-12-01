@@ -55,7 +55,10 @@ pnpm tauri build   # 打包；需要关窗不退出的常驻版用 pnpm tauri bu
 - 企业通讯录（Coremail OAB）**前端不发请求**：会话 Cookie 是 HttpOnly，只能由 Rust 侧的 `oab_*`
   命令拿（内嵌 WebView 登录一次 → `WebviewWindow::cookies()`），`sid` 只存内存。会话窗口「关闭」
   是隐藏而非销毁，销毁就读不到 Cookie；`oab:*` 端点必须带完整 Web 会话 Cookie，只带
-  `Coremail.sid` 会 `FA_SECURITY`。细节见 `doc/Coremail-Stage3验收报告.md` 与 `LESSONS.md`。
+  `Coremail.sid` 会 `FA_SECURITY`。**页面、写信补全、日程参会人都读本地 `contacts.db`**，只有点
+  「同步」才回源（`oab_sync_all` 全量拉组织树 + 全部部门成员，4 路并发、可中断）；`oab:listEx`
+  的 `dn` 只认 `<根目录>/<部门 id>` 两段，完整路径要先用 `remote_dn` 折算，否则只回空数组。
+  细节见 `doc/Coremail-Stage3验收报告.md` 与 `LESSONS.md`。
 
 ## 文档与验证
 

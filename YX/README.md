@@ -82,10 +82,13 @@
 - 入口：通讯录页顶部「企业通讯录」分栏（`components/EnterpriseContacts.vue`），组织树 + 全公司搜索 + 成员详情
 - 会话：不自己收密码，点「登录」弹出内嵌窗口登录**网页版邮箱**，Rust 侧用 `WebviewWindow::cookies()` 取整份会话 Cookie（`Coremail.sid` / `uid` / `JSESSIONID` 等），之后所有 `oab:*` 请求在 Rust 里直发（`src-tauri/src/oab.rs`）；`sid` 只存内存，不落盘、不回传前端、不进日志
 - 窗口「关闭」= 隐藏：WebView 一销毁 Cookie 就读不到，所以 `CloseRequested` 里 `prevent_close()` + `hide()`，并关掉后台节流让页面保活；真正的退出是「退出会话」（销毁窗口 + 清内存 + 清缓存）
-- 组织树：`oab:getDirectories`（`recursive` + `needChildCount` + `depth:6`，3 个根目录约 3865 个节点）；节点懒加载成员走 `oab:listEx`（不递归，按 `start` 自动翻页，单部门上限 5000 人）
-- 搜索：`oab:searchEx` 必须带 `dn` + `recursive`（`searchKey` 是无效参数），按组织树全部根目录逐个查再按邮箱去重
+- 组织树：`oab:getDirectories`（`recursive` + `needChildCount` + `depth:6`，3 个根目录约 3881 个节点），节点懒加载成员走 `oab:listEx`（不递归，按 `start` 自动翻页，单部门上限 5000 人）
+- **成员 dn 只认两段**：`oab:listEx` 要的是 `<根目录>/<部门 id>`（与网页版 `ztFmt` 一致），本地存的完整路径要先经 `remote_dn` 折算；按完整路径请求不报错、只回空数组
+- 搜索：先查本地 `contacts.db`（姓名/邮箱/账号，离线可用、覆盖全公司）；本地没命中才回 `oab:searchEx`（必须带 `dn` + `recursive`，`searchKey` 无效，每根最多 30 条）
 - 写信补全：`oab:autoMatch`（单数 `attrId`）+ `components/RecipientField.vue`，键盘 ↑↓/Enter/Tab 选择、退格删标签、粘贴自动拆分；补全不可用时静默降级成普通输入框，不阻塞写信
-- 缓存：独立 `contacts.db`（`contacts_store.rs`，schema v1），组织树 7 天、部门成员 24 小时；会话过期不清缓存，树照常可看
+- 缓存：独立 `contacts.db`（`contacts_store.rs`，schema v2），本地优先——页面默认只读本地，点「同步」才回源
+- 同步：`oab_sync_all` 一次拉「组织树 + 所有部门直属成员」（4 路并发，实测约 2 分钟 / 3881 个部门），进度推 `oab-sync-progress`，`oab_cancel_sync` 可中途停并保留已拉到的部分；结束后记 `membersSyncedAt` 与成员总数
+- 会话只影响「能不能同步」：过期时本地数据照旧可看、可搜、可补全
 - 写邮件入口支持 `/mail?to=<邮箱>`（通讯录点「写邮件」即走这里），供后续日程邀请复用
 - 会话链路已于 2026-12-01 人工登录复验通过；冷启动仍需要点一次「登录」让内嵌窗口打开，见 `doc/Coremail-Stage3验收报告.md`
 

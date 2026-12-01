@@ -235,12 +235,29 @@
   binarycookies 格式：`cook` + 页数（大端）+ 每页大小（大端）+ 每页（cookie 数 + 偏移表，
   小端），每条记录里 domain/name/path/value 是相对记录起点的偏移 + NUL 结尾字符串。
 
+## Coremail 自动登录：用系统钥匙串密码在隐藏 WebView 里填表
+
+- **前提**：YX 登录时 `bindLoginPassword` 已把邮箱密码写进系统钥匙串（`mail_save_password`），
+  Rust 侧 `mail::resolve_password(email, None)` 能取到；账号就是 `deriveMailAccount` 的
+  `<登录名>@yuexiu-finance.com`。没保存过密码就只能回退手动窗口。
+- **做法**：`oab_auto_login` 建一个**隐藏**的 `oab-session` 窗口，循环 `eval` 一段填表脚本
+  （`#uid` / `#password` / `#fakePassword` 赋值后点 `button.j-submit`），页面自己走 SM2
+  加密提交；检测到 `Coremail.sid` Cookie 后再 `oab:autoMatch` probe 一次，成功就隐藏窗口。
+- **坑 1：登录页首次访问只设 `tgw_l7_route`，没有 `Coremail.sid`**。所以「`read_jar` 能
+  读到 `Coremail.sid`」就是登录成功的可靠信号，不会在填表前误判。
+- **坑 2：必须等 `document.readyState === 'complete'` 再点**。Coremail 的登录按钮事件由
+  bundle 脚本在 `ready` 里绑定，页面没加载完点击无效；而 `__oabAutoLogin` 标志一旦置位就
+  不会重填，会卡死。
+- **坑 3：probe 失败要区分**。`FA_NEED_VERIFY_CODE` 是二次验证（立刻亮窗口）；其余
+  （重定向中途 / 网络）先当「还没好」，同一份 sid 不重复打服务端，超时再亮窗口。
+
 ## 组织树与搜索的接口形状（别按直觉改）
 
 - `getDirectories` 的 `depth` 必须是 6：`depth:3` 只回 746 个节点，6 才有 3865 个（约
   403 KB / 150 ms），耗时几乎不变。
-- 树里**没有成员**，成员只能按 `dn` 走 `listEx`（不递归，`start/limit`），所以「全公司所有人」
-  视图没做——那等于 3865 次请求。
+- 树里**没有成员**，成员只能按 `dn` 走 `listEx`（不递归，`start/limit`）。全量镜像就是
+  3881 次请求：4 路并发约 2 分钟，落 `contacts.db` 后本地搜索与写信补全都读它，「同步」
+  按钮才回源。别把全量同步放进页面加载路径。
 - `searchEx` 必须带 `dn` + `recursive`，且没有「全库」模式：组织树有三个并列根目录
   （越秀资本 / 集团通讯录 / 特殊账号），要按根逐个查再合并去重。`searchKey` 是**无效参数**
   （会回一批无关的 `gzf.*` 账号）。
@@ -252,6 +269,21 @@
 - 部门成员 `listEx` 单页上限 200，但 `start` 可用：要按 `start += 200` 翻页并**按邮箱去重**。
   服务端一旦忽略 `start`，翻页会原地返回同一页；用“去重后没有新增”作为停止条件，
   不要只靠 `total`，异常 `total` 会把请求拖死（本项目上限 5000 人）。
+
+## `listEx` 只认 `<根>/<部门 id>` 两段 dn（「只有目录没有人员」就是它）
+
+- 组织树里我们存的是**完整路径**（`b/0141d233…/2ed94c40…`，面包屑与主键都靠它），但
+  `oab:listEx` 的 `dn` 只认**两段**：`<根目录>/<部门 id>`，第 7 层的部门也一样。
+- 依据：网页版 `X.fe3ef.js` 里的 `ztFmt` —— 递归时把前缀写成 `_.fn([[/\/.*/,'']])`
+  （取第一段），所以 `id = 根 + '/' + 子id`，`te()` 再把 `e.id` 当 `dn` 传给 `listEx`。
+  按完整路径请求不报错、只回空数组，于是界面上「部门全是空的」，很容易误判成权限问题。
+- 现在的做法：`oab::remote_dn(dn, DnScheme::Flat)` 折算；交互式展开时 Flat 空结果再退回
+  Full 试一次，全量同步则先用几个叶子部门探测，整轮 0 人就换另一种形状重跑。
+- 顺带：`listEx` 的 `returnAttrs` 对象数组、不带 `order`/`condition` 也能拿到人，不要为了
+  「跟网页版一致」硬加 `condition: {field:'@type', operand:['XUL'|'XURL']}`（实测会被
+  `FA_INVALID_PARAMETER` 拒）。
+- 部门 id 在树里不唯一（455 个 id 挂在不同父节点下），所以本地主键必须是 `dn` 全路径，
+  不能拿末段 id 当 `listEx` 的部门标识以外的东西用。
 
 ## iMIP 入站与 RRULE 展开
 

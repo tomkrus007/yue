@@ -31,6 +31,7 @@
         @click="pick(item)"
       >
         <span class="suggest-name">{{ item.name }}</span>
+        <span v-if="item.deptName" class="suggest-dept">{{ item.deptName }}</span>
         <span class="suggest-mail">{{ item.email }}</span>
       </li>
     </ul>
@@ -39,16 +40,16 @@
 
 <script setup lang="ts">
 /**
- * 收件人输入框（写信 / 抄送）。
+ * 收件人输入框（写信 / 抄送 / 日程参会人）。
  *
  * 模型值与旧输入框完全一致：逗号分隔的**纯邮箱**串（`splitAddresses` 只按分隔符切，
  * 带显示名的 `Name <a@b>` 会被切碎），所以草稿、回复、发送链路都不用改。
  *
- * 联想来自企业通讯录 `oab:autoMatch`：没登录通讯录会话时第一条请求会立刻失败，
- * 组件随即进入「纯文本框」模式并且不再重试，不影响原有手动输入。
+ * 联想先查本地通讯录（`contacts.db`，离线也能用、覆盖全公司），本地没命中才回源
+ * `oab:autoMatch`；两者都不可用时退化成普通输入框，不阻塞写信。
  */
 import { computed, nextTick, ref } from 'vue'
-import { oabAutoMatch, type OabMember } from '../services/oab'
+import { oabAutoMatch, oabSearchLocal, type OabMember, type OabMemberHit } from '../services/oab'
 
 const props = withDefaults(
   defineProps<{
@@ -70,11 +71,11 @@ const COMMIT = /[,;，；]/
 
 const draft = ref('')
 const inputEl = ref<HTMLInputElement | null>(null)
-const suggestions = ref<OabMember[]>([])
+const suggestions = ref<OabMemberHit[]>([])
 const activeIndex = ref(-1)
 /** 输入框是否展开联想（打字后为 true，选中/失焦后收起）。 */
 const open = ref(false)
-/** 通讯录会话不可用：latched 之后不再请求。 */
+/** 通讯录会话不可用：latched 之后不再回源（本地库照样能查）。 */
 const offline = ref(false)
 /** 已选过的成员名，用于列表里显示「张三 <a@b>」中的名字。 */
 const names = ref<Record<string, string>>({})
@@ -160,26 +161,40 @@ function onInput(event: Event) {
 }
 
 async function query(keyword: string) {
+  // 本地库先来：不联网、覆盖全公司，登录与否都能用
+  const local = await oabSearchLocal(keyword, { limit: props.limit }).catch(() => null)
+  if (draft.value.trim() !== keyword) return
+  if (local && local.length) {
+    applySuggestions(local)
+    return
+  }
+  if (offline.value) {
+    applySuggestions([])
+    return
+  }
   try {
     const found = await oabAutoMatch(keyword, { limit: props.limit })
     if (draft.value.trim() !== keyword) return
-    suggestions.value = found.filter(
-      (item) => !tokens.value.some((token) => token.toLowerCase() === item.email.toLowerCase()),
-    )
-    for (const item of suggestions.value) {
-      if (item.name) names.value = { ...names.value, [item.email.toLowerCase()]: item.name }
-    }
-    activeIndex.value = suggestions.value.length ? 0 : -1
-    open.value = suggestions.value.length > 0
+    applySuggestions(found.map((item) => ({ ...item, deptDn: '', deptName: '' })))
   } catch {
     // 没登录通讯录 / 网络不通：静默退化成普通输入框
     offline.value = true
-    open.value = false
-    suggestions.value = []
+    applySuggestions([])
   }
 }
 
-function pick(item: OabMember) {
+function applySuggestions(found: OabMemberHit[]) {
+  suggestions.value = found.filter(
+    (item) => !tokens.value.some((token) => token.toLowerCase() === item.email.toLowerCase()),
+  )
+  for (const item of suggestions.value) {
+    if (item.name) names.value = { ...names.value, [item.email.toLowerCase()]: item.name }
+  }
+  activeIndex.value = suggestions.value.length ? 0 : -1
+  open.value = suggestions.value.length > 0
+}
+
+function pick(item: OabMember | OabMemberHit) {
   addToken(item.email)
   if (item.name) names.value = { ...names.value, [item.email.toLowerCase()]: item.name }
   draft.value = ''
@@ -309,5 +324,13 @@ function onBlur() {
 }
 .suggest li.active { background: var(--bg-subtle); }
 .suggest-name { flex-shrink: 0; font-weight: 500; }
+.suggest-dept {
+  color: var(--text-muted);
+  font-size: 11px;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .suggest-mail { color: var(--text-muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
 </style>
