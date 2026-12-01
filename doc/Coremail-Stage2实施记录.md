@@ -19,6 +19,7 @@ Stage 2 的 CalDAV 主体已落地并在真实账号上完成创建 / 读取 / �
 | 本地 `calendar.db`（独立库，v1） | 完成 | 737 行，`user_version=1` |
 | 月视图 / 周视图 | 完成（周视图为看板式，非小时网格） | 真机切换、事件渲染 |
 | 新建 / 编辑 / 删除事件 | 完成 | UI 操作 + 服务端 200/204/404 复核 |
+| 撤销会议（取消已发邀请） | 完成 | `calendar_cancel`：`STATUS:CANCELLED` + `SEQUENCE` 递增写回 CalDAV，并发 iMIP `METHOD:CANCEL`；单测覆盖 ICS/MIME，CalDAV 侧有 `live_caldav_cancel_marks_status`（默认忽略） |
 | iMIP `REQUEST` 发送 | 完成 | Sent Items 收到 `text/calendar; method=REQUEST` |
 | iMIP 入站自动处理 | 完成 | 打开邮件时识别 `text/calendar`：`REPLY` 回写 PARTSTAT、`CANCEL` 标记取消、`REQUEST` 导入本地 |
 | RRULE 系列展开 | 完成（常用子集） | `DAILY`/`WEEKLY`/`MONTHLY` + `INTERVAL`/`COUNT`/`UNTIL`/`BYDAY`/`BYMONTHDAY`；`RECURRENCE-ID` 覆盖与单次取消 |
@@ -124,6 +125,9 @@ CM_USER=... CM_PASSWORD=... cargo test --lib calendar::tests::live_caldav_write_
 - **列表缓存**：新建事件在 600 秒内即使服务端列表暂时看不到也不会被本地删除；
   远端删除也需要等下一轮同步超过宽限期才消失。
 - **附件/大日程**：`calendar-data` 整条拉取，未做单事件分段；737 条约 5 MB，首轮可接受。
+- **撤销只能整场/整系列**：`calendar_cancel` 发的是不带 `RECURRENCE-ID` 的主实例取消，
+  参会人客户端会把整个系列标掉；「只取消某一次」需要 `EXDATE` + 带 `RECURRENCE-ID` 的
+  CANCEL，没做。只有组织者能撤销，参会人只能删除自己的副本。
 - **iMIP 只在打开邮件时处理**：同步列表不预取正文，所以入站回执要等用户在 YX 里打开该邮件
   （网页版/其他客户端处理过的回执不会提前反映到本地）。
 

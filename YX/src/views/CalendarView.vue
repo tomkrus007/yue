@@ -97,7 +97,7 @@
           </div>
         </div>
 
-        <div v-if="isOrganizer" class="invite">
+        <div v-if="isOrganizer && selected.status !== 'CANCELLED'" class="invite">
           <label>邀请参会人</label>
           <RecipientField v-model="inviteTo" placeholder="输入姓名或邮箱联想" :limit="6" />
           <input v-model="inviteMessage" placeholder="附言（可选）" />
@@ -105,13 +105,29 @@
             {{ sending ? '发送中…' : '发送邀请' }}
           </button>
         </div>
-        <p v-else class="forward-hint">
+        <p v-else-if="!isOrganizer" class="forward-hint">
           这是别人发来的日程。需要把会议转给别人时，用下方「转发」选择新的收件人。
         </p>
       </div>
       <footer class="detail-foot">
+        <p v-if="canCancel" class="foot-hint">撤销会通知 {{ cancelTargets }} 位参会人</p>
+        <p
+          v-else-if="isOrganizer && selected.status !== 'CANCELLED' && selected.attendees.length"
+          class="foot-hint"
+        >
+          删除不会通知参会人，取消会议请用「撤销会议」
+        </p>
         <button class="ghost" @click="openForward">转发</button>
-        <button class="ghost" @click="openEdit(selected)">编辑</button>
+        <button
+          v-if="selected.status !== 'CANCELLED'"
+          class="ghost"
+          @click="openEdit(selected)"
+        >
+          编辑
+        </button>
+        <button v-if="canCancel" class="danger outline" :disabled="cancelling" @click="cancelSelected">
+          {{ cancelling ? '撤销中…' : cancelArmed ? '确认撤销会议' : '撤销会议' }}
+        </button>
         <button class="danger" @click="removeSelected">
           {{ deleteArmed ? '确认删除' : '删除' }}
         </button>
@@ -189,6 +205,7 @@ import SideNav from '../components/SideNav.vue'
 import RecipientField from '../components/RecipientField.vue'
 import { loadAccount, type MailAccount } from '../services/mail'
 import {
+  calendarCancel,
   calendarCreate,
   calendarDelete,
   calendarEvents,
@@ -228,6 +245,9 @@ const forward = reactive({
 })
 const deleteArmed = ref(false)
 let deleteTimer: ReturnType<typeof setTimeout> | null = null
+const cancelArmed = ref(false)
+const cancelling = ref(false)
+let cancelTimer: ReturnType<typeof setTimeout> | null = null
 
 const form = reactive({
   open: false,
@@ -249,8 +269,12 @@ const form = reactive({
 /** 组织者才是自己能发邀请的人；别人发来的日程不显示「发送邀请」。 */
 const isOrganizer = computed(() => {
   const email = account.value?.email.trim().toLowerCase()
-  if (!email || !selected.value) return false
-  return organizerEmail(selected.value) === email
+  const event = selected.value
+  if (!email || !event) return false
+  const organizer = organizerEmail(event)
+  // 老数据可能没有 ORGANIZER，按自己组织处理（与 Rust 侧撤销判断一致）。
+  if (!organizer) return true
+  return organizer === email
 })
 
 function organizerEmail(event: CalendarEvent): string {
@@ -689,6 +713,59 @@ async function submitForward(): Promise<void> {
   }
 }
 
+/** 能撤销的只有：自己是组织者、还没取消过、且确实有别的参会人。 */
+const cancelTargets = computed(() => {
+  const event = selected.value
+  if (!event) return 0
+  // 与 Rust 侧 `cancel_recipients` 一致：去掉自己和空地址，按邮箱去重
+  const me = (account.value?.email || event.organizer || '').toLowerCase()
+  return new Set(
+    event.attendees
+      .map((person) => person.email.trim().toLowerCase())
+      .filter((email) => email && email !== me),
+  ).size
+})
+
+const canCancel = computed(() => {
+  const event = selected.value
+  if (!event) return false
+  return isOrganizer.value && event.status !== 'CANCELLED' && cancelTargets.value > 0
+})
+
+/** 撤销会议：两段式确认（和删除一致，macOS WebView 没有原生 confirm）。 */
+function cancelSelected(): void {
+  if (!account.value || !selected.value || cancelling.value) return
+  if (!cancelArmed.value) {
+    cancelArmed.value = true
+    if (cancelTimer) clearTimeout(cancelTimer)
+    cancelTimer = setTimeout(() => {
+      cancelArmed.value = false
+    }, 3000)
+    return
+  }
+  const href = selected.value.href
+  cancelArmed.value = false
+  cancelling.value = true
+  error.value = ''
+  notice.value = ''
+  void (async () => {
+    try {
+      const result = await calendarCancel(account.value as MailAccount, href)
+      if (result.event) selected.value = result.event
+      if (result.warning) notice.value = `会议已撤销，但${result.warning}`
+      else
+        notice.value = result.notified
+          ? `会议已撤销，已通知 ${result.notified} 位参会人`
+          : '会议已撤销'
+      await load()
+    } catch (e) {
+      error.value = messageOf(e)
+    } finally {
+      cancelling.value = false
+    }
+  })()
+}
+
 function removeSelected(): void {
   if (!account.value || !selected.value) return
   if (!deleteArmed.value) {
@@ -1059,7 +1136,20 @@ button:disabled {
   display: flex;
   gap: 8px;
   justify-content: flex-end;
+  align-items: center;
 }
+.foot-hint {
+  margin-right: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+.detail-foot button.outline {
+  background: transparent;
+  color: var(--danger);
+  border: 1px solid var(--danger);
+}
+.detail-foot button.outline:hover { background: var(--danger-soft); }
 button.danger {
   height: 26px;
   padding: 0 10px;
