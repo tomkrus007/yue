@@ -25,6 +25,22 @@
       <small v-if="mentionCount" class="nav-badge">{{ mentionCount > 99 ? '99+' : mentionCount }}</small>
     </button>
 
+    <router-link to="/mail" :class="['nav-item', { active: active === 'mail' }]" title="邮件">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2.5" y="5" width="19" height="14" rx="2.5" />
+        <path d="m3.5 7 8.5 6 8.5-6" />
+      </svg>
+      <small v-if="mailUnreadTotal" class="nav-badge">{{ mailUnreadTotal > 99 ? '99+' : mailUnreadTotal }}</small>
+    </router-link>
+
+    <router-link to="/calendar" :class="['nav-item', { active: active === 'calendar' }]" title="日程">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3.5" y="5" width="17" height="15" rx="2.5" />
+        <path d="M3.5 9.5h17M8 3v4M16 3v4" />
+        <path d="M7.5 13h3M13.5 13h3M7.5 16.5h3M13.5 16.5h3" />
+      </svg>
+    </router-link>
+
     <router-link to="/contacts" :class="['nav-item', { active: active === 'contacts' }]" title="通讯录">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M16 20v-1.6a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4V20" />
@@ -104,9 +120,10 @@ import { useWeMeetStore } from '../stores/wemeet'
 import { useUpdatesStore } from '../stores/updates'
 import ConnectionStatus from './ConnectionStatus.vue'
 import { useCapabilities } from '../services/platform'
+import { mailUnreadTotal } from '../stores/mailUnread'
 
 withDefaults(defineProps<{
-  active: 'chat' | 'contacts' | 'disk' | 'apps' | 'zt' | 'wemeet'
+  active: 'chat' | 'mail' | 'calendar' | 'contacts' | 'disk' | 'apps' | 'zt' | 'wemeet'
   /** 传入待处理 @ 数量时显示提醒中心入口；null 表示该页面不显示 */
   mentionCount?: number | null
 }>(), { mentionCount: null })

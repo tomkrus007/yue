@@ -1,7 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, computed, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { getCurrentWindow } from '@tauri-apps/api/window'
 import { ensureNotificationPermission, notifyMessage } from '../services/notifications'
 import {
   imClient,
@@ -39,6 +38,7 @@ import {
 import type { PersistedMessage } from '../services/im/store'
 import { useMentionsStore } from './mentions'
 import { useReceiptAudienceStore } from './receipts'
+import { setImUnread } from './badges'
 import { groupService, type GroupDetail } from '../services/group-client'
 import {
   addPin,
@@ -254,13 +254,8 @@ export const useImStore = defineStore('im', () => {
     .filter(([id]) => !(id in hiddenSessions.value) && !muted.value.has(id) && !folded.value.has(id))
     .reduce((sum, [, count]) => sum + count, 0))
   watch(trayUnread, (count) => {
-    // Dock 角标与托盘共用同一套未读口径（排除免打扰、折叠和已移除会话）。
-    void getCurrentWindow()
-      .setBadgeCount(count > 0 ? count : undefined)
-      .catch((e) => log('[提醒诊断] Dock 未读角标更新失败：' + String(e)))
-    invoke('set_tray_unread', { count })
-      .then(() => log(`[提醒诊断] 托盘未读已更新：${count}`))
-      .catch((e) => log('[提醒诊断] 托盘未读更新失败：' + String(e)))
+    // 只上报本业务未读；托盘/Dock 角标由 badges store 与邮件未读合并后统一写。
+    setImUnread(count)
   }, { immediate: true })
   let lastSoundAt = 0
 
@@ -778,6 +773,8 @@ export const useImStore = defineStore('im', () => {
       markUnread(session.id)
     }
     if (recent.length || unreadRows.length) log(`本地缓存已恢复：${recent.length} 条消息`)
+    // 折叠状态可能比未读先恢复，这里补一次口径同步。
+    syncFoldedReminders()
   }
 
   function startHydration(): Promise<void> {
@@ -803,6 +800,25 @@ export const useImStore = defineStore('im', () => {
   function persistPinned(): void {
     writeJson(STORAGE_KEYS.imPinned, pinned.value)
   }
+
+  /**
+   * 折叠会话不参与未读/@ 计数：收到的消息不计数，已计的也清掉；
+   * @ 提醒中心同步隐藏这些会话（展开后恢复）。
+   */
+  function syncFoldedReminders(): void {
+    mentions.setHiddenSessions(folded.value)
+    let changed = false
+    for (const id of folded.value) {
+      if (!(id in unread.value) && !(id in unreadAt.value)) continue
+      delete unread.value[id]
+      delete unreadAt.value[id]
+      markUnread(id, true)
+      changed = true
+    }
+    if (changed) persistUnread()
+  }
+  // 折叠状态有多处入口（本地缓存、服务端同步、手动折叠/展开），统一在这里收口。
+  watch(folded, syncFoldedReminders, { deep: true })
 
   function persistGroupMeta(): void {
     writeJson(STORAGE_KEYS.imGroupMeta, [...groupMeta.value])
@@ -953,7 +969,10 @@ export const useImStore = defineStore('im', () => {
     applyRecall(item)
     messages.value.push(item)
     messageIndex.set(item.msg_id, item)
-    mentions.observe(item, { id: ref.id, name: ref.name, type: ref.type })
+    // 折叠会话不做 @ 计数，也不进 @ 提醒中心。
+    if (!folded.value.has(ref.id)) {
+      mentions.observe(item, { id: ref.id, name: ref.name, type: ref.type })
+    }
 
     const fromThisDevice =
       !!msg.from_device && msg.from_device === authService.getDeviceId()
@@ -1003,6 +1022,7 @@ export const useImStore = defineStore('im', () => {
       notifyFlag &&
       incoming &&
       (!chatActive.value || currentSessionId.value !== ref.id) &&
+      !folded.value.has(ref.id) &&
       !isServiceAccount({ type: ref.type }) &&
       !unreadIds.value.has(msg.msg_id) &&
       (!sessionMuted || atMe)
@@ -1184,7 +1204,7 @@ export const useImStore = defineStore('im', () => {
     applyRecall(item)
     messages.value.push(item)
     messageIndex.set(item.msg_id, item)
-    mentions.observe(item, session, true)
+    if (!folded.value.has(session.id)) mentions.observe(item, session, true)
     persistMessages(item)
     return true
   }
@@ -2163,7 +2183,8 @@ export const useImStore = defineStore('im', () => {
     else muted.value.delete(id)
     persistMuted()
     // 显式开启免打扰时只调整目标会话，不能清理其他会话的未读。
-    if (on) {
+    // 折叠会话本来就不计未读，保持不变。
+    if (on && !folded.value.has(id)) {
       const keep = unreadAt.value[id] || 0
       if (keep > 0) unread.value[id] = keep
       else delete unread.value[id]

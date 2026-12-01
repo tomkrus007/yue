@@ -168,3 +168,206 @@
 - **原因**：这句是 `tauri-plugin-updater` 的 `Error::ReleaseNotFound`，条件是端点返回**非 2xx**（网络/TLS 失败会另报 reqwest 错误）。Release 一旦被 build job 公开就成了 `releases/latest`，而 `latest.json` 要等 `manifest` job 跑完才挂上去，中间这几分钟端点就是 404；任一平台打包失败导致 `manifest` 被 skip 时，这个 404 会永久存在。
 - **做法**：CI 改「草稿 → 发布」两段式（build job `draft: true`，manifest job 挂完清单再 `draft: false`），`releases/latest` 永远只在清单就绪后才切过去；客户端把该文案译成「暂时无法获取更新信息，请稍后重试」，原文只打控制台。
 - **排查顺序**：先看 `gh run list` / Actions 里 build 与 manifest 的时间差、`releases?per_page=5` 的 asset `created_at`，再看本机网络。curl 通 ≠ 客户端当时通。
+
+## 已发布的 SQLite 迁移版本号不能再往里加列
+
+- **现象**：邮件同步报 `table mail_messages has no column named thread_index`，但代码里明明有 `ALTER TABLE ... ADD COLUMN thread_index`。
+- **原因**：`mail.db` 的 v6 迁移最初只加 `threaded`，跑过一次后 `user_version` 已是 6；后来需要 `thread_index` 时直接改 v6 的语句，版本号没变，`if version < 6` 不再成立，列永远加不上，写入直接失败。
+- **做法**：迁移以发布过的版本号为界只增不改；需要补列时新开版本（如 v7）并用 `PRAGMA table_info` 检查列是否存在再 `ADD COLUMN`（SQLite 没有 `ADD COLUMN IF NOT EXISTS`），让「版本已打标但列缺失」的库自愈。
+- **自测**：加一个用旧 schema + 新 `user_version` 建库、再跑 `migrate` 的单测，断言缺的列被补上、版本号前进。
+
+## Coremail 不支持 IMAP MOVE，且 EXPUNGE 后 UID SEARCH 有可见性延迟
+
+- **现象**：`mail_move` 直接调 `uid_mv` 报 `BAD command not support`；降级 COPY + `\Deleted` + `UID EXPUNGE` 返回 OK，但同一条连接里 `UID SEARCH ALL` 仍能看到刚删的 UID。
+- **原因**：Coremail 的 `CAPABILITY` 只广告 `IMAP4REV1 XLIST SPECIAL-USE ID LITERAL+ STARTTLS APPENDLIMIT=20971520 UIDPLUS`，没有 `MOVE`；`UID EXPUNGE` 在当前会话的 SEARCH 视图里有延迟，重连后立即正确。`SELECT` 返回的 `EXISTS` 对刚 COPY 过的文件夹也可能短暂为 0，但 `UID SEARCH` 正常。
+- **做法**：移动前先读 `CAPABILITY`，有 `MOVE` 才用 `UID MOVE`，否则固定 COPY + `\Deleted` + `UID EXPUNGE`（`UID EXPUNGE` 失败再退回全文件夹 `EXPUNGE`）。验收/自测不要在同一条连接里断言删除生效：操作后 `logout`，新连接再 `SELECT` + `UID SEARCH` 确认；也不要只信 `SELECT EXISTS`，它对新建/刚写入的文件夹会短暂报 0。真实演练见 `mail.rs` 的 `live_move_delete_in_temp_mailbox`（默认 `#[ignore]`）。
+
+## 用 macOS Accessibility 自动点验 Tauri WebView 的注意点
+
+- **窗口可能“存在但拿不到”**：重启后 `System Events` 一开始 `count of windows` 为 0，用 `AXUIElementCreateApplication(pid)` 直接读 `AXWindows` 也是 0；窗口真正挂好后再读即可。托盘/隐藏逻辑下不要用「0 窗口」判定应用没启动。
+- **用 Swift + `AXUIElement` 而不是 AppleScript 深路径**：WebView 层级深且会随页面切换变化，内联长路径很容易 `-1719/-10003`；写一个小工具按 role/title/description 递归找元素，稳定得多。AppleScript 里 `row` 是保留字，变量不要叫 `row`。
+- **AX 树只暴露部分文本**：邮件列表行通常只有发送人/时间，主题在更深层或被合并；`AXStaticText` 的 `AXValue` 往往是实际文案，`AXTitle` 为空。
+- **HTML `<select>` 不能靠 `AXValue` 赋值**：`AXPopUpButton` 的 `AXValue` 可写但不会生效；要先对控件做真实鼠标点击（`CGEvent`）展开菜单，再对 `AXMenuItem` 执行 `AXPress`，最后点「移动」等提交按钮。`AXMenuItem` 需要单独一次点击，不会自动提交表单。
+- **二次确认按钮有时限**：删除确认 3 秒过期，必须在同一条命令里连续点「删除 → 确认删除」，分两次工具调用通常来不及。
+
+## Coremail CalDAV 实测坑（Stage 2）
+
+- **`If-Match` 不可用**：对已有事件带 `If-Match: "<etag>"` 的 PUT/DELETE 会被 nginx 回 `412 Precondition Failed`，前端表现为 403 + HTML 错误页。只能不带条件头做最后写入胜出；新建可用 `If-None-Match: *`。
+- **集合列表有缓存**：PUT 成功后立刻 `GET` 单事件是 200、单资源 `PROPFIND` 也有 etag，但集合 `PROPFIND Depth:1` 可能暂时看不到新 href。同步删除必须加宽限期（本项目 600 秒），否则刚建的事件会被下一轮“对齐删除”掉。
+- **`calendar-multiget` 可用，`calendar-query + time-range` 不可用**：增量同步用 `ctag` + 每事件 `etag`，只对变化 href 发 multiget，不要按时间窗查询服务端。
+- **Cookie 亲和**：前置代理按 `tgw_l7_route` 做后端亲和，写请求要复用发现阶段的 Cookie；新连接只读可能正常，写会随机 500/404。
+- **重复 DTSTART**：Coremail 可能给同一个 VEVENT 写两条 DTSTART（一条 1970 占位、一条真实 TZID）。解析时按“后出现的覆盖前面的”，并允许 DTSTART 重复。
+
+## 用 Accessibility 填 Chromium 表单的坑
+
+- **`AXValue` 写不进去不等于失败**：`AXDateTimeArea`（HTML `input[type=date/time]`）执行 `AXUIElementSetAttributeValue(kAXValue)` 返回 0，但值不变；日期/时间要先用 `AXPress` + `AXFocused=true` 聚焦，再模拟键盘，或改用“点日期格子预填”的方式绕开。
+- **写 AXValue 会写到当前焦点元素**：对未聚焦的输入框设 `AXValue`，值可能落到别的已聚焦输入框（本次表现为地点写进了主题）。正确顺序是：先 `AXPress` 目标输入框，再 `AXFocused=true`，再 `AXValue`；每步之间留 100–200ms。
+- **按钮 `contains` 匹配会误点**：事件卡片的 accessible name 里含主题，按“删除”“取消”做 contains 会先命中卡片或“已取消”事件。自动化工具应优先精确匹配 `AXTitle`，找不到再退回 contains。
+- **二次确认计时器**：删除“确认”只有 3 秒，必须在同一条脚本里连续点击两次，跨工具调用通常已过期。
+
+## Coremail 企业通讯录（`oab:*`）只能靠内嵌 WebView 拿会话
+
+- **现象**：`POST https://mail.yuexiu-finance.com/coremail/oab:getDirectories` 是 404；改成
+  `/coremail/s?func=oab:getDirectories&sid=<sid>` 只带 `Coremail.sid` 又返回
+  `FA_SECURITY: Cookie not matched!`（HTTP 202）。用 Chrome 复用整份 Cookie 能通，但会话一过期就
+  只能报 `FA_INVALID_SESSION`，看不出是过期还是协议错。
+- **原因**：端点是 Coremail 的通用 RPC 网关（`?func=` 指定方法），网关要求**完整 Web 会话
+  Cookie**（`Coremail.sid`、`uid`、`JSESSIONID`、`tgw_l7_route`、`X-BackEndCookie` …），
+  少一个就判 `FA_SECURITY`。`uid` 的值是 URL 编码的邮箱（`%40`），解码后才能当账号标识。
+- **做法**：`sid`/Cookie 是 HttpOnly，页面 JS 读不到，浏览器外也拼不出。所以开一个**内嵌
+  WebView 窗口**让用户登录一次网页版邮箱，Rust 侧 `WebviewWindow::cookies()`（wry 走
+  `WKHTTPCookieStore.getAllCookies`）整份读出，之后所有 `oab:*` 请求都在 Rust 里用 `reqwest`
+  发（不进前端、不用加 capability 白名单）。请求头照探测脚本：`Accept: text/x-json`、
+  `Content-Type: text/x-json; tz="Asia/Shanghai"`、`Referer: .../coremail/XT/index.jsp?sid=`。
+
+## Tauri 的 `cookies()` 挂在 webview 上，窗口一销毁会话就没了
+
+- **现象**：会话窗口第一次关闭后 `oab_status` 立刻变 `closed`；`destroy` 后再想读 Cookie 无从读起。
+- **原因**：`WebviewWindow::cookies()` / `cookies_for_url()` 是 webview 的方法，没有「拿 AppHandle
+  读 WebKit Cookie 仓库」的公开 API；窗口销毁 = webview 销毁。
+- **做法**：会话窗口的 `CloseRequested` 里 `prevent_close()` + `hide()`，并加
+  `background_throttling(BackgroundThrottlingPolicy::Disabled)` 让隐藏后页面心跳继续跑；
+  只有「退出会话」才 `destroy()`。冷启动后由于没有窗口，状态只能是 `closed`，但 Cookie 在
+  WebKit 仓库里是持久的，点一次「登录」会直接落到已登录首页。
+- **验收技巧**：WKWebView 的 Cookie 存在 `~/Library/HTTPStorages/<bundle-id>.binarycookies`，
+  **不加密**（与 Chrome 的 v10 不同）。`scripts/coremail-probe/oab_rpc_probe.py --from-app`
+  就靠解析它来复验「应用内登录得到的会话」，不用碰钥匙串。
+  binarycookies 格式：`cook` + 页数（大端）+ 每页大小（大端）+ 每页（cookie 数 + 偏移表，
+  小端），每条记录里 domain/name/path/value 是相对记录起点的偏移 + NUL 结尾字符串。
+
+## 组织树与搜索的接口形状（别按直觉改）
+
+- `getDirectories` 的 `depth` 必须是 6：`depth:3` 只回 746 个节点，6 才有 3865 个（约
+  403 KB / 150 ms），耗时几乎不变。
+- 树里**没有成员**，成员只能按 `dn` 走 `listEx`（不递归，`start/limit`），所以「全公司所有人」
+  视图没做——那等于 3865 次请求。
+- `searchEx` 必须带 `dn` + `recursive`，且没有「全库」模式：组织树有三个并列根目录
+  （越秀资本 / 集团通讯录 / 特殊账号），要按根逐个查再合并去重。`searchKey` 是**无效参数**
+  （会回一批无关的 `gzf.*` 账号）。
+- 返回形状不统一：`searchEx` 回**纯邮箱字符串**数组，`listEx`/`autoMatch` 回**对象**
+  （`@id`/`@type`/`email`/`true_name`）。`autoMatch` 的参数是单数 `attrId`，`getDirectories`
+  是复数 `attrIds`。
+- 会话失效时常返回整张 HTML 登录页（HTTP 200/202 都可能）：非 JSON 响应一律按服务端错误报，
+  并把状态码和片段带上，否则只会得到「未知错误」。
+- 部门成员 `listEx` 单页上限 200，但 `start` 可用：要按 `start += 200` 翻页并**按邮箱去重**。
+  服务端一旦忽略 `start`，翻页会原地返回同一页；用“去重后没有新增”作为停止条件，
+  不要只靠 `total`，异常 `total` 会把请求拖死（本项目上限 5000 人）。
+
+## iMIP 入站与 RRULE 展开
+
+- `mail-parser` 的 `attachments()` 会包含 `text/calendar`，但“整封就是日历”的邮件会落在
+  `text_bodies()` 里；两个入口都要看，且只把 `trim_start()` 后以 `BEGIN:VCALENDAR` 开头的
+  文本当日历，避免把正文里引用的邀请当成入站回执。
+- 入站处理放在打开邮件（`mail_body`）时最省事：同步列表只拉 `BODY.PEEK[HEADER]`，不预取正文；
+  要在同步时自动处理就必须额外拉全信，成本和阻塞都更高。
+- `REQUEST` 导入本地用 `href = imip:<uid>` 临时副本，CalDAV 同步拿到真实 href 后按 UID 清理；
+  否则会跟服务端事件重复显示。
+- `build_ics` 必须回写 `RRULE`，否则“编辑一次循环会议”就会把系列规则悄悄删掉。
+- `RECURRENCE-ID` 的原实例时间要用同一套 TZID 解析，才能和展开出来的实例对齐；
+  单次取消（`STATUS:CANCELLED`）应跳过该实例，不能把整条系列标成取消。
+- 展开必须同时受 `COUNT`/`UNTIL`/查询窗口约束，并设迭代上限；否则无 `COUNT`/`UNTIL` 的
+  系列会把查询拖成死循环。
+
+## IMAP 连接复用
+
+- 池化后命令末尾必须去掉 `session.logout()`：它会主动断开并在服务端登出，池里只剩死连接。
+  连接由 `PooledSession` 的 `Drop` 归还，别再手工关。
+- 借出前用 `NOOP` 探活最省事：服务端的 idle 超时通常比本地判断短，只按自己设的空闲时间
+  判断会拿到“看起来还在、其实已断”的连接；探活失败就丢弃重连。
+- 命令失败时不要自动重放动作。错误到业务层已经变成字符串，分不清「业务失败」和「连接断了」，
+  重放 `MOVE`/删除可能产生重复副作用；让坏连接在下一次 `NOOP` 时被淘汰即可。
+- 密码指纹只用来判断“要不要复用”，不是安全边界，也不落盘；改密码后必须重建会话。
+
+## IMAP 分段取附件
+
+- 分片编号不能自己拍：先 `FETCH ... (BODYSTRUCTURE)`，把叶子按 MIME 文档顺序摊平，
+  `multipart` 的第 N 个子部件编号就是 `N`，单部件邮件整体是 `1`；嵌套时逐层拼 `1.3`。
+- `mail-parser` 的 `attachments()` 与 IMAP 叶子不是一一对应（内嵌图片、`multipart/related`
+  的 inline 部件归类不同）。所以别拿 `index` 直接当分片号，用缓存的附件名去匹配；
+  同名多个再按「传输编码后的长度」排序；实在不确定就回落整封下载，不要猜。
+- 参数里的文件名可能是 RFC 2047 编码字或 RFC 2231 扩展，直接比较会全部错过。
+  借 `mail-parser` 同一个解码器（塞一个假的 `Content-Type` 头再取 `attachment_name()`），
+  才能和界面上显示的名字对上。
+- 分段取到的是**未解码**的传输编码字节，必须按 `BODYSTRUCTURE` 里的 `transfer_encoding`
+  自己解（base64 / quoted-printable）；忘了解就会存出一个带换行的 base64 文本文件。
+
+## 服务端草稿 APPEND
+
+- IMAP 没有「替换」：改草稿只能先删旧副本再 `APPEND`。别存 UID 就完事——一旦本地映射丢了
+  就会在草稿箱堆多份。做法是给草稿一个**由本地 id 推导的固定 `Message-ID`**，每次推送先
+  `UID SEARCH HEADER Message-ID` 把旧的删掉，映射只当加速用。
+- `lettre` 的 `Message::builder()` 不设 `Message-ID` 时会自动生成一个，所以推草稿必须在
+  builder 阶段 `message_id(Some(...))` 覆盖；拼好的 `Message` 不能再改头。
+- `APPEND` 要带 `\Draft` 标志，否则 Coremail 网页端不会把它当草稿。`\Seen` 一起给上，
+  免得草稿箱冒出未读数。
+- 删旧副本只用 `UID EXPUNGE`，**不要**退回整文件夹 `EXPUNGE`：别的客户端可能已经给
+  其它邮件打了 `\Deleted`，全量清理会连它们一起删掉。服务器不支持就留着标记。
+- `imap` crate 的 `append` 不返回 `APPENDUID`，UID 只能 `APPEND` 后自己 `SEARCH` 回来；
+  搜不到（服务器不认 `SEARCH HEADER`）时返回 0、不写映射，功能不受影响。
+
+## 离线发件箱
+
+- **不要自动重试发信**。lettre 的 `is_transient()/is_timeout()/is_transport_shutdown()` 只说明
+  「结果未知」，服务器可能已经投递；自动重发必然产生重复邮件。只能让用户手动点重试，
+  并保留「先查已发送」的提示。
+- 队列里存整封信（正文 + 附件本地路径 + 线程头），不要只存一个 draft id：草稿会被改、
+  会被删，发件箱必须是一份不会再变的快照。转移进发件箱后要把对应草稿删掉，否则两处都有。
+
+## 邮件 UI 与批量操作
+
+- 全局 `button { background: var(--primary); color: #fff }` 会让所有只写了 `color` 的局部按钮
+  继承橙底；`ghost` / `icon-btn` / `draft-remove` / `link` / `back` / `attach-chip` 这类
+  看起来「没有背景」的类，必须在自己的 scoped 样式里显式 `background` 和 `padding`，
+  否则文字会和底色撞在一起。
+- 批量删除只在同一文件夹内合并 UID，别把跨文件夹补齐的会话成员一起删；「清空垃圾箱」
+  要服务端 `UID SEARCH ALL` 拿全量 UID，不能只清当前已加载的几页。
+- 有回收站时批量删除仍然走「移入 Trash」；只有当前文件夹本身就是 Trash 才打 `\Deleted`
+  并 `UID EXPUNGE`，且仍然不要整文件夹 `EXPUNGE`。
+
+## 日历集合与转发
+
+- `calendar_events` 必须按当前选中的集合过滤，否则选择器只是摆设、系统日历里的事件会混进来；
+  邮件里临时导入的 `imip:` 副本没有真实集合，过滤时要显式带上。
+- Coremail/Exchange 会把「同步问题 / 冲突 / 本地失败 / 服务器失败」也暴露成 CalDAV 集合，
+  发现阶段就要跳过；客户端没有安全的删除这些服务端系统集合的接口，隐藏比删除稳。
+- iMIP 的 `ORGANIZER` 常只有 `CN`，邮箱在原始 ICS 的 `ORGANIZER:mailto:` 里；判断「是不是
+  自己组织的」和转发时保留组织者，都要从原始 ICS 补邮箱，不能拿 `CN` 和登录邮箱直接比。
+- 收到的邀请只有组织者能发 `REQUEST`；转发要用独立命令并保留原组织者，不能复用
+  「发送邀请」把自己写成组织者。
+
+## 删除日程 ≠ 撤销会议：iMIP CANCEL 的三个必填项
+
+- **现象**：组织者删除日程后，参会人那边毫无变化，会议照旧留在他们的日历里；自己写一封
+  `METHOD:CANCEL` 的邮件发出去，Outlook 却当成新邀请处理。
+- **原因**：`DELETE` 只删组织者自己的资源，服务端不会代发任何通知。取消语义必须显式实现：
+  `STATUS:CANCELLED`、`SEQUENCE` 递增、`METHOD:CANCEL`，并且 MIME 头的
+  `Content-Type: text/calendar; method=CANCEL` 要与 ICS 里的 `METHOD` 一致——客户端按
+  MIME 参数决定把邮件当邀请还是当取消，两处不一致就会被当成新邀请。
+- **做法**：`calendar_cancel` 先把取消写回 CalDAV（保证走 CalDAV 的客户端也能看到），再发
+  iMIP；通知失败只降级成 `warning`（日程已经取消了，报错会让人以为没撤销而重复操作）。
+  `SEQUENCE` 取原值 +1，邮件里也用同一个值，否则客户端会因为序号更小而丢掉 CANCEL。
+- **边界**：撤销作用于整个系列（CANCEL 带主实例、不带 `RECURRENCE-ID`）；单次改期的撤销
+  需要 `EXDATE` + 带 `RECURRENCE-ID` 的 CANCEL，未实现。
+
+## 邮件规则、归档与文件夹管理
+
+- **规则 id 不能用毫秒时间戳**：同一毫秒内连续建两条规则会得到同一个 `id`，`ON CONFLICT`
+  直接把第二条覆盖掉（单测 `rules_keep_insertion_order_and_update_in_place` 会偶发
+  `rules.len() == 1`）。改为 `r{millis}{进程内自增序号}`，重启后仍然唯一。
+  更新规则时 `position` 不参与 `DO UPDATE SET`，所以编辑/停用不会把规则挪到队尾。
+- **规则只在收件箱增量同步时执行一次**，并且按 `position` 取首条命中就停：多条规则命中同一
+  封邮件时，第二条会拿已经搬走的 UID 去 STORE/MOVE 而报错。搬到 `INBOX` 自身直接视为不处理，
+  否则 UID 白变一次、客户端还会重复看到它。
+- **规则失败不拖垮整次同步**：单封 `apply_rule` 出错就把它留在收件箱等下一轮，宁可漏判也不
+  误删；`move` 没选目标的规则在 `first_hit` 里直接跳过。
+- **归档是先写本地再删服务端**：反过来一旦写库失败邮件就彻底没了。`UNIQUE(account_id,
+  mailbox, uid)` 让重试只补删、不产生副本；本地列表的 `uid` 用的是 `mail_archive.id`
+  自增主键，与 IMAP UID 解耦，别再把它当 UID 传给 IMAP 命令。
+- **系统文件夹判断只放 Rust 一处**：`MailFolder` 直接带 `system: bool`，前端靠它决定是否
+  显示改名/删除入口。之前前端抄了一份「`\Trash` + 中文名」的判断，两边一旦漂移，用户点了
+  删除按钮才被后端拒绝。
+- **文件夹改名/删除必须清缓存**：`mail.db` 按文件夹名索引，不清掉旧名字的话未读角标会永远
+  多一块；改名后旧名与新名都要清，让下一次同步重新拉。
+- **「同步问题 / 发件箱 / personal / Virus Items」是服务端真实存在的文件夹**：不放进
+  `is_hidden_mailbox` 的过滤里，用户就能看到角标却打不开（`select` 正常但没有有效邮件）。
+  过滤只影响展示与未读统计，服务端数据不动，之后要真删可以再单独加清理入口。

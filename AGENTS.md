@@ -27,7 +27,7 @@ pnpm tauri build   # 打包；需要关窗不退出的常驻版用 pnpm tauri bu
 
 - 入口 `src/main.ts`：hash 路由；受保护路由只检查 localStorage 的 `AccessToken`。
 - `src/services/` 放协议与 API（auth/im/disk/contact、config、http、app/task/pan/zt），`src/stores/` 放 Pinia 状态，`src/views/` 放页面，`src/components/` 放聊天消息/历史/抽屉。
-- Rust 侧 (`src-tauri/src/`)：`lib.rs` 只做插件与命令注册，`zt_sdk.rs` 驱动本机官方零信任客户端的 JSON-RPC（登录/注销/状态）；IM 业务仍全在前端；`greet` 是脚手架残留。
+- Rust 侧 (`src-tauri/src/`)：`lib.rs` 只做插件与命令注册，`zt_sdk.rs` 驱动本机官方零信任客户端的 JSON-RPC（登录/注销/状态）；IM 业务仍全在前端；`mail.rs` 走 IMAP/SMTP 裸 TCP/TLS（前端不碰），密码存系统钥匙串；`oab.rs` 管企业通讯录的 `oab:*` RPC 与内嵌登录窗口，`contacts_store.rs` 是它的独立缓存库 `contacts.db`；`greet` 是脚手架残留。
 
 ## 参考实现与移植约定
 
@@ -52,10 +52,15 @@ pnpm tauri build   # 打包；需要关窗不退出的常驻版用 pnpm tauri bu
 - 网盘个人盘根路径是 `/Private`，传 `/` 会 500。
 - 「共享给我」（`/v1/share/2/list`，way=2）里的目录浏览/下载/预览必须带 `x-share-id: <分享 id>` 头；不带该头服务端按接收人自有权限过滤，返回空数组而不是 403（下载则是 45111001 Insufficient operation permission）。
 - 联系人过滤自己依赖 localStorage 的 `CurrentECode`。
+- 企业通讯录（Coremail OAB）**前端不发请求**：会话 Cookie 是 HttpOnly，只能由 Rust 侧的 `oab_*`
+  命令拿（内嵌 WebView 登录一次 → `WebviewWindow::cookies()`），`sid` 只存内存。会话窗口「关闭」
+  是隐藏而非销毁，销毁就读不到 Cookie；`oab:*` 端点必须带完整 Web 会话 Cookie，只带
+  `Coremail.sid` 会 `FA_SECURITY`。细节见 `doc/Coremail-Stage3验收报告.md` 与 `LESSONS.md`。
 
 ## 文档与验证
 
 - 协议以 `doc/云上越秀_技术规格_深挖版.md` 为准，功能范围/已知限制见 `YX/README.md`。
+- Coremail 后续（Stage 2/3/4）按 `doc/Coremail并行开发规划.md` 分线：W0a（传输层）已完成并打 `stage1-ready`；W2/W3 分叉前先完成 W0b（路由骨架、写信组件拆分、分库登记）。不要直接在 `stage1` 上并行开发。
 - 端到端验证需要可用的越秀生产账号；仓库没有测试账号或假服务端。
 - 零信任按需启动：`zt_sdk::agent_start` 先 `open -a` 客户端，再 `launchctl kickstart` 两个用户级 agent，进程没起来就直接 spawn 二进制兜底（launchd 任务会被客户端自己 bootout）；注销时 `agent_stop` 杀进程。
 - 零信任验证：本机需安装官方客户端（不必常驻）；YX 登录后 `status` 应为 `online`，内网访问由官方客户端 utun 承担。若 Clash 与零信任抢默认路由，按 `ZtView` 页里的命令删除 utun 上的默认路由。

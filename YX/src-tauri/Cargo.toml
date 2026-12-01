@@ -39,6 +39,20 @@ rusqlite = { version = "0.40", features = ["bundled"] }
 # 组件包是 tar.zst：zstd 解码要内置，macOS 的 bsdtar 没链 libzstd，会去 PATH 找命令
 zstd = "0.13"
 tar = "0.4"
+imap = "2.4"
+# imap 的 FETCH 结果里 `BodyStructure` 来自 imap-proto；解析附件分片编号要用到它的类型
+imap-proto = "0.10"
+native-tls = "0.2"
+lettre = "0.11"
+utf7-imap = "0.3"
+keyring = "4"
+mail-parser = { version = "1", features = ["full_encoding"] }
+# 日程：CalDAV 时间解析与本地时区
+chrono = "0.4"
+chrono-tz = "0.10"
+# CalDAV：XML 解析与 URL 合并
+roxmltree = "0.20"
+url = "2"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "io-util"] }

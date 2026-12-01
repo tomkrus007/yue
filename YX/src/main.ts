@@ -7,6 +7,8 @@ import ChatView from './views/ChatView.vue'
 import ContactsView from './views/ContactsView.vue'
 import ContactDetailView from './views/ContactDetailView.vue'
 import DiskView from './views/DiskView.vue'
+import MailView from './views/MailView.vue'
+import CalendarView from './views/CalendarView.vue'
 import AppsView from './views/AppsView.vue'
 import ZtView from './views/ZtView.vue'
 import WemeetView from './views/WemeetView.vue'
@@ -22,6 +24,8 @@ const router = createRouter({
     { path: '/', redirect: '/login' },
     { path: '/login', component: LoginView },
     { path: '/chat', component: ChatView, meta: { requiresAuth: true } },
+    { path: '/mail', component: MailView, meta: { requiresAuth: true } },
+    { path: '/calendar', component: CalendarView, meta: { requiresAuth: true } },
     { path: '/contacts', component: ContactsView, meta: { requiresAuth: true } },
     {
       path: '/contact/:kind/:id',
@@ -39,6 +43,13 @@ router.beforeEach((to) => {
   if (to.meta.requiresAuth) {
     const token = localStorage.getItem('AccessToken')
     if (!token) return '/login'
+  }
+})
+
+// 记住最后停留的页面：登录完成后回到原页面（重启续读场景）。
+router.afterEach((to) => {
+  if (to.meta.requiresAuth && to.path !== '/login') {
+    localStorage.setItem('yx.lastRoute', to.fullPath)
   }
 })
 

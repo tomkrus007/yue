@@ -25,6 +25,8 @@ export const useMentionsStore = defineStore('mentions', () => {
   const prefs = usePreferencesStore()
   const notices = ref<Record<string, MentionNotice>>({})
   const removed = ref<Record<string, number>>({})
+  /** 被折叠的会话：其 @ 提醒不计数、不展示，展开后自动恢复 */
+  const hiddenSessions = ref<Set<string>>(new Set())
   let account = ''
   let hydratedFor = ''
   let hydration: Promise<void> | null = null
@@ -182,9 +184,14 @@ export const useMentionsStore = defineStore('mentions', () => {
     pendingRemoved.add(id)
     schedule()
   }
+  /** 折叠状态由 IM store 推送；只影响展示与计数，不动已落库的提醒。 */
+  function setHiddenSessions(ids: Iterable<string>) {
+    hiddenSessions.value = new Set(ids)
+  }
   function reset() {
     notices.value = {}
     removed.value = {}
+    hiddenSessions.value = new Set()
     account = ''
     hydratedFor = ''
     hydration = null
@@ -197,7 +204,9 @@ export const useMentionsStore = defineStore('mentions', () => {
     }
   }
   ensureAccount()
-  const all = computed(() => Object.values(notices.value).sort((a, b) => b.time - a.time || a.id.localeCompare(b.id)))
+  const all = computed(() => Object.values(notices.value)
+    .filter(notice => !hiddenSessions.value.has(notice.sessionId))
+    .sort((a, b) => b.time - a.time || a.id.localeCompare(b.id)))
   const pending = computed(() =>
     prefs.mentionCenter ? all.value.filter(notice => notice.status === 'pending') : [],
   )
@@ -209,5 +218,5 @@ export const useMentionsStore = defineStore('mentions', () => {
     }
     return flush()
   }
-  return { notices, all, pending, observe, handle, handleAll, reopen, remove, ensureAccount, hydrate, flush: flushNow, reset }
+  return { notices, all, pending, observe, handle, handleAll, reopen, remove, ensureAccount, hydrate, flush: flushNow, reset, setHiddenSessions }
 })

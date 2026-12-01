@@ -7,7 +7,7 @@
   - IM：配置中心下发的 `embWebSocketUri`（生产为 `wss://…:443`）
   - 网盘：`https://streamapi.bingolink.biz/openapi`
   - 登录：`https://www.bingolink.biz/sso/oauth2/token`（OAuth2 password 模式 + RSA 密码加密）
-- **不复刻**：日程、红包等重业务；视频会议直接复用官方腾讯会议 SDK（TMSDK）的原生窗口，不在本仓库重写会议 UI；零信任不自研隧道，只驱动本机官方零信任客户端的登录接口
+- **不复刻**：日程、红包等重业务（日程计划改由 CalDAV 接入 Coremail，见 `doc/Coremail接入路线决策.md`）；视频会议直接复用官方腾讯会议 SDK（TMSDK）的原生窗口，不在本仓库重写会议 UI；零信任不自研隧道，只驱动本机官方零信任客户端的登录接口
 
 ## 功能范围
 
@@ -34,6 +34,60 @@
 - 记住密码 / 自动登录（Base64 混淆，不是加密）
 - 通讯录创建群组（`v2/groups/create`，自己为群主）：建群成功后本地补会话并直接打开聊天，不发 IM 帧
 - 群管理（对齐官方群设置面板）：群资料（改名/群介绍/公开设置/群内昵称）、成员管理（添加/移除/邀请入群/管理员/转让）、群公告（发布/编辑/置顶/删除）、全员禁言+禁言与白名单名单（配置中心 `IS_ENABLE_GROUP_SILENT` 开启且群主可见）、4 位入群码与群二维码、退出/解散；非成员与「自己被禁言」时输入区禁用。接口契约见 `doc/官方客户端群管理实现分析.md`，端点实现见 `src/services/group-client.ts`
+
+### 邮件（IMAP/SMTP）
+- 直连 `mail.yuexiu-finance.com`：IMAP 993 隐式 TLS + SMTP 465 隐式 TLS，客户端专用密码
+- Rust 侧 `src-tauri/src/mail.rs`：`mail_verify` / `mail_list` / `mail_body` / `mail_send`，全部在 `spawn_blocking` 里跑，WebView 不碰裸 TCP
+- 密码存系统钥匙串（`keyring`，服务名 `com.tom.YX.mail`），前端只存账号元信息；`mail_clear_password` 可清除
+- 读取统一用 `BODY.PEEK[...]`，看信不会误标已读；列表按序列号倒序分页
+- 正文：`mail-parser` 解析 MIME，优先 HTML；HTML 在 `sandbox` iframe 里渲染，并注入 CSP 默认阻断远程图片与脚本
+- 三列布局：文件夹 / 邮件列表 / 正文详情同时可见，两条分隔条可拖动调整第一、二列宽度（默认都取可调的最小值 150px / 240px，把空间留给正文列；拖动时给正文列留最小宽度）；正文列常驻，点列表即打开，「关闭」收起详情
+- 文件夹名按 IMAP modified UTF-7 解码（`utf7-imap`），并把 `INBOX` / `Sent Items` / `Drafts` / `Trash` / `Junk` 等常见英文名统一显示为「收件箱 / 已发送 / 草稿箱 / 已删除 / 垃圾邮件」，自定义目录保持原名；发信后服务端约 20 秒写入「已发送」
+- 本地缓存：独立 `mail.db`（`mail_store.rs`），列表头/正文/同步游标分表；打开文件夹先出缓存再增量同步，UIDVALIDITY 变化整体重建
+- 重启续读：路由记录 `lastRoute`，登录后回到上次页面；邮件页按账号记录 `mail.mailbox.<email>`，恢复上次文件夹（不存在则回落 INBOX）
+- 离线可读：同步失败回落到缓存并提示「离线」；打开邮件会回写服务端 `\Seen` 并更新本地
+- 未读聚合：按文件夹统计并在侧栏显示徽标；页面打开期间每 60 秒增量同步；正文工具栏可「标记已读 / 标记未读」，同时改服务端 `\Seen` 与本地缓存
+- 移动 / 删除：`mail_move` 优先 `UID MOVE`，服务端不支持时降级为 COPY + `\Deleted` + `UID EXPUNGE`；`mail_delete` 优先移入 `\Trash`（识别特殊用途或常见名称），没有回收站才原地删除；列表支持勾选多封后批量删除（`mail_delete_many`，同一文件夹只连一次），「已删除」文件夹另有「清空垃圾箱」（`mail_clear_trash`，只清该文件夹）；删除前走应用内确认弹窗
+- 一键已读：`mail_mark_all_seen` 先 `UID SEARCH UNSEEN`，按 200 个 UID 一批 `+FLAGS (\Seen)`（一次塞几千个会被服务端拒），再统一刷本地缓存；列表工具栏在任何非草稿文件夹都能用，收件箱与已删除是最常用的两个
+- 文件夹管理：`mail_folder_create/rename/delete` 只作用于自定义文件夹，系统文件夹（收件箱/已发送/草稿/已删除/垃圾/归档）由 `is_system_folder` 按 `\Inbox` 等特殊用途 + 中文显示名拦下；界面上的名称按 `/` 分层、逐段编码成 modified UTF-7，改名/删除会同步清掉旧名字的本地缓存
+- 隐藏客户端垃圾文件夹：`is_hidden_mailbox` 把 `同步问题` / `Sync Issues` 整棵子树（本地故障、冲突、服务器故障）以及 `发件箱` / `Outbox` / `personal` / `Virus Items` 等从列表和未读角标里一并过滤；服务端数据不动，只是不展示、不计未读
+- 到达规则：`mail_rules.rs` 纯匹配逻辑 + `mail.rs::apply_rule` 执行，规则存 `mail.db`，只对收件箱增量同步到的新信执行一次，按 `position` 取首条命中的启用规则；动作有移动到文件夹 / 移到已删除 / 移到垃圾邮件 / 直接删除 / 只标记已读，可顺带打 `\Seen`；条件为空、目标缺失等配置不完整时跳过（宁可漏判也不误删）
+- 本地归档：`mail_archive` 逐封 `BODY.PEEK[]` 取原文（上限 64 MB）写 `mail_archive` 表，**先写本地再删服务端**；`UNIQUE(account_id, mailbox, uid)` 让重试只补删不产生副本。归档列表走 `mail_archive_page`（`uid` 实为归档自增主键），正文/附件由 `mail_archive_body` / `mail_archive_attachment` 离线解析，侧栏「本地归档」独立入口，轮询与 IMAP 文件夹列表里都不出现
+- 本地缓存：独立 `mail.db`（`mail_store.rs`），列表头/正文/同步游标分表；打开文件夹先出缓存再增量同步，UIDVALIDITY 变化整体重建
+- 全局未读角标：邮件未读与 IM 未读合并后写托盘标题与 Dock 角标（`stores/badges.ts`），侧栏邮件入口同步显示；不在邮件页时后台每 3 分钟对 INBOX 做一次小批量同步（`stores/mailUnread.ts`），仅合并角标、不弹单封通知
+- 草稿：`mail.db` 的 `mail_drafts` 表，写信时 1.5 秒防抖自动保存；本地草稿直接显示在「草稿箱」文件夹顶部，不再在侧栏另开一份，已同步的副本按 `serverUid` 去重；点「存草稿」会额外把草稿 `APPEND` 到服务端草稿箱（同一份用固定 `Message-ID` 覆盖，不会越推越多），列表里带 ☁ 标记；关窗只落本地
+- 附件：收信时解析附件元数据（随正文缓存，离线可见），点附件用系统保存对话框落盘；写信用文件选择器添加，Rust 直接读文件拼 MIME multipart（前端不读字节，也不走 WebView IPC）
+- 已知限制：分段取附件失败时会回落整封下载（上限 64 MB）；Coremail 不广告 `MOVE`，移动/删除走 COPY 降级；同一会话 `EXPUNGE` 后 UID SEARCH 有可见性延迟，重连后确认；归档只存在本机（换机/重装即丢），规则只对收件箱增量同步到的新信生效、不改历史邮件
+- 回复带原文引用并写 `In-Reply-To` / `References`（最近 20 个），对方客户端能串会话；转发用 `Fwd:` 并附原邮件头，不带线程头；草稿保留线程头
+- 发信显式声明 `text/plain; charset=utf-8`（`lettre` 的 `builder.body()` 不带 `Content-Type`，会让中文正文在接收端乱码）
+- 会话折叠：同步时按 `References`/`In-Reply-To`/`Message-ID` 算会话根，并额外记录 Exchange `Thread-Index`（转发会继承）；前端把两类键并查集合并，转发也能并回原会话，两者都没有时退回按去前缀主题合并；列表刷新/翻页后按会话键回查本地 `mail.db`（`mail_thread`），把更早分页与「已发送」等其它文件夹里已缓存的同会话邮件并入同一组，条目标注来源文件夹
+- 待发送：发送失败（断网/超时）时弹窗里可「存入发件箱」；整封信落 `mail.db` 的 `mail_outbox`，侧栏显示为「待发送」（与「已发送」区分），点条目手动重试，成功即移出。**不做自动重试**——「发送结果未知」时邮件可能已投递，自动重发会重复发信
+- 待办（Stage 4 硬化）：邮件到达弹系统通知、附件拖拽/图片内联预览；连接池、IMAP 分段取附件、服务端草稿 `APPEND`、离线发件箱已完成，详见 `doc/Coremail并行开发规划.md` W3
+
+### 日程（CalDAV / iMIP）
+- 账号与密码复用邮件：`mail.account` 的邮箱/服务器 + 系统钥匙串，不新增密码存储
+- 发现走 `PROPFIND /.well-known/caldav` → principal → `calendar-home-set` → 日历集合；Coremail 的 `cas/default` 实测可读
+- 增量同步：集合级 `ctag` 相同直接复用缓存；变化时 `PROPFIND Depth:1` 取每事件 `etag`，只对变化项发 `calendar-multiget`
+- 本地库独立 `calendar.db`（`calendar_store.rs`，v1），与 `mail.db` / `yx.db` 分开，便于并行开发
+- 月视图 + 周看板；点日期数字新建、事件详情可编辑/删除（3 秒内二次确认）；参会人状态显示「已接受/待回复」等；参会人输入复用企业通讯录联想
+- 日程只显示当前选中日历集合的事件（邮件里临时导入的 `imip:` 副本始终显示）；Coremail/Exchange 暴露的「同步问题 / 冲突 / 本地失败 / 服务器失败」系统集合在发现阶段直接过滤，不进入选择器
+- 收到的日程不显示「发送邀请」（只有组织者才能发）；详情页「转发」会弹出新窗口选择收件人，保留原组织者发送 iMIP 邀请
+- 撤销会议（`calendar_cancel`）：自己组织的日程可「撤销会议」（同样 3 秒内二次确认）：事件置 `STATUS:CANCELLED`、`SEQUENCE` 递增写回 CalDAV，并给参会人发 iMIP `METHOD:CANCEL`（`Content-Type` 的 `method=CANCEL`），返回实际通知人数；事件保留在日历里显示为已取消（便于对上晚到的回复），要清干净再点删除。删除不会通知参会人，详情里会提示用撤销；撤销整个循环系列，单次改期的撤销未做
+- iMIP：可把事件作为 `text/calendar; method=REQUEST` 邀请发给参会人；打开邮件时自动识别 `text/calendar`，`REPLY` 回写 `PARTSTAT`、`CANCEL` 标记取消、`REQUEST` 导入本地日程
+- 循环会议：查询窗口内展开 `DAILY`/`WEEKLY`/`MONTHLY`（含 `INTERVAL`/`COUNT`/`UNTIL`/`BYDAY`/`BYMONTHDAY`），`RECURRENCE-ID` 可覆盖或取消单次实例；编辑仍作用于整个系列
+- 已知限制：`If-Match` 在 Coremail 上返回 412，更新/删除不带条件头（最后写入胜出）；集合列表有缓存，新建事件 600 秒内不会被同步误删；周视图为看板式而非小时网格；`YEARLY/BYMONTH/BYSETPOS` 未展开
+- 实施与真机证据：`doc/Coremail-Stage2实施记录.md`
+
+### 企业通讯录（Coremail OAB）
+- 入口：通讯录页顶部「企业通讯录」分栏（`components/EnterpriseContacts.vue`），组织树 + 全公司搜索 + 成员详情
+- 会话：不自己收密码，点「登录」弹出内嵌窗口登录**网页版邮箱**，Rust 侧用 `WebviewWindow::cookies()` 取整份会话 Cookie（`Coremail.sid` / `uid` / `JSESSIONID` 等），之后所有 `oab:*` 请求在 Rust 里直发（`src-tauri/src/oab.rs`）；`sid` 只存内存，不落盘、不回传前端、不进日志
+- 窗口「关闭」= 隐藏：WebView 一销毁 Cookie 就读不到，所以 `CloseRequested` 里 `prevent_close()` + `hide()`，并关掉后台节流让页面保活；真正的退出是「退出会话」（销毁窗口 + 清内存 + 清缓存）
+- 组织树：`oab:getDirectories`（`recursive` + `needChildCount` + `depth:6`，3 个根目录约 3865 个节点）；节点懒加载成员走 `oab:listEx`（不递归，按 `start` 自动翻页，单部门上限 5000 人）
+- 搜索：`oab:searchEx` 必须带 `dn` + `recursive`（`searchKey` 是无效参数），按组织树全部根目录逐个查再按邮箱去重
+- 写信补全：`oab:autoMatch`（单数 `attrId`）+ `components/RecipientField.vue`，键盘 ↑↓/Enter/Tab 选择、退格删标签、粘贴自动拆分；补全不可用时静默降级成普通输入框，不阻塞写信
+- 缓存：独立 `contacts.db`（`contacts_store.rs`，schema v1），组织树 7 天、部门成员 24 小时；会话过期不清缓存，树照常可看
+- 写邮件入口支持 `/mail?to=<邮箱>`（通讯录点「写邮件」即走这里），供后续日程邀请复用
+- 会话链路已于 2026-12-01 人工登录复验通过；冷启动仍需要点一次「登录」让内嵌窗口打开，见 `doc/Coremail-Stage3验收报告.md`
 
 ### 本地设置
 - 入口在左侧导航「更多 → 设置」，配置存本机 SQLite（`settings` 表），重启保留，退出登录不清除
@@ -137,6 +191,7 @@ YX/
 │   │   ├── http.ts              # 统一 HTTP + 401 续期
 │   │   ├── config.ts            # 服务端点配置
 │   │   ├── credentials.ts       # 记住密码
+│   │   ├── mail.ts              # 邮件命令封装（IMAP/SMTP/缓存/草稿）
 │   │   ├── app-client.ts        # 我的应用（es/authorized 目录与回退）
 │   │   ├── app-desk.ts          # 应用桌面（v2/desk）+ 应用打开/单点登录桥
 │   │   ├── task-client.ts       # 团队任务
@@ -148,6 +203,8 @@ YX/
 │   ├── stores/
 │   │   ├── auth.ts              # 登录态
 │   │   ├── im.ts                # 会话/消息/未读/上传
+│   │   ├── badges.ts            # 托盘/Dock 未读合计（IM + 邮件）
+│   │   ├── mailUnread.ts        # 邮件未读统计与后台 INBOX 同步
 │   │   ├── uploads.ts           # 上传队列/进度/重试
 │   │   ├── wemeet.ts            # 会议状态机/邀请/生命周期
 │   │   └── disk.ts              # 文件列表
@@ -158,12 +215,16 @@ YX/
 │   │   ├── DiskView.vue         # 网盘页
 │   │   ├── AppsView.vue         # 我的应用
 │   │   ├── WemeetView.vue       # 会议（会前/快速会议/入会/邀请）
+│   │   ├── MailView.vue         # 邮件（列表/正文/附件/草稿/写信/归档）
 │   │   └── ZtView.vue           # 零信任（登录/状态）
 │   ├── assets/styles.css
 │   ├── App.vue
 │   └── main.ts
 └── src-tauri/
     ├── src/zt_sdk.rs            # 零信任：驱动官方客户端 SDK 的 JSON-RPC
+    ├── src/mail.rs              # 邮件：IMAP/SMTP/解析（附件、引用、线程头、文件夹、归档）
+    ├── src/mail_store.rs        # 邮件本地库 mail.db（列表/正文/草稿/同步游标/规则/归档）
+    ├── src/mail_rules.rs        # 邮件到达规则：纯匹配逻辑（字段/操作/动作，可单测）
     ├── src/wemeet.rs            # 腾讯会议：Tauri 命令 + 主线程投递 + 事件
     ├── wemeet/                  # 腾讯会议 C++ 桥（框架缺失时走 stub）
     ├── src/store_upload.rs      # 附件上传：Rust 流式读临时文件发 multipart（大文件不占 WebView 内存）
@@ -206,8 +267,10 @@ pnpm tauri build  # 打包
 
 - 启动后显示系统托盘图标，macOS 菜单栏在图标旁显示未读消息总数；为零时隐藏数字。点击图标恢复并聚焦主窗口。
 - macOS Dock 图标同步显示同一份未读总数角标；未读清零（阅读、退出登录、移除会话等）后自动消失。
+- 该总数是 **IM + 邮件** 的合计：IM 只统计未免打扰、未折叠的会话，邮件统计各文件夹未读（打开邮件后回写 `\Seen` 并重算）；两边只上报自己的数，由 `stores/badges.ts` 合成，避免互相覆盖。
+- 不在邮件页时，后台每 3 分钟同步一次 INBOX 并更新邮件未读；邮件页打开时由页面自己的 60 秒轮询接管，后台暂停，避免重复建 IMAP 连接。
 - 当前会话仅在消息窗口位于前台时自动已读；关闭隐藏窗口或切换到其他窗口后，新消息仍累计未读，返回消息窗口时仅清除当前会话未读。
-- 托盘与 Dock 未读数仅统计同时未免打扰、未折叠的会话；阅读消息、修改会话设置或退出登录后自动更新。免打扰会话的 @ 消息也不计入数字。
+- 托盘与 Dock 的 IM 未读数仅统计同时未免打扰、未折叠的会话；阅读消息、修改会话设置或退出登录后自动更新。免打扰会话的 @ 消息也不计入 IM 的未读数。
 - macOS 收到上述会话的他人实时未读消息时播放系统 Glass 提示音，当前打开的会话同样提醒；离线补发、历史加载、重复消息及本机发送的消息不响铃，连续消息最多每秒响一次。自聊（文件传输助手）里由其他设备发来的消息按“他人消息”处理，会响铃并累计未读。
 - 当消息不在当前会话或窗口不在前台时，macOS 还会发送系统通知（标题为会话名，正文为发送人和消息预览）；免打扰、折叠和服务号不通知，@我 的消息即使免打扰也提醒。首次登录后申请一次通知权限，拒绝后不重复弹窗。受保护消息只显示“[受保护消息]”，通知内容不落盘。
 - 点击通知会把主窗口带回前台，跳到对应会话并定位高亮那条消息，同时把这条通知从通知中心移除（不再需要单独点「显示」）；通知已被系统回收时只唤起窗口。同一会话 5 秒内只弹一条、全局 30 秒最多 10 条，避免消息轰炸时刷屏。
@@ -235,6 +298,7 @@ pnpm tauri build  # 打包
 - 收到会议邀请时会弹全局「加入会议」窗口（离线补发的旧邀请不弹，会议中也不弹）；响铃邀请走 SDK 原生接听窗口（默认开，可在会议页关闭），官方客户端没有启用这套通道，因此只能按 IM 邀请联调
 - 会中/会前「邀请」按钮仍是腾讯原生 UI；已评估接管方案（`EnableInviteCallback` 等），因增量收益有限且会丢掉复制链接/PSTN/Rooms 入口，暂不实施，见 `doc/腾讯会议邀请按钮接管方案.md`
 - 会议只有 arm64；TMSDK 3.21.303 由腾讯提供，服务端升级后需同步换框架
+- 企业通讯录走 Coremail 的私有 `oab:*` 接口（无版本承诺），失败只降级不阻塞邮件；冷启动后需要重新打开一次会话窗口（Cookie 还在，点「登录」直接就是已登录态）；部门成员只能逐层展开，不支持一次列出全公司所有人
 
 
 ## 消息与文件转发

@@ -13,6 +13,14 @@ mod db;
 mod component;
 mod app_window;
 mod im_store;
+mod mail;
+mod mail_rules;
+mod mail_store;
+mod mail_transport;
+mod calendar;
+mod calendar_store;
+mod contacts_store;
+mod oab;
 use tauri::{menu::{Menu, MenuItem}, Manager, tray::{TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState}};
 
 #[tauri::command]
@@ -240,6 +248,11 @@ pub fn run() {
             let download_dir = store_download::download_dir(app.handle(), &db);
             store_download::cleanup_stale(&download_dir);
             app.manage(db);
+            app.manage(mail_store::MailDb::open(app.handle())?);
+            app.manage(mail_transport::ImapPool::new());
+            app.manage(calendar_store::CalendarDb::open(app.handle())?);
+            app.manage(contacts_store::ContactsDb::open(app.handle())?);
+            app.manage(oab::OabState::default());
             app.manage(component::InstallState::default());
             app.manage(store_upload::UploadSpool::default());
             app.manage(store_download::Downloads::default());
@@ -299,6 +312,66 @@ pub fn run() {
             im_store::im_state_delete,
             im_store::im_state_clear,
             im_store::im_state_trim,
+            mail::mail_verify,
+            mail::mail_folders,
+            mail::mail_folder_create,
+            mail::mail_folder_delete,
+            mail::mail_folder_rename,
+            mail::mail_list,
+            mail::mail_sync,
+            mail::mail_mark_seen,
+            mail::mail_set_seen,
+            mail::mail_mark_all_seen,
+            mail::mail_move,
+            mail::mail_delete,
+            mail::mail_delete_many,
+            mail::mail_clear_trash,
+            mail::mail_body,
+            mail::mail_attachment_save,
+            mail::mail_archive,
+            mail::mail_archive_body,
+            mail::mail_archive_attachment,
+            mail_store::mail_archive_page,
+            mail_store::mail_archive_delete,
+            mail_store::mail_rule_list,
+            mail_store::mail_rule_save,
+            mail_store::mail_rule_delete,
+            mail_store::mail_cached_page,
+            mail_store::mail_thread,
+            mail_store::mail_cached_body,
+            mail_store::mail_unread,
+            mail_store::mail_drafts,
+            mail_store::mail_draft_save,
+            mail_store::mail_draft_delete,
+            mail::mail_draft_push,
+            mail::mail_draft_discard,
+            mail::mail_outbox_send,
+            mail_store::mail_outbox_add,
+            mail_store::mail_outbox_list,
+            mail_store::mail_outbox_remove,
+            mail::mail_send,
+            calendar::calendar_verify,
+            calendar::calendar_sync,
+            calendar::calendar_events,
+            calendar::calendar_create,
+            calendar::calendar_update,
+            calendar::calendar_delete,
+            calendar::calendar_send_invite,
+            calendar::calendar_forward,
+            calendar::calendar_cancel,
+            calendar::calendar_apply_reply,
+            mail::mail_save_password,
+            mail::mail_password_saved,
+            mail::mail_clear_password,
+            oab::oab_open_window,
+            oab::oab_hide_window,
+            oab::oab_sign_out,
+            oab::oab_status,
+            oab::oab_tree,
+            oab::oab_sync_tree,
+            oab::oab_members,
+            oab::oab_search,
+            oab::oab_auto_match,
             zt_sdk_status,
             zt_sdk_login,
             zt_sdk_logout,
