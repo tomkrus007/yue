@@ -1226,6 +1226,11 @@ pub async fn mail_outbox_send(
             references: item.references.clone(),
             attachments: item.attachments.clone(),
         };
+        if request.to.is_empty() {
+            let error = "收件人不能为空".to_string();
+            db.mark_outbox_failed(&account.email, &id, &error).ok();
+            return Err(error);
+        }
         let result = build_message(&request).and_then(|email| {
             let transport = smtp_transport(&account, &password)?;
             transport.send(&email).map(|_| ()).map_err(send_error)

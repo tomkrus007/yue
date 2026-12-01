@@ -35,7 +35,7 @@
         <button type="button" class="ghost" @click="emit('close')">取消</button>
         <button type="button" class="ghost" :disabled="busy" @click="emit('save-draft')">存草稿</button>
         <button
-          v-if="error"
+          v-if="error && canQueue"
           type="button"
           class="ghost"
           :disabled="busy"
@@ -72,8 +72,10 @@ const props = defineProps<{
   attachments: string[]
   savedHint: string
   busy: boolean
-  /** 发送失败原因；非空时同时露出「存入发件箱」。 */
+  /** 发送失败原因；非空时显示在弹窗内。 */
   error: string
+  /** 是否真的尝试过发送（只有发送失败才允许「存入发件箱」，补填收件人这类错误不能存）。 */
+  canQueue: boolean
 }>()
 
 const emit = defineEmits<{

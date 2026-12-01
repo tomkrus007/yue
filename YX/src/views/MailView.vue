@@ -234,6 +234,7 @@
       :saved-hint="compose.savedHint"
       :busy="busy"
       :error="composeError"
+      :can-queue="composeCanQueue"
       @close="closeCompose"
       @save-draft="saveDraftNow"
       @submit="submitSend"
@@ -323,6 +324,8 @@ const outbox = ref<OutboxItem[]>([])
 const outboxBusy = ref('')
 /** 写信弹窗内的错误（发送失败等）；主面板的 `error` 会被弹窗挡住。 */
 const composeError = ref('')
+/** 这次错误是不是发送失败（决定要不要给「存入发件箱」）。 */
+const composeCanQueue = ref(false)
 let pollTimer: ReturnType<typeof setInterval> | undefined
 let draftTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -859,6 +862,7 @@ function openCompose() {
   compose.references = []
   compose.savedHint = ''
   composeError.value = ''
+  composeCanQueue.value = false
 }
 
 /** 打开本地草稿继续写。 */
@@ -875,6 +879,7 @@ function openDraft(draft: MailDraft) {
   compose.references = [...draft.references]
   compose.savedHint = `草稿更新于 ${friendlyDate(new Date(draft.updatedAt).toISOString())}`
   composeError.value = ''
+  composeCanQueue.value = false
   selected.value = null
 }
 
@@ -891,6 +896,7 @@ function replyTo(body: MailBody) {
   compose.references = threadReferences(body)
   compose.savedHint = ''
   composeError.value = ''
+  composeCanQueue.value = false
 }
 
 /** 转发不带线程头，避免被归到原会话。 */
@@ -915,6 +921,7 @@ function forwardOf(body: MailBody) {
   compose.references = []
   compose.savedHint = ''
   composeError.value = ''
+  composeCanQueue.value = false
 }
 
 function withPrefix(subject: string, pattern: RegExp, prefix: string): string {
@@ -1123,6 +1130,7 @@ async function queueFailedSend() {
     compose.open = false
     compose.draftId = ''
     composeError.value = ''
+    composeCanQueue.value = false
     notice.value = '已存入发件箱，联网后点它重试'
     await Promise.all([refreshDrafts(), refreshOutbox()])
   } catch (e) {
@@ -1158,11 +1166,13 @@ async function submitSend() {
   const to = splitAddresses(compose.to)
   if (!to.length) {
     composeError.value = '请填写收件人'
+    composeCanQueue.value = false
     return
   }
   busy.value = true
   clearTips()
   composeError.value = ''
+  composeCanQueue.value = false
   const draftId = compose.draftId
   const current = account.value
   try {
@@ -1186,6 +1196,7 @@ async function submitSend() {
     notice.value = '已发送；服务端约 20 秒后写入「已发送」'
   } catch (e) {
     composeError.value = messageOf(e)
+    composeCanQueue.value = true
   } finally {
     busy.value = false
   }
