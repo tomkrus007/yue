@@ -41,7 +41,7 @@ cd YX/src-tauri && cargo test --lib && cargo check
 | W0b 并行前置（W2/W3） | `stage1-ready` 之后 | 路由/导航骨架、写信组件拆分、数据库分库与迁移登记、通知/搜索接口 | W0a | 路由与分库登记已完成；`MailComposer.vue` 拆分 2026-12-01 随 W3 起手完成；`notify`/`search` 接口留到 W4 |
 | W1 日程 | `feat/stage2-calendar` | CalDAV 增量、本地日程库、月/周视图、事件增删改 → iMIP 收发与 PARTSTAT | W0 | **已合并到 `stage1`**（2026-11-30），含 iMIP 入站、RRULE 常用子集与参会人补全 |
 | W2 通讯录 | `feat/stage3-contacts` | `sid` 生命周期、`oab:getDirectories` / `oab:searchEx`、组织树、写信补全 | W0（补全另需 OAB 服务先完成） | **已合并到 `stage1`**（2026-11-30），部门成员支持翻页；真机会话已于 2026-12-01 人工复验通过，见 `doc/Coremail-Stage3验收报告.md` |
-| W3 邮件硬化 | `feat/stage4-mail-hard` | 分段取附件、服务端草稿 `APPEND`、连接池、离线发件队列 | W0 | 与 W1、W2 并行 |
+| W3 邮件硬化 | `feat/stage4-mail-hard` | 分段取附件、服务端草稿 `APPEND`、连接池、离线发件队列 | W0 | **进行中**（2026-12-01）：写信拆分、IMAP 连接池已完成；剩分段附件/草稿 `APPEND`/离线队列 |
 | W4 共享层收口 | `feat/stage4-shared` | 桌面通知中心、全局搜索、零信任 E2E、更新兼容 | W1 + W2 + W3 | **暂不开**，等前三线合并后再排 |
 
 ## 4. 依赖关系
@@ -170,6 +170,8 @@ W1 + W2 + W3 ─────────────────────► 
 按独立性从高到低：
 
 1. 连接池（只影响 `mail.rs`，先做可减少后续建连开销）；
+   - 现状：2026-12-01 已完成。`mail_transport::ImapPool` 按账号复用一条连接，借出前
+     `NOOP` 探活，密码变化/空闲超 10 分钟直接丢弃重建；命令中不再 `LOGOUT`。
 2. 分段取附件 `BODY.PEEK[part]`（需先探测 Coremail 行为，失败则保留整封 64 MB 上限）；
 3. 服务端草稿 `APPEND`（需定义本地 id ↔ 服务端 UID 映射，避免双份）；
 4. 离线发件队列（`mail_store` + 写信 UI，最后做）。

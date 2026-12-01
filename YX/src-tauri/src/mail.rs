@@ -20,7 +20,7 @@ use utf7_imap::decode_utf7_imap;
 use crate::calendar::MailCalendar;
 use crate::calendar_store::CalendarDb;
 use crate::mail_store::MailDb;
-use crate::mail_transport::{connect_imap, smtp_transport, ImapSession};
+use crate::mail_transport::{smtp_transport, ImapPool, ImapSession};
 
 /// 钥匙串里的服务名；账号名用邮箱（小写）。
 const KEYRING_SERVICE: &str = "com.tom.YX.mail";
@@ -351,12 +351,14 @@ content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline';\">\
 
 #[tauri::command]
 pub async fn mail_verify(
+    pool: State<'_, ImapPool>,
     account: MailAccount,
     password: Option<String>,
 ) -> Result<VerifyResult, String> {
+    let pool = pool.inner().clone();
     let password = resolve_password(&account.email, password)?;
     spawn_blocking(move || {
-        let mut session = connect_imap(&account, &password)?;
+        let mut session = pool.session(&account, &password)?;
         let names = session
             .list(None, Some("*"))
             .map_err(|e| format!("读取文件夹失败：{e}"))?;
@@ -368,7 +370,6 @@ pub async fn mail_verify(
                 attributes: attributes(name),
             })
             .collect();
-        session.logout().ok();
 
         let smtp_ok = match smtp_transport(&account, &password) {
             Ok(transport) => transport.test_connection().unwrap_or(false),
@@ -420,6 +421,7 @@ fn fetch_page(
 #[tauri::command]
 pub async fn mail_list(
     db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
     account: MailAccount,
     password: Option<String>,
     mailbox: String,
@@ -427,12 +429,12 @@ pub async fn mail_list(
     limit: u32,
 ) -> Result<MessagePage, String> {
     let db = db.inner().clone();
+    let pool = pool.inner().clone();
     let password = resolve_password(&account.email, password)?;
     let limit = limit.clamp(1, 200);
     spawn_blocking(move || {
-        let mut session = connect_imap(&account, &password)?;
+        let mut session = pool.session(&account, &password)?;
         let (uidvalidity, page) = fetch_page(&mut session, &mailbox, offset, limit)?;
-        session.logout().ok();
 
         // UIDVALIDITY 变了说明服务端重建过邮箱，旧缓存全部作废。
         if let Some((cached, _)) = db.sync_state(&account.email, &mailbox)? {
@@ -458,16 +460,18 @@ pub async fn mail_list(
 #[tauri::command]
 pub async fn mail_sync(
     db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
     account: MailAccount,
     password: Option<String>,
     mailbox: String,
     limit: u32,
 ) -> Result<SyncResult, String> {
     let db = db.inner().clone();
+    let pool = pool.inner().clone();
     let password = resolve_password(&account.email, password)?;
     let limit = limit.clamp(1, 500);
     spawn_blocking(move || {
-        let mut session = connect_imap(&account, &password)?;
+        let mut session = pool.session(&account, &password)?;
         let selected = session
             .select(&mailbox)
             .map_err(|e| format!("打开文件夹失败：{e}"))?;
@@ -475,7 +479,6 @@ pub async fn mail_sync(
         let exists = selected.exists;
         if exists == 0 {
             db.clear_mailbox(&account.email, &mailbox)?;
-            session.logout().ok();
             return Ok(SyncResult {
                 added: 0,
                 uid_validity: uidvalidity,
@@ -572,7 +575,6 @@ pub async fn mail_sync(
             db.upsert_summaries(&account.email, &mailbox, uidvalidity, &batch)?;
             items.extend(batch);
         }
-        session.logout().ok();
 
         db.upsert_summaries(&account.email, &mailbox, uidvalidity, &items)?;
         let max_uid = items
@@ -597,15 +599,17 @@ pub async fn mail_sync(
 #[tauri::command]
 pub async fn mail_mark_seen(
     db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
     account: MailAccount,
     password: Option<String>,
     mailbox: String,
     uid: u32,
 ) -> Result<(), String> {
     let db = db.inner().clone();
+    let pool = pool.inner().clone();
     let password = resolve_password(&account.email, password)?;
     spawn_blocking(move || {
-        apply_seen(&account, &password, &mailbox, uid, true)?;
+        apply_seen(&pool, &account, &password, &mailbox, uid, true)?;
         db.mark_seen(&account.email, &mailbox, uid, true)
     })
     .await
@@ -616,6 +620,7 @@ pub async fn mail_mark_seen(
 #[tauri::command]
 pub async fn mail_set_seen(
     db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
     account: MailAccount,
     password: Option<String>,
     mailbox: String,
@@ -623,9 +628,10 @@ pub async fn mail_set_seen(
     seen: bool,
 ) -> Result<(), String> {
     let db = db.inner().clone();
+    let pool = pool.inner().clone();
     let password = resolve_password(&account.email, password)?;
     spawn_blocking(move || {
-        apply_seen(&account, &password, &mailbox, uid, seen)?;
+        apply_seen(&pool, &account, &password, &mailbox, uid, seen)?;
         db.mark_seen(&account.email, &mailbox, uid, seen)
     })
     .await
@@ -633,13 +639,14 @@ pub async fn mail_set_seen(
 }
 
 fn apply_seen(
+    pool: &ImapPool,
     account: &MailAccount,
     password: &str,
     mailbox: &str,
     uid: u32,
     seen: bool,
 ) -> Result<(), String> {
-    let mut session = connect_imap(account, password)?;
+    let mut session = pool.session(account, password)?;
     session
         .select(mailbox)
         .map_err(|e| format!("打开文件夹失败：{e}"))?;
@@ -647,7 +654,6 @@ fn apply_seen(
     session
         .uid_store(uid.to_string(), flags)
         .map_err(|e| format!("{}失败：{e}", if seen { "标记已读" } else { "标记未读" }))?;
-    session.logout().ok();
     Ok(())
 }
 
@@ -659,6 +665,7 @@ fn apply_seen(
 #[tauri::command]
 pub async fn mail_move(
     db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
     account: MailAccount,
     password: Option<String>,
     mailbox: String,
@@ -666,17 +673,17 @@ pub async fn mail_move(
     target: String,
 ) -> Result<(), String> {
     let db = db.inner().clone();
+    let pool = pool.inner().clone();
     let password = resolve_password(&account.email, password)?;
     spawn_blocking(move || {
         if mailbox == target {
             return Ok(());
         }
-        let mut session = connect_imap(&account, &password)?;
+        let mut session = pool.session(&account, &password)?;
         session
             .select(&mailbox)
             .map_err(|e| format!("打开文件夹失败：{e}"))?;
         move_remote(&mut session, uid, &target)?;
-        session.logout().ok();
         db.remove_messages(&account.email, &mailbox, &[uid])
     })
     .await
@@ -722,15 +729,17 @@ fn copy_then_delete(session: &mut ImapSession, uid: u32, target: &str) -> Result
 #[tauri::command]
 pub async fn mail_delete(
     db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
     account: MailAccount,
     password: Option<String>,
     mailbox: String,
     uid: u32,
 ) -> Result<(), String> {
     let db = db.inner().clone();
+    let pool = pool.inner().clone();
     let password = resolve_password(&account.email, password)?;
     spawn_blocking(move || {
-        let mut session = connect_imap(&account, &password)?;
+        let mut session = pool.session(&account, &password)?;
         session
             .select(&mailbox)
             .map_err(|e| format!("打开文件夹失败：{e}"))?;
@@ -748,7 +757,6 @@ pub async fn mail_delete(
                     .map_err(|e| format!("清理已删除邮件失败：{e}"))?;
             }
         }
-        session.logout().ok();
         db.remove_messages(&account.email, &mailbox, &[uid])
     })
     .await
@@ -783,6 +791,7 @@ fn trash_mailbox(session: &mut ImapSession) -> Option<String> {
 pub async fn mail_body(
     db: State<'_, MailDb>,
     calendar_db: State<'_, CalendarDb>,
+    pool: State<'_, ImapPool>,
     account: MailAccount,
     password: Option<String>,
     mailbox: String,
@@ -790,9 +799,10 @@ pub async fn mail_body(
 ) -> Result<MailBody, String> {
     let db = db.inner().clone();
     let calendar_db = calendar_db.inner().clone();
+    let pool = pool.inner().clone();
     let password = resolve_password(&account.email, password)?;
     spawn_blocking(move || {
-        let mut session = connect_imap(&account, &password)?;
+        let mut session = pool.session(&account, &password)?;
         session
             .select(&mailbox)
             .map_err(|e| format!("打开文件夹失败：{e}"))?;
@@ -804,7 +814,6 @@ pub async fn mail_body(
             .find_map(|message| message.body())
             .ok_or_else(|| "邮件正文不存在或已被删除".to_string())?;
         if raw.len() > MAX_BODY_BYTES {
-            session.logout().ok();
             return Err(format!(
                 "邮件过大（{:.1} MB），首期暂不支持在客户端内打开",
                 raw.len() as f64 / 1024.0 / 1024.0
@@ -812,7 +821,6 @@ pub async fn mail_body(
         }
         let parsed =
             mail_parser::MessageParser::default().parse(raw).ok_or_else(|| "邮件解析失败".to_string())?;
-        session.logout().ok();
 
         let to = parsed
             .to()
@@ -872,6 +880,7 @@ pub async fn mail_body(
 /// 保存附件到指定路径。索引与 `MailBody.attachments[].index` 一致。
 #[tauri::command]
 pub async fn mail_attachment_save(
+    pool: State<'_, ImapPool>,
     account: MailAccount,
     password: Option<String>,
     mailbox: String,
@@ -879,9 +888,10 @@ pub async fn mail_attachment_save(
     index: usize,
     path: String,
 ) -> Result<u64, String> {
+    let pool = pool.inner().clone();
     let password = resolve_password(&account.email, password)?;
     spawn_blocking(move || {
-        let mut session = connect_imap(&account, &password)?;
+        let mut session = pool.session(&account, &password)?;
         session
             .select(&mailbox)
             .map_err(|e| format!("打开文件夹失败：{e}"))?;
@@ -893,7 +903,6 @@ pub async fn mail_attachment_save(
             .find_map(|message| message.body())
             .ok_or_else(|| "邮件正文不存在或已被删除".to_string())?;
         if raw.len() > MAX_ATTACHMENT_MESSAGE_BYTES {
-            session.logout().ok();
             return Err(format!(
                 "邮件过大（{:.1} MB），暂不支持保存其中的附件",
                 raw.len() as f64 / 1024.0 / 1024.0
@@ -901,7 +910,6 @@ pub async fn mail_attachment_save(
         }
         let parsed =
             mail_parser::MessageParser::default().parse(raw).ok_or_else(|| "邮件解析失败".to_string())?;
-        session.logout().ok();
 
         let part = parsed
             .attachments()
@@ -1077,6 +1085,7 @@ fn guess_mime(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mail_transport::connect_imap;
 
     #[test]
     fn date_is_iso8601() {
@@ -1298,8 +1307,9 @@ mod tests {
         let copied = session.uid_search("ALL").unwrap();
         let moved_uid = *copied.iter().next().expect("临时文件夹没有复制成功");
         // 标记已读再标记未读，验证 mail_set_seen 两条分支。
-        apply_seen(&account, &password, &source, moved_uid, true).unwrap();
-        apply_seen(&account, &password, &source, moved_uid, false).unwrap();
+        let pool = ImapPool::new();
+        apply_seen(&pool, &account, &password, &source, moved_uid, true).unwrap();
+        apply_seen(&pool, &account, &password, &source, moved_uid, false).unwrap();
         move_remote(&mut session, moved_uid, &target).unwrap();
         session.logout().ok();
 

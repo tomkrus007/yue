@@ -248,6 +248,7 @@ pub fn run() {
             store_download::cleanup_stale(&download_dir);
             app.manage(db);
             app.manage(mail_store::MailDb::open(app.handle())?);
+            app.manage(mail_transport::ImapPool::new());
             app.manage(calendar_store::CalendarDb::open(app.handle())?);
             app.manage(contacts_store::ContactsDb::open(app.handle())?);
             app.manage(oab::OabState::default());
