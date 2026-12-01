@@ -1234,6 +1234,39 @@ fn copy_then_delete(session: &mut ImapSession, uid: u32, target: &str) -> Result
         .map_err(|e| format!("清理源邮件失败：{e}"))
 }
 
+/// 批量版 `move_remote`：整个 UID 集合一次 COPY/MOVE，避免逐封往返。
+fn move_remote_set(session: &mut ImapSession, set: &str, target: &str) -> Result<(), String> {
+    let supports_move = session
+        .capabilities()
+        .map(|caps| caps.has_str("MOVE"))
+        .unwrap_or(false);
+    if supports_move {
+        match session.uid_mv(set, target) {
+            Ok(()) => return Ok(()),
+            Err(imap::Error::Bad(_)) => {
+                // 广告了 MOVE 却不认：继续走 COPY 降级。
+            }
+            Err(e) => return Err(format!("移动邮件失败：{e}")),
+        }
+    }
+    copy_then_delete_set(session, set, target)
+}
+
+/// 批量降级：COPY 整个集合到目标，再一次性打 `\Deleted` 并 `UID EXPUNGE`。
+fn copy_then_delete_set(session: &mut ImapSession, set: &str, target: &str) -> Result<(), String> {
+    session
+        .uid_copy(set, target)
+        .map_err(|e| format!("复制到目标文件夹失败：{e}"))?;
+    session
+        .uid_store(set, "+FLAGS (\\Deleted)")
+        .map_err(|e| format!("标记删除失败：{e}"))?;
+    session
+        .uid_expunge(set)
+        .or_else(|_| session.expunge())
+        .map(|_| ())
+        .map_err(|e| format!("清理源邮件失败：{e}"))
+}
+
 /// 删除邮件：有「已删除」文件夹就移进去，否则原地打 `\Deleted` 并清理。
 #[tauri::command]
 pub async fn mail_delete(
@@ -1272,10 +1305,9 @@ pub async fn mail_delete(
     .map_err(|e| format!("删除邮件失败：{e}"))?
 }
 
-/// 批量删除：一次连接处理多封，避免每封都重新建连/重新 `SELECT`。
+/// 批量删除：一次连接、一批 UID 集合处理完，避免每封都 COPY/STORE/EXPUNGE。
 ///
-/// 有一封失败就停止，并把已经成功的从本地缓存里删掉，剩下的留给用户重试；
-/// 不重放动作，避免「结果未知」时重复移动。
+/// 失败时不动本地缓存，由前端重新同步回真实状态；不重放动作，避免「结果未知」时重复复制。
 #[tauri::command]
 pub async fn mail_delete_many(
     db: State<'_, MailDb>,
@@ -1299,23 +1331,13 @@ pub async fn mail_delete_many(
         session
             .select(&mailbox)
             .map_err(|e| format!("打开文件夹失败：{e}"))?;
-        let trash = trash_mailbox(&mut session).filter(|trash| *trash != mailbox);
-        let mut removed: Vec<u32> = Vec::new();
-        for uid in unique {
-            let result = match &trash {
-                Some(trash) => move_remote(&mut session, uid, trash),
-                None => remove_uid_mail(&mut session, uid),
-            };
-            if let Err(error) = result {
-                if !removed.is_empty() {
-                    db.remove_messages(&account.email, &mailbox, &removed).ok();
-                }
-                return Err(error);
-            }
-            removed.push(uid);
+        let set = uid_set(&unique);
+        match trash_mailbox(&mut session).filter(|trash| *trash != mailbox) {
+            Some(trash) => move_remote_set(&mut session, &set, &trash)?,
+            None => remove_uid_set(&mut session, &set)?,
         }
-        db.remove_messages(&account.email, &mailbox, &removed)?;
-        Ok(removed.len() as u32)
+        db.remove_messages(&account.email, &mailbox, &unique)?;
+        Ok(unique.len() as u32)
     })
     .await
     .map_err(|e| format!("批量删除失败：{e}"))?
@@ -1362,13 +1384,13 @@ pub async fn mail_clear_trash(
     .map_err(|e| format!("清空「已删除」失败：{e}"))?
 }
 
-/// 原地删除一封：打 `\Deleted` 后只清理这一封，不整文件夹 `EXPUNGE`。
-fn remove_uid_mail(session: &mut ImapSession, uid: u32) -> Result<(), String> {
+/// 原地删除一批：打 `\Deleted` 后只清理这批 UID，不整文件夹 `EXPUNGE`。
+fn remove_uid_set(session: &mut ImapSession, set: &str) -> Result<(), String> {
     session
-        .uid_store(uid.to_string(), "+FLAGS (\\Deleted)")
+        .uid_store(set, "+FLAGS (\\Deleted)")
         .map_err(|e| format!("标记删除失败：{e}"))?;
     session
-        .uid_expunge(uid.to_string())
+        .uid_expunge(set)
         .or_else(|_| session.expunge())
         .map(|_| ())
         .map_err(|e| format!("清理已删除邮件失败：{e}"))

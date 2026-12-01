@@ -403,3 +403,14 @@
 - **「同步问题 / 发件箱 / personal / Virus Items」是服务端真实存在的文件夹**：不放进
   `is_hidden_mailbox` 的过滤里，用户就能看到角标却打不开（`select` 正常但没有有效邮件）。
   过滤只影响展示与未读统计，服务端数据不动，之后要真删可以再单独加清理入口。
+- **全局 `input, textarea { width: 100% }` 会撑爆勾选框**：规则列表的勾选框只写了
+  `flex-shrink: 0`，宽度仍是 100%，结果整行被勾选框占满，规则名/描述被挤成 0 宽，看起来像
+  「只有一个勾选框」。组件里所有 `input[type='checkbox']` 都要显式 `flex: 0 0 14px; width:
+  14px; height: 14px; margin: 0; padding: 0`。
+- **批量删除要用 UID 集合，不要逐封命令**：Coremail 不支持 `MOVE`，逐封删除是
+  `COPY + STORE + UID EXPUNGE` × N 个往返，几十封就能等出好几秒。`mail_delete_many` 改为
+  一次 `UID COPY/STORE/EXPUNGE <set>`，失败就不动本地缓存，由页面重新同步。
+- **收件人联想不能把「通讯录会话不可用」当成「不能搜」**：`offline` 只该跳过
+  `oab:autoMatch` 回源，本地 `contacts.db` 始终要查；否则第一次远程失败后，后面再输入就完全
+  不出联想。另外中文输入法合成阶段（拼音）的 `input` 事件不能触发查询，要等
+  `compositionend` 后按上屏文本查一次，否则每个拼音字母都会过滤一遍。
