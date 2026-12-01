@@ -1,5 +1,10 @@
 <template>
-  <div class="mail-layout">
+  <div
+    ref="layoutEl"
+    class="mail-layout"
+    :class="{ resizing }"
+    :style="{ '--folder-w': `${folderWidth}px`, '--list-w': `${listWidth}px` }"
+  >
     <SideNav active="mail" />
 
     <!-- 文件夹 -->
@@ -64,51 +69,52 @@
       </div>
     </aside>
 
-    <main class="mail-main">
+    <div
+      class="splitter"
+      title="拖动调整文件夹列宽"
+      @pointerdown.prevent="startResize('folder', $event)"
+    ></div>
+
+    <!-- 邮件列表 -->
+    <section class="list-column">
       <header class="mail-header" data-tauri-drag-region="deep">
-        <template v-if="selected">
-          <button class="back" @click="selected = null">‹ 列表</button>
-          <h4>{{ selected.subject || '(无主题)' }}</h4>
+        <h4>{{ currentFolderLabel }}</h4>
+        <span class="count">{{ total }} 封</span>
+        <template v-if="selectedCount">
+          <span class="spacer"></span>
+          <span class="count">已选 {{ selectedCount }} 封</span>
+          <button
+            v-if="!isArchiveView"
+            class="ghost"
+            :disabled="operating"
+            title="保存到本机并从服务端删除"
+            @click="archiveSelected"
+          >
+            归档
+          </button>
+          <button class="ghost danger" :disabled="operating" @click="askDeleteSelected">删除</button>
+          <button class="ghost" @click="clearSelection">取消</button>
         </template>
         <template v-else>
-          <h4>{{ currentFolderLabel }}</h4>
-          <span class="count">{{ total }} 封</span>
-          <template v-if="selectedCount">
-            <span class="spacer"></span>
-            <span class="count">已选 {{ selectedCount }} 封</span>
-            <button
-              v-if="!isArchiveView"
-              class="ghost"
-              :disabled="operating"
-              title="保存到本机并从服务端删除"
-              @click="archiveSelected"
-            >
-              归档
-            </button>
-            <button class="ghost danger" :disabled="operating" @click="askDeleteSelected">删除</button>
-            <button class="ghost" @click="clearSelection">取消</button>
-          </template>
-          <template v-else>
-            <span class="spacer"></span>
-            <button
-              v-if="canMarkAllSeen"
-              class="ghost"
-              title="把这个文件夹里的邮件全部标为已读"
-              :disabled="operating || loading"
-              @click="markAllSeen"
-            >
-              全部已读
-            </button>
-            <button
-              v-if="isTrashView"
-              class="ghost danger"
-              :disabled="operating || !total"
-              @click="askClearTrash"
-            >
-              清空垃圾箱
-            </button>
-            <button class="ghost" :disabled="loading || !mailbox" @click="reload">刷新</button>
-          </template>
+          <span class="spacer"></span>
+          <button
+            v-if="canMarkAllSeen"
+            class="ghost"
+            title="把这个文件夹里的邮件全部标为已读"
+            :disabled="operating || loading"
+            @click="markAllSeen"
+          >
+            全部已读
+          </button>
+          <button
+            v-if="isTrashView"
+            class="ghost danger"
+            :disabled="operating || !total"
+            @click="askClearTrash"
+          >
+            清空垃圾箱
+          </button>
+          <button class="ghost" :disabled="loading || !mailbox" @click="reload">刷新</button>
         </template>
       </header>
 
@@ -116,8 +122,7 @@
       <p v-else-if="offline" class="banner offline">离线：显示本地缓存，恢复网络后自动刷新</p>
       <p v-else-if="notice" class="banner notice">{{ notice }}</p>
 
-      <!-- 列表 -->
-      <div v-if="!selected" class="list-wrap">
+      <div class="list-wrap">
         <div v-if="isDraftsView && drafts.length" class="local-drafts">
           <div class="local-drafts-head">
             <span>本地草稿</span>
@@ -135,7 +140,7 @@
           <li v-for="group in displayConversations" :key="group.key" class="thread">
             <div
               class="msg-row"
-              :class="{ unread: groupHasUnread(group) }"
+              :class="{ unread: groupHasUnread(group), active: isCurrentGroup(group) }"
               @click="group.items.length > 1 ? toggleThread(group.key) : openMessage(group.items[0])"
             >
               <input
@@ -165,7 +170,7 @@
               <li
                 v-for="item in group.items"
                 :key="itemKeyOf(item)"
-                :class="{ unread: !item.seen }"
+                :class="{ unread: !item.seen, active: isCurrentItem(item) }"
                 @click="openMessage(item)"
               >
                 <span class="dot" aria-hidden="true"></span>
@@ -201,9 +206,25 @@
           加载更多
         </button>
       </div>
+    </section>
 
-      <!-- 正文 -->
-      <article v-else class="reader">
+    <div
+      class="splitter"
+      title="拖动调整邮件列表宽度"
+      @pointerdown.prevent="startResize('list', $event)"
+    ></div>
+
+    <!-- 正文（第三列） -->
+    <section class="reader-column">
+      <header class="mail-header" data-tauri-drag-region="deep">
+        <h4>{{ selected ? selected.subject || '(无主题)' : '邮件详情' }}</h4>
+        <template v-if="selected">
+          <span class="spacer"></span>
+          <button class="ghost" title="关闭详情" @click="selected = null">关闭</button>
+        </template>
+      </header>
+
+      <article v-if="selected" class="reader">
         <div class="reader-meta">
           <strong>{{ selected.fromName || selected.from }}</strong>
           <span class="muted">{{ selected.date ? friendlyDate(selected.date) : '' }}</span>
@@ -262,7 +283,8 @@
         ></iframe>
         <pre v-else class="mail-text">{{ selected.text || '（无正文）' }}</pre>
       </article>
-    </main>
+      <p v-else class="empty reader-empty">从左侧列表选择一封邮件查看详情</p>
+    </section>
 
     <!-- 账号设置 -->
     <div v-if="setup.open" class="modal-backdrop" @click.self="setup.open = false">
@@ -414,6 +436,12 @@ const route = useRoute()
 const router = useRouter()
 /** 虚拟文件夹：本地归档（不在 IMAP 里，服务端已删除）。 */
 const LOCAL_ARCHIVE = '__local_archive__'
+const layoutEl = ref<HTMLElement | null>(null)
+/** 三列布局的列宽（像素），由分隔条拖动调整；默认取最小值，把空间尽量留给正文列。 */
+const folderWidth = ref(150)
+const listWidth = ref(240)
+/** 拖动分隔条期间禁用正文 iframe 的指针事件，否则指针进入 iframe 后收不到移动事件。 */
+const resizing = ref(false)
 const account = ref<MailAccount | null>(loadAccount())
 const folders = ref<MailFolder[]>([])
 const mailbox = ref('')
@@ -586,6 +614,19 @@ function itemKeyOf(item: MailSummary): string {
   return `${item.mailbox || mailbox.value}:${item.uid}`
 }
 
+/** 列表里高亮当前打开的那封（会话成员里命中即整条会话高亮）。 */
+function isCurrentItem(item: MailSummary): boolean {
+  return (
+    Boolean(selected.value) &&
+    item.uid === selected.value?.uid &&
+    (item.mailbox || mailbox.value) === selectedMailbox.value
+  )
+}
+
+function isCurrentGroup(group: MailThread): boolean {
+  return group.items.some(isCurrentItem)
+}
+
 /** 当前文件夹是不是「草稿箱」。 */
 const draftsFolder = computed(
   () =>
@@ -753,6 +794,62 @@ function messageOf(value: unknown): string {
   if (typeof value === 'string') return value
   if (value instanceof Error) return value.message
   return String(value)
+}
+
+/** 布局常量：与 `.mail-layout` 的栅格保持一致。 */
+const NAV_WIDTH = 56
+const SPLITTER_WIDTH = 6
+const FOLDER_MIN = 150
+const FOLDER_MAX = 420
+const LIST_MIN = 240
+const READER_MIN = 280
+
+/**
+ * 拖动分隔条调整列宽。`folder` 调第一列（文件夹），`list` 调第二列（邮件列表），
+ * 拖到最右时给正文列留出最小宽度，避免第三列被挤没。
+ */
+function startResize(kind: 'folder' | 'list', event: PointerEvent) {
+  if (event.button !== 0) return
+  // 捕获指针：拖出窗口或拖进正文 iframe 时仍能收到 pointermove/pointerup。
+  const handle = event.currentTarget as HTMLElement | null
+  try {
+    handle?.setPointerCapture(event.pointerId)
+  } catch {
+    // 指针已失效时忽略，后面的 window 监听仍能完成本次拖动
+  }
+  const startX = event.clientX
+  const startWidth = kind === 'folder' ? folderWidth.value : listWidth.value
+  const rootWidth = layoutEl.value?.clientWidth ?? window.innerWidth
+  const move = (e: PointerEvent) => {
+    const delta = e.clientX - startX
+    if (kind === 'folder') {
+      const max = Math.max(
+        FOLDER_MIN,
+        Math.min(FOLDER_MAX, rootWidth - NAV_WIDTH - SPLITTER_WIDTH * 2 - listWidth.value - READER_MIN),
+      )
+      folderWidth.value = Math.round(Math.min(Math.max(startWidth + delta, FOLDER_MIN), max))
+      return
+    }
+    const max = Math.max(
+      LIST_MIN,
+      rootWidth - NAV_WIDTH - SPLITTER_WIDTH * 2 - folderWidth.value - READER_MIN,
+    )
+    listWidth.value = Math.round(Math.min(Math.max(startWidth + delta, LIST_MIN), max))
+  }
+  const end = () => {
+    window.removeEventListener('pointermove', move)
+    window.removeEventListener('pointerup', end)
+    window.removeEventListener('pointercancel', end)
+    resizing.value = false
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+  }
+  window.addEventListener('pointermove', move)
+  window.addEventListener('pointerup', end)
+  window.addEventListener('pointercancel', end)
+  resizing.value = true
+  document.body.style.cursor = 'col-resize'
+  document.body.style.userSelect = 'none'
 }
 
 function clearTips() {
@@ -1039,6 +1136,10 @@ function markLocalSeen(mailboxName: string, uid: number, seen: boolean) {
 /** 从列表与正文缓存移除被移动/删除的邮件。 */
 function dropLocalMessage(mailboxName: string, uid: number) {
   const key = `${mailboxName}:${uid}`
+  // 被删/被移走的就是当前打开的这封时，详情列一起关掉，避免留着打不开的正文。
+  if (selected.value && selected.value.uid === uid && selectedMailbox.value === mailboxName) {
+    selected.value = null
+  }
   messages.value = messages.value.filter((item) => itemKeyOf(item) !== key)
   extraMessages.value = extraMessages.value.filter((item) => itemKeyOf(item) !== key)
   // 只有当前文件夹的列表总数才需要同步减一；跨文件夹条目不影响当前页总数。
@@ -1235,11 +1336,11 @@ async function refreshUnread() {
   await refreshMailUnread()
 }
 
-/** 页面打开期间每 60 秒增量同步一次（有正文打开时不打扰；归档不轮询）。 */
+/** 页面打开期间每 60 秒增量同步一次（三列布局里正文常驻，不再因为打开正文就停；归档不轮询）。 */
 function startPolling() {
   if (pollTimer) return
   pollTimer = setInterval(() => {
-    if (!selected.value && mailbox.value && !isArchiveView.value) void refresh()
+    if (mailbox.value && !isArchiveView.value && !loading.value && !operating.value) void refresh()
   }, 60000)
 }
 
@@ -1779,16 +1880,36 @@ onUnmounted(() => {
 <style scoped>
 .mail-layout {
   display: grid;
-  grid-template-columns: 56px 200px 1fr;
+  grid-template-columns:
+    56px var(--folder-w, 150px) 6px var(--list-w, 240px) 6px minmax(0, 1fr);
   height: 100%;
   min-height: 0;
 }
+/* 可拖动分隔条：视觉上只是一条竖线，热区 6px */
+.splitter {
+  position: relative;
+  cursor: col-resize;
+  background: transparent;
+  touch-action: none;
+}
+.splitter::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  transform: translateX(-50%);
+  background: var(--border);
+}
+.splitter:hover::after { width: 2px; background: var(--primary); }
+.mail-layout.resizing .mail-html { pointer-events: none; }
 .folder-panel {
   background: var(--panel);
-  border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  min-width: 0;
 }
 .panel-header {
   height: var(--titlebar-height);
@@ -1862,13 +1983,18 @@ onUnmounted(() => {
   padding: 4px 18px; font-size: 11px; color: var(--text-muted);
 }
 .msg-check { width: 14px; height: 14px; flex-shrink: 0; margin-right: 2px; }
-.mail-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
+.list-column,
+.reader-column {
+  display: flex; flex-direction: column;
+  min-width: 0; min-height: 0; background: var(--surface);
+}
+.reader-empty { margin: auto; }
 .mail-header {
   height: var(--titlebar-height); flex-shrink: 0;
   display: flex; align-items: center; gap: 10px;
   padding: 0 16px; border-bottom: 1px solid var(--border);
 }
-.mail-header h4 { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mail-header h4 { font-size: 14px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .count { font-size: 12px; color: var(--text-muted); }
 .spacer { flex: 1; }
 .banner { margin: 0; padding: 8px 16px; font-size: 12px; }
@@ -1882,6 +2008,7 @@ onUnmounted(() => {
   border-bottom: 1px solid var(--divider); cursor: pointer;
 }
 .msg-row:hover, .thread-items li:hover { background: var(--hover); }
+.msg-row.active, .thread-items li.active { background: var(--primary-soft); }
 .msg-row.unread .subject, .thread-items li.unread .subject { font-weight: 600; }
 .msg-row.unread .from, .thread-items li.unread .from { color: var(--text); }
 .thread-items { list-style: none; background: var(--panel); }
@@ -1916,6 +2043,7 @@ onUnmounted(() => {
 .reader-meta {
   display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px;
   padding: 10px 16px; border-bottom: 1px solid var(--divider); font-size: 12px;
+  flex-shrink: 0;
 }.reader-meta .muted { color: var(--text-muted); }
 .reply { margin-left: auto; }
 .reader-actions {
@@ -1953,7 +2081,6 @@ onUnmounted(() => {
   font: 13px/1.7 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif;
   white-space: pre-wrap; word-break: break-word;
 }
-.back { font-size: 13px; color: var(--link); flex-shrink: 0; background: transparent; padding: 0; }
 .ghost { padding: 4px 10px; font-size: 12px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: var(--surface); }
 .ghost:hover { background: var(--hover); }
 .primary { padding: 6px 16px; font-size: 13px; border-radius: 6px; background: var(--primary); color: #fff; }

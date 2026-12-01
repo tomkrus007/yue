@@ -41,6 +41,7 @@
 - 密码存系统钥匙串（`keyring`，服务名 `com.tom.YX.mail`），前端只存账号元信息；`mail_clear_password` 可清除
 - 读取统一用 `BODY.PEEK[...]`，看信不会误标已读；列表按序列号倒序分页
 - 正文：`mail-parser` 解析 MIME，优先 HTML；HTML 在 `sandbox` iframe 里渲染，并注入 CSP 默认阻断远程图片与脚本
+- 三列布局：文件夹 / 邮件列表 / 正文详情同时可见，两条分隔条可拖动调整第一、二列宽度（默认都取可调的最小值 150px / 240px，把空间留给正文列；拖动时给正文列留最小宽度）；正文列常驻，点列表即打开，「关闭」收起详情
 - 文件夹名按 IMAP modified UTF-7 解码（`utf7-imap`），并把 `INBOX` / `Sent Items` / `Drafts` / `Trash` / `Junk` 等常见英文名统一显示为「收件箱 / 已发送 / 草稿箱 / 已删除 / 垃圾邮件」，自定义目录保持原名；发信后服务端约 20 秒写入「已发送」
 - 本地缓存：独立 `mail.db`（`mail_store.rs`），列表头/正文/同步游标分表；打开文件夹先出缓存再增量同步，UIDVALIDITY 变化整体重建
 - 重启续读：路由记录 `lastRoute`，登录后回到上次页面；邮件页按账号记录 `mail.mailbox.<email>`，恢复上次文件夹（不存在则回落 INBOX）
