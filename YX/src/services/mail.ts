@@ -143,7 +143,9 @@ export interface MailDraft {
   to: string
   cc: string
   subject: string
+  /** `html` 为 true 时 `body` 是 HTML 源码，否则是纯文本。 */
   body: string
+  html: boolean
   attachments: string[]
   inReplyTo: string | null
   references: string[]
@@ -203,6 +205,22 @@ export function clearAccount(): void {
   localStorage.removeItem(BOUND_EMAIL_KEY)
 }
 
+const SIGNATURE_PREFIX = 'mail.signature.'
+
+/** 自定义签名（按邮箱隔离，纯文本）；没设置过返回空串。 */
+export function loadSignature(accountId: string): string {
+  if (!accountId) return ''
+  return localStorage.getItem(`${SIGNATURE_PREFIX}${accountId.toLowerCase()}`) ?? ''
+}
+
+/** 保存自定义签名；空串等同不启用。 */
+export function saveSignature(accountId: string, text: string): void {
+  if (!accountId) return
+  const key = `${SIGNATURE_PREFIX}${accountId.toLowerCase()}`
+  if (text.trim()) localStorage.setItem(key, text)
+  else localStorage.removeItem(key)
+}
+
 function call<T>(action: string, command: string, args?: Record<string, unknown>): Promise<T> {
   return invoke<T>(command, args).catch((error) => {
     const message = typeof error === 'string' ? error : error instanceof Error ? error.message : String(error)
@@ -212,6 +230,11 @@ function call<T>(action: string, command: string, args?: Record<string, unknown>
 
 export function mailVerify(account: MailAccount, password?: string): Promise<VerifyResult> {
   return call('连接邮箱', 'mail_verify', { account, password: password || null })
+}
+
+/** 只列文件夹（不测 SMTP），首屏静默连接用，少一次握手。 */
+export function mailFolders(account: MailAccount, password?: string): Promise<VerifyResult> {
+  return call('读取文件夹', 'mail_folders', { account, password: password || null })
 }
 
 /** 新建自定义文件夹；名称可用 `/` 分层，返回刷新后的文件夹列表。 */
@@ -426,6 +449,7 @@ export function mailDraftSave(
     cc: string
     subject: string
     body: string
+    html: boolean
     attachments: string[]
     inReplyTo?: string | null
     references: string[]
@@ -456,7 +480,9 @@ export interface OutboxItem {
   to: string
   cc: string
   subject: string
+  /** `html` 为 true 时 `body` 是 HTML 源码，否则是纯文本。 */
   body: string
+  html: boolean
   attachments: string[]
   inReplyTo: string | null
   references: string[]
@@ -477,6 +503,7 @@ export function mailOutboxAdd(
     cc: string
     subject: string
     body: string
+    html: boolean
     attachments: string[]
     inReplyTo?: string | null
     references: string[]
@@ -500,6 +527,7 @@ export function mailSend(input: {
   cc: string[]
   subject: string
   body: string
+  html?: boolean
   inReplyTo?: string
   references?: string[]
   attachments?: string[]
@@ -511,6 +539,7 @@ export function mailSend(input: {
       cc: input.cc,
       subject: input.subject,
       body: input.body,
+      html: input.html ?? false,
       inReplyTo: input.inReplyTo || null,
       references: input.references ?? [],
       attachments: input.attachments ?? [],

@@ -1,14 +1,17 @@
 <template>
   <router-view />
-  <UploadProgress />
-  <MeetingInvitePrompt />
-  <SettingsModal v-if="ui.settingsOpen" />
-  <UpdateModal v-if="ui.updateOpen" />
+  <template v-if="isMainWindow">
+    <UploadProgress />
+    <MeetingInvitePrompt />
+    <SettingsModal v-if="ui.settingsOpen" />
+    <UpdateModal v-if="ui.updateOpen" />
+  </template>
 </template>
 
 <script setup lang="ts">
 import { onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import { getCurrentWindow } from '@tauri-apps/api/window'
 import { useAuthStore } from './stores/auth'
 import { useImStore } from './stores/im'
 import { useWeMeetStore } from './stores/wemeet'
@@ -30,8 +33,14 @@ const prefs = usePreferencesStore()
 const ui = useUiStore()
 const updates = useUpdatesStore()
 const router = useRouter()
+/**
+ * 独立写信窗口加载的是同一份前端，但它只需要编辑器：
+ * IM 连接、邮件角标、更新检查、通知跳转都只在主窗口里跑一份。
+ */
+const isMainWindow = getCurrentWindow().label === 'main'
 
 onMounted(async () => {
+  if (!isMainWindow) return
   // 点击系统通知：先唤起窗口，再跳到对应会话并定位到那条消息。
   // 通知只负责唤起，找不到目标（通知已被回收）时就把窗口带到前台。
   initNotificationClick((target) => {
@@ -72,6 +81,7 @@ onMounted(async () => {
 watch(
   () => auth.isLoggedIn,
   (logged) => {
+    if (!isMainWindow) return
     if (logged) {
       void prefs.load().then(() => im.start())
       startMailBadge()
@@ -90,7 +100,7 @@ watch(
 watch(
   () => im.needLogin,
   (msg) => {
-    if (!msg) return
+    if (!isMainWindow || !msg) return
     im.resetLocal()
     auth.logout()
     void router.replace('/login')

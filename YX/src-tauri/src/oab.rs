@@ -33,7 +33,9 @@ use tauri::{
     AppHandle, Emitter, Manager, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
-use crate::contacts_store::{ContactsDb, DirNode, Member, MemberHit, MemberSnapshot, TreeSnapshot};
+use crate::contacts_store::{
+    ContactsDb, DirNode, Member, MemberHit, MemberSnapshot, NameMatch, TreeSnapshot,
+};
 
 /// 会话窗口标签（capability 里只给 `main` 授权，本窗口不需要任何命令权限）。
 pub const WINDOW_LABEL: &str = "oab-session";
@@ -1441,6 +1443,23 @@ pub async fn oab_search_local(
     spawn_blocking(move || db.search_members(account_id.as_deref(), &keyword, limit))
         .await
         .map_err(|e| format!("本地搜索通讯录失败：{e}"))?
+}
+
+/// 按邮箱批量取姓名（邮件页把收件人/抄送邮箱换成名字）。
+///
+/// 只查本地 `contacts.db`，不联网、不需要通讯录会话；查不到的邮箱不返回，
+/// 由前端继续显示原邮箱。
+#[tauri::command]
+pub async fn oab_names(
+    db: State<'_, ContactsDb>,
+    account_id: Option<String>,
+    emails: Vec<String>,
+) -> Result<Vec<NameMatch>, String> {
+    let db = db.inner().clone();
+    let emails: Vec<String> = emails.into_iter().take(200).collect();
+    spawn_blocking(move || db.names_by_emails(account_id.as_deref(), &emails))
+        .await
+        .map_err(|e| format!("读取成员姓名失败：{e}"))?
 }
 
 /// 全局搜索（`oab:searchEx`：必须带 `dn` + `recursive`，否则永远空）。

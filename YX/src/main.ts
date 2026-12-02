@@ -8,6 +8,7 @@ import ContactsView from './views/ContactsView.vue'
 import ContactDetailView from './views/ContactDetailView.vue'
 import DiskView from './views/DiskView.vue'
 import MailView from './views/MailView.vue'
+import ComposeView from './views/ComposeView.vue'
 import CalendarView from './views/CalendarView.vue'
 import AppsView from './views/AppsView.vue'
 import ZtView from './views/ZtView.vue'
@@ -25,6 +26,8 @@ const router = createRouter({
     { path: '/login', component: LoginView },
     { path: '/chat', component: ChatView, meta: { requiresAuth: true } },
     { path: '/mail', component: MailView, meta: { requiresAuth: true } },
+    // 独立写信窗口：内容由主窗口经 Rust 暂存，页面本身不需要 AccessToken
+    { path: '/compose', component: ComposeView },
     { path: '/calendar', component: CalendarView, meta: { requiresAuth: true } },
     { path: '/contacts', component: ContactsView, meta: { requiresAuth: true } },
     {

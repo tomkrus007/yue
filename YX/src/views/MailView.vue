@@ -226,12 +226,27 @@
 
       <article v-if="selected" class="reader">
         <div class="reader-meta">
-          <strong>{{ selected.fromName || selected.from }}</strong>
-          <span class="muted">{{ selected.date ? friendlyDate(selected.date) : '' }}</span>
-          <span v-if="selected.to" class="muted">收件人：{{ selected.to }}</span>
-          <span v-if="selected.cc" class="muted">抄送：{{ selected.cc }}</span>
-          <button class="ghost" @click="forwardOf(selected)">转发</button>
-          <button class="ghost reply" @click="replyTo(selected)">回复</button>
+          <div class="meta-row meta-head">
+            <MailAddresses
+              class="meta-from"
+              :value="selected.from"
+              inline
+              :account-id="account?.email || ''"
+            />
+            <span class="muted">{{ selected.date ? friendlyDate(selected.date) : '' }}</span>
+            <span class="spacer"></span>
+            <button class="ghost" @click="forwardOf(selected)">转发</button>
+            <button class="ghost" @click="replyAllTo(selected)">回复所有</button>
+            <button class="ghost" @click="replyTo(selected)">回复</button>
+          </div>
+          <div v-if="selected.to" class="meta-row">
+            <span class="meta-label">收件人</span>
+            <MailAddresses :value="selected.to" :account-id="account?.email || ''" />
+          </div>
+          <div v-if="selected.cc" class="meta-row">
+            <span class="meta-label">抄送</span>
+            <MailAddresses :value="selected.cc" :account-id="account?.email || ''" />
+          </div>
         </div>
         <div class="reader-actions">
           <template v-if="!readingArchive">
@@ -297,6 +312,16 @@
           邮箱
           <input v-model.trim="setup.email" type="email" required placeholder="you@yuexiu-finance.com" />
         </label>
+        <label>
+          邮件签名
+          <textarea
+            :value="setup.signature"
+            rows="4"
+            placeholder="例如：&#10;张三&#10;投资部 · 020-12345678"
+            @input="onSignatureInput"
+          ></textarea>
+        </label>
+        <p class="hint">签名保存在本机，自动加在邮件正文末尾；回复/转发时加在引用内容之前。</p>
         <details class="advanced">
           <summary>服务器设置</summary>
           <div class="grid-2">
@@ -323,26 +348,7 @@
       </form>
     </div>
 
-    <!-- 写信 -->
-    <MailComposer
-      v-model:to="compose.to"
-      v-model:cc="compose.cc"
-      v-model:subject="compose.subject"
-      v-model:body="compose.body"
-      :open="compose.open"
-      :draft-id="compose.draftId"
-      :attachments="compose.attachments"
-      :saved-hint="compose.savedHint"
-      :busy="busy"
-      :error="composeError"
-      :can-queue="composeCanQueue"
-      @close="closeCompose"
-      @save-draft="saveDraftNow"
-      @submit="submitSend"
-      @queue-outbox="queueFailedSend"
-      @pick-attachments="pickAttachments"
-      @remove-attachment="compose.attachments.splice($event, 1)"
-    />
+    <!-- 写信在独立窗口里进行（ComposeView），这里只负责组装预填内容 -->
 
     <ConfirmDialog
       :open="confirm.open"
@@ -374,9 +380,10 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { open, save } from '@tauri-apps/plugin-dialog'
+import { save } from '@tauri-apps/plugin-dialog'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import SideNav from '../components/SideNav.vue'
-import MailComposer from '../components/MailComposer.vue'
+import MailAddresses from '../components/MailAddresses.vue'
 import MailFoldersDialog from '../components/MailFoldersDialog.vue'
 import MailRulesDialog from '../components/MailRulesDialog.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
@@ -398,24 +405,23 @@ import {
   mailDeleteMany,
   mailDraftDelete,
   mailDraftDiscard,
-  mailDraftPush,
-  mailDraftSave,
   mailDrafts,
+  mailFolders,
   mailList,
   mailMarkAllSeen,
   mailMarkSeen,
   mailMove,
   mailOutbox,
-  mailOutboxAdd,
   mailOutboxRemove,
   mailOutboxSend,
-  mailSend,
   mailSetSeen,
   mailSync,
   mailThread,
   mailVerify,
+  loadSignature,
   pickInbox,
   saveAccount,
+  saveSignature,
   type MailAccount,
   type MailAttachment,
   type MailBody,
@@ -424,7 +430,15 @@ import {
   type MailSummary,
   type OutboxItem,
 } from '../services/mail'
+import { sanitizeMailHtml, textToHtml } from '../services/mailHtml'
 import { loadCreds } from '../services/credentials'
+import { splitAddressList } from '../services/mailAddressBook'
+import {
+  COMPOSE_RESULT_EVENT,
+  openComposeWindow,
+  type ComposeResult,
+  type ComposeSeed,
+} from '../services/composeWindow'
 import {
   refreshMailUnread,
   setMailPageActive,
@@ -443,6 +457,8 @@ const listWidth = ref(240)
 /** 拖动分隔条期间禁用正文 iframe 的指针事件，否则指针进入 iframe 后收不到移动事件。 */
 const resizing = ref(false)
 const account = ref<MailAccount | null>(loadAccount())
+/** 当前账号的自定义签名（纯文本），写信/回复时拼进正文。 */
+const signature = ref(loadSignature(account.value?.email ?? ''))
 const folders = ref<MailFolder[]>([])
 const mailbox = ref('')
 const messages = ref<MailSummary[]>([])
@@ -476,6 +492,8 @@ const moveTarget = ref('')
 const operating = ref(false)
 const deleteArmed = ref(false)
 let deleteTimer: ReturnType<typeof setTimeout> | undefined
+/** 正文请求序号：连点两封时丢弃先返回的结果。 */
+let bodySeq = 0
 /** 离线：同步失败但缓存里有内容时只读展示。 */
 const offline = ref(false)
 const drafts = ref<MailDraft[]>([])
@@ -492,12 +510,10 @@ const confirm = reactive({
   message: '',
   okText: '确认',
 })
-/** 写信弹窗内的错误（发送失败等）；主面板的 `error` 会被弹窗挡住。 */
-const composeError = ref('')
-/** 这次错误是不是发送失败（决定要不要给「存入发件箱」）。 */
-const composeCanQueue = ref(false)
+/** 写信窗口的错误由窗口自己展示，主面板只保留自己的提示。 */
 let pollTimer: ReturnType<typeof setInterval> | undefined
-let draftTimer: ReturnType<typeof setTimeout> | undefined
+/** 写信窗口回传结果的事件解绑函数。 */
+let unlistenCompose: UnlistenFn | undefined
 
 const setup = reactive({
   open: false,
@@ -506,20 +522,9 @@ const setup = reactive({
   host: account.value?.host ?? MAIL_DEFAULTS.host,
   imapPort: account.value?.imapPort ?? MAIL_DEFAULTS.imapPort,
   smtpPort: account.value?.smtpPort ?? MAIL_DEFAULTS.smtpPort,
+  signature: signature.value,
 })
 
-const compose = reactive({
-  open: false,
-  draftId: '' as string,
-  to: '',
-  cc: '',
-  subject: '',
-  body: '',
-  attachments: [] as string[],
-  inReplyTo: '' as string,
-  references: [] as string[],
-  savedHint: '',
-})
 const PAGE_SIZE = 30
 
 const currentFolderLabel = computed(() => {
@@ -738,6 +743,8 @@ const expandedThreads = ref<Set<string>>(new Set())
 const extraMessages = ref<MailSummary[]>([])
 /** 回查请求序号：切换文件夹后旧请求的结果必须丢弃。 */
 let threadRequest = 0
+/** 同步请求序号：切文件夹或又发起一轮刷新后，旧结果直接丢弃。 */
+let refreshSeq = 0
 
 function isExpanded(key: string): boolean {
   return expandedThreads.value.has(key)
@@ -857,6 +864,48 @@ function clearTips() {
   notice.value = ''
 }
 
+/** 文件夹列表缓存：首屏先用上次的列表画侧栏，IMAP 校验/同步放后台。 */
+function folderCacheKey(email: string): string {
+  return `yx.mail.folders.${email.toLowerCase()}`
+}
+
+function loadFolderCache(): MailFolder[] {
+  const email = account.value?.email
+  if (!email) return []
+  try {
+    const raw = localStorage.getItem(folderCacheKey(email))
+    const list = raw ? (JSON.parse(raw) as MailFolder[]) : []
+    return Array.isArray(list) ? list.filter((item) => Boolean(item?.name)) : []
+  } catch {
+    return []
+  }
+}
+
+function saveFolderCache(list: MailFolder[]) {
+  const email = account.value?.email
+  if (!email || !list.length) return
+  try {
+    localStorage.setItem(folderCacheKey(email), JSON.stringify(list))
+  } catch {
+    // 本地存储配额满时忽略：下次连接仍会从 IMAP 取
+  }
+}
+
+/** 上次停留的文件夹（本地归档也算）。 */
+function savedMailbox(): string {
+  const email = account.value?.email
+  if (!email) return ''
+  return localStorage.getItem(`yx.mail.mailbox.${email.toLowerCase()}`) || ''
+}
+
+/** 签名边输入边存本机，不必重新连接邮箱。 */
+function onSignatureInput(event: Event) {
+  const text = (event.target as HTMLTextAreaElement).value
+  setup.signature = text
+  signature.value = text
+  saveSignature(setup.email.trim() || account.value?.email || '', text)
+}
+
 function openSetup() {
   setup.open = true
   setup.email = account.value?.email ?? setup.email
@@ -864,6 +913,7 @@ function openSetup() {
   setup.host = account.value?.host ?? setup.host
   setup.imapPort = account.value?.imapPort ?? setup.imapPort
   setup.smtpPort = account.value?.smtpPort ?? setup.smtpPort
+  setup.signature = signature.value
 }
 
 async function submitSetup() {
@@ -883,6 +933,9 @@ async function submitSetup() {
     account.value = next
     saveAccount(next)
     folders.value = result.folders
+    saveFolderCache(result.folders)
+    signature.value = loadSignature(email)
+    setup.signature = signature.value
     setup.open = false
     // 账号变更后重启全局角标轮询，立刻按新账号统计未读。
     startMailBadge()
@@ -904,16 +957,22 @@ async function connectSaved() {
   if (!account.value) return
   loading.value = true
   try {
-    const result = await mailVerify(account.value)
+    const result = await mailFolders(account.value)
     folders.value = result.folders
+    saveFolderCache(result.folders)
     await Promise.all([refreshDrafts(), refreshOutbox()])
-    const saved = localStorage.getItem(`yx.mail.mailbox.${account.value.email.toLowerCase()}`)
+    const saved = savedMailbox()
     if (saved === LOCAL_ARCHIVE) {
-      await openFolder(LOCAL_ARCHIVE)
+      if (isArchiveView.value) void refresh()
+      else await openFolder(LOCAL_ARCHIVE)
       return
     }
     const target = result.folders.find((folder) => folder.name === saved) ?? pickInbox(result.folders)
-    if (target) await openFolder(target.name)
+    if (target) {
+      // 首屏已经用缓存打开过这个文件夹时只增量同步，避免列表清空再重画。
+      if (target.name === mailbox.value && messages.value.length) void refresh()
+      else await openFolder(target.name)
+    }
     void refreshArchiveBadge()
   } catch (e) {
     const message = messageOf(e)
@@ -942,15 +1001,20 @@ async function openFolder(name: string) {
   // 换文件夹后旧的跨文件夹补齐结果不能复用（键虽然相同，但用户预期重新展开再取）。
   extraMessages.value = []
   threadRequest += 1
+  // 让还在飞的同步结果作废，避免旧文件夹的邮件覆盖新列表。
+  refreshSeq += 1
   clearTips()
   await loadCachedFirst()
-  await refresh()
+  void refresh()
 }
 
 async function loadCachedFirst() {
   if (!account.value || !mailbox.value || isArchiveView.value) return
+  const mailboxName = mailbox.value
   try {
-    const page = await mailCachedPage(account.value.email, mailbox.value, 0, PAGE_SIZE)
+    const page = await mailCachedPage(account.value.email, mailboxName, 0, PAGE_SIZE)
+    // 读缓存期间又切了文件夹：这份结果属于旧文件夹，丢弃。
+    if (mailbox.value !== mailboxName) return
     if (page.items.length || page.total) {
       mergePage(page.items)
       total.value = Math.max(total.value, page.total)
@@ -971,12 +1035,15 @@ async function refresh() {
   }
   const current = account.value
   const mailboxName = mailbox.value
+  const seq = ++refreshSeq
   loading.value = true
   clearTips()
   try {
     const result = await mailSync(current, mailboxName, 100)
+    if (seq !== refreshSeq || mailbox.value !== mailboxName) return
     if (result.filed) notice.value = `已按规则处理 ${result.filed} 封新邮件`
     const page = await mailCachedPage(current.email, mailboxName, 0, PAGE_SIZE)
+    if (seq !== refreshSeq || mailbox.value !== mailboxName) return
     messages.value = page.items.map((item) => ({ ...item, mailbox: mailboxName }))
     total.value = page.total
     offline.value = false
@@ -990,6 +1057,7 @@ async function refresh() {
     void refreshDrafts()
     void refreshOutbox()
   } catch (e) {
+    if (seq !== refreshSeq || mailbox.value !== mailboxName) return
     offline.value = true
     if (!messages.value.length) {
       const message = messageOf(e)
@@ -998,7 +1066,7 @@ async function refresh() {
       else error.value = message
     }
   } finally {
-    loading.value = false
+    if (seq === refreshSeq) loading.value = false
   }
 }
 
@@ -1014,12 +1082,15 @@ async function loadMore() {
   clearTips()
   try {
     const page = await mailList(current, mailboxName, messages.value.length, PAGE_SIZE)
+    if (mailbox.value !== mailboxName) return
     total.value = page.total
     mergePage(page.items)
     offline.value = false
     void loadRelatedThreads()
   } catch (e) {
+    if (mailbox.value !== mailboxName) return
     const page = await mailCachedPage(current.email, mailboxName, messages.value.length, PAGE_SIZE)
+    if (mailbox.value !== mailboxName) return
     mergePage(page.items)
     offline.value = true
     if (!page.items.length) error.value = messageOf(e)
@@ -1064,6 +1135,8 @@ async function loadArchive(offset: number, reset: boolean) {
   clearTips()
   try {
     const page = await mailArchivePage(account.value.email, offset, PAGE_SIZE)
+    // 读库期间已经切到别的文件夹：归档结果不能落到普通文件夹的列表里。
+    if (!isArchiveView.value) return
     if (reset) {
       messages.value = []
       selection.value = new Set()
@@ -1082,6 +1155,7 @@ async function loadArchive(offset: number, reset: boolean) {
 async function openMessage(item: MailSummary) {
   if (!account.value) return
   const current = account.value
+  const seq = ++bodySeq
   // 跨文件夹补齐的邮件要按它自己的文件夹打开，不能用当前选中的文件夹。
   const mailboxName = item.mailbox || mailbox.value
   selectedMailbox.value = mailboxName
@@ -1092,13 +1166,18 @@ async function openMessage(item: MailSummary) {
   loading.value = true
   const archived = mailboxName === LOCAL_ARCHIVE
   try {
-    selected.value = archived
+    const body = archived
       ? await mailArchiveBody(current.email, item.uid)
       : await mailBody(current, mailboxName, item.uid)
+    // 连点两封时只保留最后一次的结果。
+    if (seq !== bodySeq) return
+    selected.value = body
   } catch (e) {
+    if (seq !== bodySeq) return
     const cached = archived
       ? null
       : await mailCachedBody(current.email, mailboxName, item.uid).catch(() => null)
+    if (seq !== bodySeq) return
     if (cached) {
       selected.value = cached
       offline.value = true
@@ -1107,7 +1186,7 @@ async function openMessage(item: MailSummary) {
       return
     }
   } finally {
-    loading.value = false
+    if (seq === bodySeq) loading.value = false
   }
   if (!item.seen && !archived) {
     item.seen = true
@@ -1440,64 +1519,115 @@ function onFoldersUpdated(next: MailFolder[]) {
   }
 }
 
-function openCompose() {
-  clearTips()
-  compose.open = true
-  compose.draftId = ''
-  compose.to = ''
-  compose.cc = ''
-  compose.subject = ''
-  compose.body = ''
-  compose.attachments = []
-  compose.inReplyTo = ''
-  compose.references = []
-  compose.savedHint = ''
-  composeError.value = ''
-  composeCanQueue.value = false
+/** 组装预填内容：账号与签名由这里补齐，写信窗口只负责编辑。 */
+function openComposeWindowWith(input: {
+  title: string
+  draftId?: string
+  to?: string
+  cc?: string
+  subject?: string
+  body?: string
+  html?: boolean
+  attachments?: string[]
+  inReplyTo?: string
+  references?: string[]
+  savedHint?: string
+}) {
+  const current = account.value
+  if (!current) {
+    error.value = '还没有配置邮箱账号'
+    return
+  }
+  const seed: ComposeSeed = {
+    title: input.title,
+    account: current,
+    signature: signature.value,
+    draftId: input.draftId ?? '',
+    to: input.to ?? '',
+    cc: input.cc ?? '',
+    subject: input.subject ?? '',
+    body: input.body ?? '',
+    html: input.html ?? false,
+    attachments: input.attachments ?? [],
+    inReplyTo: input.inReplyTo ?? '',
+    references: input.references ?? [],
+    savedHint: input.savedHint ?? '',
+  }
+  openComposeWindow(seed).catch((e) => {
+    error.value = messageOf(e)
+  })
 }
 
-/** 打开本地草稿继续写。 */
+function openCompose() {
+  clearTips()
+  openComposeWindowWith({ title: '写信', body: signatureHtml(), html: true })
+}
+
+/** 打开本地草稿继续写（同一封草稿重复点击只会聚焦已开的窗口）。 */
 function openDraft(draft: MailDraft) {
   clearTips()
-  compose.open = true
-  compose.draftId = draft.id
-  compose.to = draft.to
-  compose.cc = draft.cc
-  compose.subject = draft.subject
-  compose.body = draft.body
-  compose.attachments = [...draft.attachments]
-  compose.inReplyTo = draft.inReplyTo ?? ''
-  compose.references = [...draft.references]
-  compose.savedHint = `草稿更新于 ${friendlyDate(new Date(draft.updatedAt).toISOString())}`
-  composeError.value = ''
-  composeCanQueue.value = false
-  selected.value = null
+  openComposeWindowWith({
+    title: '编辑草稿',
+    draftId: draft.id,
+    to: draft.to,
+    cc: draft.cc,
+    subject: draft.subject,
+    body: draft.body,
+    html: draft.html,
+    attachments: [...draft.attachments],
+    inReplyTo: draft.inReplyTo ?? '',
+    references: [...draft.references],
+    savedHint: `草稿更新于 ${friendlyDate(new Date(draft.updatedAt).toISOString())}`,
+  })
 }
 
 function replyTo(body: MailBody) {
+  fillReply(body)
+}
+
+/** 回复所有：收件人＝原发件人 + 原收件人，抄送保持原抄送不变。 */
+function replyAllTo(body: MailBody) {
+  const to: string[] = []
+  const seen = new Set<string>()
+  for (const address of splitAddressList(`${body.from},${body.to}`)) {
+    const email = address.email.trim()
+    const lower = email.toLowerCase()
+    if (!email || seen.has(lower)) continue
+    seen.add(lower)
+    to.push(email)
+  }
+  fillReply(body, body.cc, to.join(', '))
+}
+
+/** 签名转 HTML（纯文本签名要转义），放在引用内容之前。 */
+function signatureHtml(): string {
+  const text = signature.value.trim()
+  return text ? `${textToHtml(text)}<br><br>` : ''
+}
+
+/** 回复 / 回复所有共用：签名在引用原文之前；原邮件是 HTML 时保留排版。 */
+function fillReply(body: MailBody, cc = '', to = '') {
   clearTips()
-  compose.open = true
-  compose.draftId = ''
-  compose.to = extractEmail(body.from)
-  compose.cc = ''
-  compose.subject = withPrefix(body.subject, /^(re|回复)\s*[:：]/i, 'Re: ')
-  compose.body = `\n\n在 ${body.date ? friendlyDate(body.date) : '此前'}，${body.fromName || body.from} 写道：\n${quotePlain(body)}`
-  compose.attachments = []
-  compose.inReplyTo = body.messageId ?? ''
-  compose.references = threadReferences(body)
-  compose.savedHint = ''
-  composeError.value = ''
-  composeCanQueue.value = false
+  const when = body.date ? friendlyDate(body.date) : '此前'
+  const who = body.fromName || body.from
+  const quote = body.html
+    ? `<blockquote>${sanitizeMailHtml(body.html)}</blockquote>`
+    : `<blockquote>${textToHtml(plainBody(body))}</blockquote>`
+  openComposeWindowWith({
+    title: '回复',
+    to: to || extractEmail(body.from),
+    cc,
+    subject: withPrefix(body.subject, /^(re|回复)\s*[:：]/i, 'Re: '),
+    body: `${signatureHtml()}<p>在 ${textToHtml(when)}，${textToHtml(who)} 写道：</p>${quote}`,
+    html: true,
+    inReplyTo: body.messageId ?? '',
+    references: threadReferences(body),
+  })
 }
 
 /** 转发不带线程头，避免被归到原会话。 */
 function forwardOf(body: MailBody) {
   clearTips()
-  compose.open = true
-  compose.draftId = ''
-  compose.to = ''
-  compose.cc = ''
-  compose.subject = withPrefix(body.subject, /^(fwd|fw|转发)\s*[:：]/i, 'Fwd: ')
   const header = [
     '---------- 转发邮件 ----------',
     `发件人：${body.fromName ? `${body.fromName} <${body.from}>` : body.from}`,
@@ -1506,13 +1636,13 @@ function forwardOf(body: MailBody) {
     `收件人：${body.to || '(未知)'}`,
   ]
   if (body.cc) header.push(`抄送：${body.cc}`)
-  compose.body = `\n\n${header.join('\n')}\n\n${plainBody(body)}`
-  compose.attachments = []
-  compose.inReplyTo = ''
-  compose.references = []
-  compose.savedHint = ''
-  composeError.value = ''
-  composeCanQueue.value = false
+  const quote = body.html ? sanitizeMailHtml(body.html) : textToHtml(plainBody(body))
+  openComposeWindowWith({
+    title: '转发',
+    subject: withPrefix(body.subject, /^(fwd|fw|转发)\s*[:：]/i, 'Fwd: '),
+    body: `${signatureHtml()}<p>${header.map(textToHtml).join('<br>')}</p>${quote}`,
+    html: true,
+  })
 }
 
 function withPrefix(subject: string, pattern: RegExp, prefix: string): string {
@@ -1544,36 +1674,9 @@ function plainBody(body: MailBody): string {
     .replace(/&amp;/g, '&')
 }
 
-function quotePlain(body: MailBody): string {
-  return plainBody(body)
-    .split('\n')
-    .map((line) => `> ${line}`)
-    .join('\n')
-}
-
 function extractEmail(value: string): string {
   const match = value.match(/<([^>]+)>/)
   return (match ? match[1] : value).trim()
-}
-
-function splitAddresses(value: string): string[] {
-  return value
-    .split(/[,;，；\s]+/)
-    .map((item) => item.trim())
-    .filter(Boolean)
-}
-
-async function pickAttachments() {
-  if (!compose.open) return
-  try {
-    const picked = await open({ multiple: true, title: '选择附件' })
-    const paths = Array.isArray(picked) ? picked : picked ? [picked] : []
-    for (const path of paths) {
-      if (path && !compose.attachments.includes(path)) compose.attachments.push(path)
-    }
-  } catch (e) {
-    error.value = messageOf(e)
-  }
 }
 
 async function saveAttachment(attachment: MailAttachment) {
@@ -1609,78 +1712,10 @@ function formatSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }
 
-function composeHasContent(): boolean {
-  return Boolean(
-    compose.to || compose.cc || compose.subject || compose.body || compose.attachments.length,
-  )
-}
-
-/** 保存草稿（自动与手动共用）；内容全空则删掉已有草稿。 */
-async function persistDraft(): Promise<void> {
-  if (!account.value || !compose.open) return
-  const accountId = account.value.email
-  if (!composeHasContent()) {
-    if (compose.draftId) {
-      const id = compose.draftId
-      if (account.value) await mailDraftDiscard(account.value, id).catch(() => {})
-      await mailDraftDelete(accountId, id).catch(() => {})
-      compose.draftId = ''
-    }
-    return
-  }
-  try {
-    compose.draftId = await mailDraftSave(accountId, {
-      id: compose.draftId || undefined,
-      to: compose.to,
-      cc: compose.cc,
-      subject: compose.subject,
-      body: compose.body,
-      attachments: [...compose.attachments],
-      inReplyTo: compose.inReplyTo || null,
-      references: [...compose.references],
-    })
-    compose.savedHint = '草稿已保存到本地'
-    await refreshDrafts()
-  } catch {
-    compose.savedHint = '草稿暂时无法保存'
-  }
-}
-
-/** 点「存草稿」才把本地草稿推到服务器邮箱（自动保存仍然只落本地）。 */
-async function pushDraftToServer(): Promise<void> {
-  const current = account.value
-  const id = compose.draftId
-  if (!current || !id) return
-  compose.savedHint = '草稿已保存到本地，正在同步到服务器…'
-  try {
-    const result = await mailDraftPush(current, id)
-    compose.savedHint = `草稿已保存并同步到「${result.mailbox}」`
-    await refreshDrafts()
-  } catch (e) {
-    compose.savedHint = `草稿已保存到本地；同步到服务器失败：${messageOf(e)}`
-  }
-}
-
-async function saveDraftNow() {
-  if (draftTimer) clearTimeout(draftTimer)
-  draftTimer = undefined
-  await persistDraft()
-  await pushDraftToServer()
-}
-
-async function closeCompose() {
-  // 关窗只落本地：推服务端是「存草稿」按钮的显式动作。
-  if (draftTimer) clearTimeout(draftTimer)
-  draftTimer = undefined
-  await persistDraft()
-  compose.open = false
-}
-
 async function removeDraft(id: string) {
   if (!account.value) return
   await mailDraftDiscard(account.value, id).catch(() => {})
   await mailDraftDelete(account.value.email, id).catch(() => {})
-  if (compose.draftId === id) compose.draftId = ''
   await refreshDrafts()
 }
 
@@ -1699,37 +1734,6 @@ async function refreshOutbox() {
     outbox.value = await mailOutbox(account.value.email)
   } catch {
     // 发件箱读取失败不打断主流程
-  }
-}
-
-/** 发送失败后把这封信留在本地，联网再从侧栏重试。 */
-async function queueFailedSend() {
-  const current = account.value
-  if (!current) return
-  try {
-    await mailOutboxAdd(current.email, {
-      to: compose.to,
-      cc: compose.cc,
-      subject: compose.subject,
-      body: compose.body,
-      attachments: [...compose.attachments],
-      inReplyTo: compose.inReplyTo || null,
-      references: [...compose.references],
-    })
-    // 内容已转移到发件箱，别让草稿再留一份。
-    const draftId = compose.draftId
-    if (draftId) {
-      await mailDraftDiscard(current, draftId).catch(() => {})
-      await mailDraftDelete(current.email, draftId).catch(() => {})
-    }
-    compose.open = false
-    compose.draftId = ''
-    composeError.value = ''
-    composeCanQueue.value = false
-    notice.value = '已存入「待发送」，联网后点它重试'
-    await Promise.all([refreshDrafts(), refreshOutbox()])
-  } catch (e) {
-    composeError.value = messageOf(e)
   }
 }
 
@@ -1756,45 +1760,12 @@ async function removeOutbox(id: string) {
   await refreshOutbox()
 }
 
-async function submitSend() {
-  if (!account.value || busy.value) return
-  const to = splitAddresses(compose.to)
-  if (!to.length) {
-    composeError.value = '请填写收件人'
-    composeCanQueue.value = false
-    return
-  }
-  busy.value = true
-  clearTips()
-  composeError.value = ''
-  composeCanQueue.value = false
-  const draftId = compose.draftId
-  const current = account.value
-  try {
-    await mailSend({
-      account: account.value,
-      to,
-      cc: splitAddresses(compose.cc),
-      subject: compose.subject,
-      body: compose.body,
-      attachments: [...compose.attachments],
-      inReplyTo: compose.inReplyTo || undefined,
-      references: [...compose.references],
-    })
-    if (draftId) {
-      await mailDraftDiscard(current, draftId).catch(() => {})
-      await mailDraftDelete(current.email, draftId).catch(() => {})
-    }
-    compose.open = false
-    compose.draftId = ''
-    await refreshDrafts()
-    notice.value = '已发送；服务端约 20 秒后写入「已发送」'
-  } catch (e) {
-    composeError.value = messageOf(e)
-    composeCanQueue.value = true
-  } finally {
-    busy.value = false
-  }
+/** 写信窗口关窗后回传结果：刷新草稿/待发送，需要时提示一句话。 */
+function onComposeResult(result: ComposeResult) {
+  if (result.notice) notice.value = result.notice
+  void refreshDrafts()
+  if (result.kind === 'queued') void refreshOutbox()
+  void refreshMailUnread()
 }
 
 function shortDate(value: string | null): string {
@@ -1817,19 +1788,6 @@ function friendlyDate(value: string): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
-/** 写信内容变动后 1.5 秒自动存草稿。 */
-watch(
-  () => [compose.open, compose.to, compose.cc, compose.subject, compose.body, compose.attachments.join('|')],
-  () => {
-    if (!compose.open) return
-    if (draftTimer) clearTimeout(draftTimer)
-    draftTimer = setTimeout(() => {
-      draftTimer = undefined
-      void persistDraft()
-    }, 1500)
-  },
-)
-
 // 回到列表时收起正文相关的临时状态，避免「确认删除」残留到下一封。
 watch(selected, (value) => {
   if (value) return
@@ -1842,6 +1800,10 @@ watch(selected, (value) => {
 onMounted(async () => {
   // 邮件页自己的 60 秒轮询负责同步，后台角标轮询让位。
   setMailPageActive(true)
+  // 写信窗口关窗/发信/存待发送后回传结果，这里刷新草稿与待发送
+  unlistenCompose = await listen<ComposeResult>(COMPOSE_RESULT_EVENT, (event) => {
+    onComposeResult(event.payload)
+  })
   if (!account.value) {
     // 正常情况下登录云上越秀时已写入邮箱账号；这里仅兜底旧数据/未登录的场景。
     const fromLogin = loadCreds()?.username
@@ -1849,19 +1811,32 @@ onMounted(async () => {
       const derived = deriveMailAccount(fromLogin)
       account.value = derived
       saveAccount(derived)
+      // 账号刚推导出来时同步一次签名（切换账号后不应沿用上一个人的）。
+      signature.value = loadSignature(derived.email)
+      setup.signature = signature.value
     } else {
       openSetup()
       return
     }
   }
   startMailBadge()
-  await connectSaved()
+  // 首屏先用上次的文件夹列表 + 本地缓存邮件画出来；IMAP 校验/同步放后台，
+  // 不用等握手完成才有界面。
+  folders.value = loadFolderCache()
+  const saved = savedMailbox()
+  const initial =
+    saved === LOCAL_ARCHIVE
+      ? LOCAL_ARCHIVE
+      : saved && folders.value.some((folder) => folder.name === saved)
+        ? saved
+        : pickInbox(folders.value)?.name ?? ''
+  if (initial) void openFolder(initial)
+  void connectSaved()
   startPolling()
-  // 通讯录里的「写邮件」：带邮箱跳过来，直接把收件人填好
+  // 通讯录里的「写邮件」：带邮箱跳过来，直接开写信窗口把收件人填好
   const target = typeof route.query.to === 'string' ? route.query.to.trim() : ''
   if (target) {
-    openCompose()
-    compose.to = target
+    openComposeWindowWith({ title: '写信', to: target, body: signatureHtml(), html: true })
     void router.replace({ path: '/mail' })
   }
 })
@@ -1870,8 +1845,8 @@ onUnmounted(() => {
   setMailPageActive(false)
   if (pollTimer) clearInterval(pollTimer)
   pollTimer = undefined
-  if (draftTimer) clearTimeout(draftTimer)
-  draftTimer = undefined
+  unlistenCompose?.()
+  unlistenCompose = undefined
   if (deleteTimer) clearTimeout(deleteTimer)
   deleteTimer = undefined
 })
@@ -2041,11 +2016,15 @@ onUnmounted(() => {
 .more:hover { background: var(--hover); }
 .reader { flex: 1; display: flex; flex-direction: column; min-height: 0; }
 .reader-meta {
-  display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px;
-  padding: 10px 16px; border-bottom: 1px solid var(--divider); font-size: 12px;
+  display: flex; flex-direction: column; gap: 5px;
+  padding: 8px 16px; border-bottom: 1px solid var(--divider); font-size: 12px;
   flex-shrink: 0;
-}.reader-meta .muted { color: var(--text-muted); }
-.reply { margin-left: auto; }
+}
+.reader-meta .muted { color: var(--text-muted); }
+.meta-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.meta-head { flex-wrap: wrap; }
+.meta-label { flex-shrink: 0; color: var(--text-muted); }
+.meta-from { font-weight: 600; }
 .reader-actions {
   display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
   padding: 6px 16px; border-bottom: 1px solid var(--divider);

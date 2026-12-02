@@ -38,7 +38,7 @@ cd YX/src-tauri && cargo test --lib && cargo check
 | 工作流 | 分支 | 范围 | 依赖 | 建议 |
 | --- | --- | --- | --- | --- |
 | W0a 分叉前置（Stage 2） | 直接在 `stage1` 上提交 | 抽取 IMAP/SMTP 传输层 `mail_transport.rs` | 无 | **已完成**（2026-11-30），标记 `stage1-ready` |
-| W0b 并行前置（W2/W3） | `stage1-ready` 之后 | 路由/导航骨架、写信组件拆分、数据库分库与迁移登记、通知/搜索接口 | W0a | 路由与分库登记已完成；`MailComposer.vue` 拆分 2026-12-01 随 W3 起手完成；`notify`/`search` 接口留到 W4 |
+| W0b 并行前置（W2/W3） | `stage1-ready` 之后 | 路由/导航骨架、写信组件拆分、数据库分库与迁移登记、通知/搜索接口 | W0a | 路由与分库登记已完成；写信已从 `MailComposer.vue` 改为独立窗口 `views/ComposeView.vue`（2026-12-01）；`notify`/`search` 接口留到 W4 |
 | W1 日程 | `feat/stage2-calendar` | CalDAV 增量、本地日程库、月/周视图、事件增删改 → iMIP 收发与 PARTSTAT | W0 | **已合并到 `stage1`**（2026-11-30），含 iMIP 入站、RRULE 常用子集与参会人补全 |
 | W2 通讯录 | `feat/stage3-contacts` | `sid` 生命周期、`oab:getDirectories` / `oab:searchEx`、组织树、写信补全 | W0（补全另需 OAB 服务先完成） | **已合并到 `stage1`**（2026-11-30），部门成员支持翻页；真机会话已于 2026-12-01 人工复验通过，见 `doc/Coremail-Stage3验收报告.md` |
 | W3 邮件硬化 | `feat/stage4-mail-hard` | 分段取附件、服务端草稿 `APPEND`、连接池、离线发件队列、可用性修复 | W0 | 代码已完成（2026-12-01）：写信拆分、连接池、分段附件、服务端草稿、离线队列，以及真机反馈的文件夹中文化/草稿合并/批量删除/清空垃圾箱/按钮样式、日程组织者与转发、系统日历过滤；待真机复验 |
@@ -71,7 +71,7 @@ W1 + W2 + W3 ─────────────────────► 
 | --- | --- | --- | --- |
 | `YX/src-tauri/src/mail.rs` | W1（iMIP 发信/收信）、W3（分段附件、连接池） | 单文件已超千行，函数级改动易冲突 | W0 先抽出 `mail_transport.rs`；之后 iMIP 只调用接口，W3 只在 `mail.rs` 内改邮件专属逻辑 |
 | `YX/src-tauri/src/mail_store.rs` / `mail.db` | W1（识别 `text/calendar`）、W3（草稿、离线队列） | 同一套迁移版本号 | 迁移只增不改；W0 约定序列后各自新开版本号，禁止改已发布版本 |
-| `YX/src/views/MailView.vue` | W2（收件人补全）、W3（离线队列/附件 UI） | 组件大、状态多 | 指定单一 owner；建议 W0 先把写信区拆成 `MailComposer.vue` |
+| `YX/src/views/MailView.vue` | W2（收件人补全）、W3（离线队列/附件 UI） | 组件大、状态多 | 指定单一 owner；写信区已迁到独立窗口 `views/ComposeView.vue`，W2/W3 改写信只动那里，`MailView` 只维护 seed 组装 |
 | `YX/src/main.ts` / `SideNav.vue` | W1、W2、W3、W4 | 路由与导航都在这两处加行 | W0 一次性加好 `/calendar`、`/contacts` 骨架与导航项，后续只改各自视图 |
 | `YX/src/App.vue` / `stores/badges.ts` / `stores/mailUnread.ts` | W3、W4 | 全局启停、角标、通知入口 | W0 只定义接口；W4 统一实现，其他线不直接改 |
 | `YX/src-tauri/src/lib.rs` | 所有线 | 命令注册表 | 每条线只追加自己的 `invoke_handler` 行；合并时按分支顺序解决 |
@@ -108,6 +108,9 @@ W1 + W2 + W3 ─────────────────────► 
    - 把 `MailView.vue` 的写信区拆为 `MailComposer.vue`（不改行为）；
    - 验收：写信、草稿、附件、发送回归通过。
    - 现状：2026-12-01 已完成（W3 起手提交）；`MailView` 保留草稿/发送逻辑，组件只做渲染与回传。
+   - 现状（同日后续）：写信又改成**独立窗口**——`views/ComposeView.vue` + `src-tauri/src/compose_window.rs`，
+     预填内容由 Rust 按窗口标签暂存，`MailView` 只负责组装 seed 与刷新列表；`components/MailComposer.vue`
+     已删除。W2/W3 若要改写信区，改 `ComposeView.vue`，不要再引用 `MailComposer`。
 4. **数据库归属与迁移登记**
    - 在本文档维护“下一个可用 `user_version`”；
    - 创建 `calendar.db` 初始化骨架（可选）；
@@ -197,7 +200,7 @@ W1 + W2 + W3 ─────────────────────► 
 
 验收：每项单独可回滚；`cargo test --lib` 全绿；真实账号发信仍只落 1 封；大附件不再整封下载。
 
-禁止：改 iMIP 相关接口；改 `MailComposer` 的对外事件（W2 可能同时在用）。
+禁止：改 iMIP 相关接口；改 `ComposeView` 的 `ComposeSeed` / `mail:compose-result` 契约（W2 可能同时在用）。
 
 ### W4 共享层（暂不开）
 
