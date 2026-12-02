@@ -43,7 +43,9 @@ pub struct MailDraft {
     pub to: String,
     pub cc: String,
     pub subject: String,
+    /// `html` 为 true 时是 HTML 源码，否则是纯文本。
     pub body: String,
+    pub html: bool,
     /// 本地附件路径（草稿只记路径，不复制文件）。
     pub attachments: Vec<String>,
     /// 回复时带上的线程头，续写草稿后仍能正确串会话。
@@ -62,7 +64,10 @@ pub struct DraftInput {
     pub to: String,
     pub cc: String,
     pub subject: String,
+    /// `html` 为 true 时是 HTML 源码，否则是纯文本。
     pub body: String,
+    #[serde(default)]
+    pub html: bool,
     #[serde(default)]
     pub attachments: Vec<String>,
     #[serde(default)]
@@ -79,7 +84,9 @@ pub struct OutboxItem {
     pub to: String,
     pub cc: String,
     pub subject: String,
+    /// `html` 为 true 时是 HTML 源码，否则是纯文本。
     pub body: String,
+    pub html: bool,
     pub attachments: Vec<String>,
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
@@ -138,7 +145,10 @@ pub struct OutboxInput {
     pub to: String,
     pub cc: String,
     pub subject: String,
+    /// `html` 为 true 时是 HTML 源码，否则是纯文本。
     pub body: String,
+    #[serde(default)]
+    pub html: bool,
     #[serde(default)]
     pub attachments: Vec<String>,
     #[serde(default)]
@@ -840,7 +850,7 @@ impl MailDb {
         let conn = self.conn()?;
         let mut statement = conn
             .prepare(
-                "SELECT id, to_addr, cc_addr, subject, body, attachments, in_reply_to, refs, updated_at,
+                "SELECT id, to_addr, cc_addr, subject, body, html, attachments, in_reply_to, refs, updated_at,
                         server_uid, server_mailbox
                  FROM mail_drafts WHERE account_id = ?1
                  ORDER BY updated_at DESC",
@@ -848,20 +858,21 @@ impl MailDb {
             .map_err(|e| format!("准备查询失败：{e}"))?;
         statement
             .query_map(params![account_id], |row| {
-                let attachments: String = row.get(5)?;
-                let refs: String = row.get(7)?;
+                let attachments: String = row.get(6)?;
+                let refs: String = row.get(8)?;
                 Ok(MailDraft {
                     id: row.get(0)?,
                     to: row.get(1)?,
                     cc: row.get(2)?,
                     subject: row.get(3)?,
                     body: row.get(4)?,
+                    html: row.get::<_, i64>(5)? != 0,
                     attachments: serde_json::from_str(&attachments).unwrap_or_default(),
-                    in_reply_to: row.get(6)?,
+                    in_reply_to: row.get(7)?,
                     references: serde_json::from_str(&refs).unwrap_or_default(),
-                    updated_at: row.get(8)?,
-                    server_uid: row.get(9)?,
-                    server_mailbox: row.get(10)?,
+                    updated_at: row.get(9)?,
+                    server_uid: row.get(10)?,
+                    server_mailbox: row.get(11)?,
                 })
             })
             .map_err(|e| format!("读取草稿失败：{e}"))?
@@ -888,11 +899,12 @@ impl MailDb {
         let references = serde_json::to_string(&input.references).unwrap_or_else(|_| "[]".into());
         conn.execute(
             "INSERT INTO mail_drafts
-               (account_id, id, to_addr, cc_addr, subject, body, attachments, in_reply_to, refs, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+               (account_id, id, to_addr, cc_addr, subject, body, html, attachments, in_reply_to, refs, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT(account_id, id) DO UPDATE SET
                to_addr = excluded.to_addr, cc_addr = excluded.cc_addr,
                subject = excluded.subject, body = excluded.body,
+               html = excluded.html,
                attachments = excluded.attachments, in_reply_to = excluded.in_reply_to,
                refs = excluded.refs, updated_at = excluded.updated_at",
             params![
@@ -902,6 +914,7 @@ impl MailDb {
                 input.cc,
                 input.subject,
                 input.body,
+                input.html,
                 attachments,
                 input.in_reply_to,
                 references,
@@ -957,7 +970,7 @@ impl MailDb {
         let conn = self.conn()?;
         let mut statement = conn
             .prepare(
-                "SELECT id, to_addr, cc_addr, subject, body, attachments, in_reply_to, refs,
+                "SELECT id, to_addr, cc_addr, subject, body, html, attachments, in_reply_to, refs,
                         error, attempts, created_at
                  FROM mail_outbox WHERE account_id = ?1
                  ORDER BY created_at ASC",
@@ -965,20 +978,21 @@ impl MailDb {
             .map_err(|e| format!("准备查询失败：{e}"))?;
         statement
             .query_map(params![account_id], |row| {
-                let attachments: String = row.get(5)?;
-                let refs: String = row.get(7)?;
+                let attachments: String = row.get(6)?;
+                let refs: String = row.get(8)?;
                 Ok(OutboxItem {
                     id: row.get(0)?,
                     to: row.get(1)?,
                     cc: row.get(2)?,
                     subject: row.get(3)?,
                     body: row.get(4)?,
+                    html: row.get::<_, i64>(5)? != 0,
                     attachments: serde_json::from_str(&attachments).unwrap_or_default(),
-                    in_reply_to: row.get(6)?,
+                    in_reply_to: row.get(7)?,
                     references: serde_json::from_str(&refs).unwrap_or_default(),
-                    error: row.get(8)?,
-                    attempts: row.get(9)?,
-                    created_at: row.get(10)?,
+                    error: row.get(9)?,
+                    attempts: row.get(10)?,
+                    created_at: row.get(11)?,
                 })
             })
             .map_err(|e| format!("读取发件箱失败：{e}"))?
@@ -1000,9 +1014,9 @@ impl MailDb {
         let references = serde_json::to_string(&input.references).unwrap_or_else(|_| "[]".into());
         conn.execute(
             "INSERT INTO mail_outbox
-               (account_id, id, to_addr, cc_addr, subject, body, attachments, in_reply_to, refs,
+               (account_id, id, to_addr, cc_addr, subject, body, html, attachments, in_reply_to, refs,
                 error, attempts, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', 0, ?10)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '', 0, ?11)",
             params![
                 account_id,
                 id,
@@ -1010,6 +1024,7 @@ impl MailDb {
                 input.cc,
                 input.subject,
                 input.body,
+                input.html,
                 attachments,
                 input.in_reply_to,
                 references,
@@ -1295,6 +1310,22 @@ fn migrate(conn: &Connection) -> Result<(), String> {
              COMMIT;",
         )
         .map_err(|e| format!("迁移邮件规则与归档失败：{e}"))?;
+    }
+    if version < 12 {
+        // HTML 正文：草稿与待发送队列记下 body 是 HTML 还是纯文本。
+        // 最小测试库可能没有这两张表，按实际表存在与否补齐。
+        if table_exists(conn, "mail_drafts")? {
+            add_column_if_missing(conn, "mail_drafts", "html", "INTEGER NOT NULL DEFAULT 0")?;
+        }
+        if table_exists(conn, "mail_outbox")? {
+            add_column_if_missing(conn, "mail_outbox", "html", "INTEGER NOT NULL DEFAULT 0")?;
+        }
+        conn.execute_batch(
+            "BEGIN;
+             PRAGMA user_version = 12;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移 HTML 正文标记失败：{e}"))?;
     }
     Ok(())
 }
@@ -1753,6 +1784,7 @@ mod tests {
                     cc: String::new(),
                     subject: "hi".into(),
                     body: "body".into(),
+                    html: false,
                     attachments: vec![],
                     in_reply_to: None,
                     references: vec![],
@@ -1769,6 +1801,7 @@ mod tests {
                 cc: "c@d.e".into(),
                 subject: "hi2".into(),
                 body: "body2".into(),
+                html: true,
                 attachments: vec!["/tmp/a.pdf".into()],
                 in_reply_to: Some("<orig@example.com>".into()),
                 references: vec!["<root@example.com>".into()],
@@ -1779,6 +1812,7 @@ mod tests {
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].subject, "hi2");
         assert_eq!(drafts[0].cc, "c@d.e");
+        assert!(drafts[0].html);
         assert_eq!(drafts[0].attachments, vec!["/tmp/a.pdf".to_string()]);
         assert_eq!(drafts[0].in_reply_to.as_deref(), Some("<orig@example.com>"));
         assert_eq!(drafts[0].references, vec!["<root@example.com>".to_string()]);
@@ -1798,6 +1832,7 @@ mod tests {
                     cc: String::new(),
                     subject: "离线".into(),
                     body: "body".into(),
+                    html: false,
                     attachments: vec!["/tmp/a.pdf".into()],
                     in_reply_to: None,
                     references: vec![],
@@ -1834,6 +1869,7 @@ mod tests {
                     cc: String::new(),
                     subject: "hi".into(),
                     body: "body".into(),
+                    html: false,
                     attachments: vec![],
                     in_reply_to: None,
                     references: vec![],
@@ -1856,6 +1892,7 @@ mod tests {
                 cc: String::new(),
                 subject: "hi2".into(),
                 body: "body2".into(),
+                html: false,
                 attachments: vec![],
                 in_reply_to: None,
                 references: vec![],
@@ -2010,6 +2047,7 @@ mod tests {
                 cc: String::new(),
                 subject: "隔离".into(),
                 body: "body".into(),
+                html: false,
                 attachments: vec![],
                 in_reply_to: None,
                 references: vec![],
@@ -2049,6 +2087,7 @@ mod tests {
                     cc: String::new(),
                     subject: "重启续读".into(),
                     body: "body".into(),
+                    html: false,
                     attachments: vec![],
                     in_reply_to: None,
                     references: vec![],

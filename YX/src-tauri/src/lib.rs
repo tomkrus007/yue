@@ -12,6 +12,7 @@ mod zt_sdk;
 mod db;
 mod component;
 mod app_window;
+mod compose_window;
 mod im_store;
 mod mail;
 mod mail_rules;
@@ -225,6 +226,14 @@ pub fn run() {
                     tauri::WindowEvent::Resized(_) => window_state::save(window.app_handle(), false),
                     _ => {}
                 }
+            } else if window.label().starts_with("mail-compose") {
+                // 写信窗口关掉后不再需要预填内容，顺手清掉
+                if let tauri::WindowEvent::Destroyed = event {
+                    window
+                        .app_handle()
+                        .state::<compose_window::ComposeWindows>()
+                        .forget(window.label());
+                }
             }
         })
         .setup(|app| {
@@ -254,6 +263,7 @@ pub fn run() {
             app.manage(contacts_store::ContactsDb::open(app.handle())?);
             app.manage(oab::OabState::default());
             app.manage(component::InstallState::default());
+            app.manage(compose_window::ComposeWindows::default());
             app.manage(store_upload::UploadSpool::default());
             app.manage(store_download::Downloads::default());
             app.manage(media_stream::MediaStreams::default());
@@ -350,6 +360,10 @@ pub fn run() {
             mail_store::mail_outbox_list,
             mail_store::mail_outbox_remove,
             mail::mail_send,
+            compose_window::mail_compose_open,
+            compose_window::mail_compose_seed,
+            compose_window::mail_compose_bind_draft,
+            compose_window::mail_compose_close,
             calendar::calendar_verify,
             calendar::calendar_sync,
             calendar::calendar_events,
@@ -374,6 +388,7 @@ pub fn run() {
             oab::oab_sync_all,
             oab::oab_cancel_sync,
             oab::oab_search_local,
+            oab::oab_names,
             oab::oab_search,
             oab::oab_auto_match,
             zt_sdk_status,

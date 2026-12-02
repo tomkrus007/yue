@@ -31,7 +31,7 @@ const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// 取附件时允许整封原始邮件的大小（附件包含在原始邮件里）。
 const MAX_ATTACHMENT_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MailAccount {
     pub email: String,
@@ -141,7 +141,11 @@ pub struct SendRequest {
     pub to: Vec<String>,
     pub cc: Vec<String>,
     pub subject: String,
+    /// HTML 源码；`html` 为 false 时按纯文本发送。
     pub body: String,
+    /// 正文是否 HTML。HTML 邮件会同时带一份 `text/plain` 备选正文。
+    #[serde(default)]
+    pub html: bool,
     pub in_reply_to: Option<String>,
     /// `References` 链（不含本条 `In-Reply-To` 的父消息 id）。
     #[serde(default)]
@@ -1991,6 +1995,7 @@ pub async fn mail_outbox_send(
             cc: split_addresses(&item.cc),
             subject: item.subject.clone(),
             body: item.body.clone(),
+            html: item.html,
             in_reply_to: item.in_reply_to.clone(),
             references: item.references.clone(),
             attachments: item.attachments.clone(),
@@ -2111,6 +2116,7 @@ pub async fn mail_draft_push(
             cc: split_addresses(&draft.cc),
             subject: draft.subject.clone(),
             body: draft.body.clone(),
+            html: draft.html,
             in_reply_to: draft.in_reply_to.clone(),
             references: draft.references.clone(),
             attachments: draft.attachments.clone(),
@@ -2230,13 +2236,23 @@ fn build_message_with_id(
         builder = builder.references(request.references.join(" "));
     }
     if request.attachments.is_empty() {
+        if request.html {
+            // HTML 邮件带一份 text/plain 备选：不支持 HTML 的客户端也能读。
+            return builder
+                .multipart(html_body(request))
+                .map_err(|e| format!("构造邮件失败：{e}"));
+        }
         // 必须显式给 text/plain; charset=utf-8：`builder.body(String)` 只写
         // Content-Transfer-Encoding，不写 Content-Type，接收端会按 us-ascii 解码而乱码。
         return builder
             .singlepart(SinglePart::plain(request.body.clone()))
             .map_err(|e| format!("构造邮件失败：{e}"));
     }
-    let mut multipart = MultiPart::mixed().singlepart(SinglePart::plain(request.body.clone()));
+    let mut multipart = MultiPart::mixed().multipart(if request.html {
+        html_body(request)
+    } else {
+        MultiPart::mixed().singlepart(SinglePart::plain(request.body.clone()))
+    });
     for path in &request.attachments {
         let name = std::path::Path::new(path)
             .file_name()
@@ -2252,6 +2268,83 @@ fn build_message_with_id(
     builder
         .multipart(multipart)
         .map_err(|e| format!("构造邮件失败：{e}"))
+}
+
+/// `multipart/alternative`：纯文本备选在前，HTML 在后（客户端取最后一份认识的）。
+fn html_body(request: &SendRequest) -> MultiPart {
+    MultiPart::alternative()
+        .singlepart(SinglePart::plain(html_to_text(&request.body)))
+        .singlepart(SinglePart::html(request.body.clone()))
+}
+
+/// HTML → 纯文本，只求可读：去掉脚本/样式，块级标签换行，反转义常见实体。
+fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut chars = html.chars().peekable();
+    // 正在跳过的标签内容（script/style/head/title）。
+    let mut skipping: Option<String> = None;
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            let mut tag = String::new();
+            for next in chars.by_ref() {
+                if next == '>' {
+                    break;
+                }
+                tag.push(next);
+            }
+            let lower = tag.trim().to_ascii_lowercase();
+            let closing = lower.starts_with('/');
+            let name = lower
+                .trim_start_matches('/')
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_end_matches('/')
+                .to_string();
+            if let Some(open) = &skipping {
+                if closing && name == *open {
+                    skipping = None;
+                }
+                continue;
+            }
+            if matches!(name.as_str(), "script" | "style" | "head" | "title") && !closing {
+                skipping = Some(name);
+                continue;
+            }
+            if matches!(
+                name.as_str(),
+                "br" | "p"
+                    | "div"
+                    | "li"
+                    | "tr"
+                    | "blockquote"
+                    | "pre"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+            ) && !out.ends_with('\n')
+            {
+                out.push('\n');
+            } else if matches!(name.as_str(), "td" | "th") && !out.ends_with([' ', '\n']) {
+                out.push(' ');
+            }
+            continue;
+        }
+        if skipping.is_none() {
+            out.push(ch);
+        }
+    }
+    out.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+        .trim()
+        .to_string()
 }
 
 /// 只按扩展名猜常见类型；猜不到用 `application/octet-stream`，交给客户端按文件名处理。
@@ -2381,6 +2474,7 @@ mod tests {
             cc: vec![],
             subject: "Re: 测试".into(),
             body: "hi".into(),
+            html: false,
             in_reply_to: Some("<parent@example.com>".into()),
             references: vec!["<root@example.com>".into(), "<parent@example.com>".into()],
             attachments: vec![],
@@ -2409,6 +2503,7 @@ mod tests {
             cc: vec![],
             subject: "Re: 测试".into(),
             body: "在 2026-11-30 写道：\n> QQQ".into(),
+            html: false,
             in_reply_to: None,
             references: vec![],
             attachments: vec![],
@@ -2421,6 +2516,45 @@ mod tests {
             "{raw}"
         );
         assert!(!raw.contains("Content-Type: text/plain\r\n"), "{raw}");
+    }
+
+    #[test]
+    fn html_body_is_multipart_alternative_with_plain_fallback() {
+        let request = SendRequest {
+            account: MailAccount {
+                email: "me@example.com".into(),
+                username: "me@example.com".into(),
+                host: "mail.example.com".into(),
+                imap_port: 993,
+                smtp_port: 465,
+            },
+            password: None,
+            to: vec!["you@example.com".into()],
+            cc: vec![],
+            subject: "HTML".into(),
+            body: "<p>你好</p><p>第二段</p>".into(),
+            html: true,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+        };
+        let raw = String::from_utf8_lossy(&build_message(&request).unwrap().formatted()).to_string();
+        let lower = raw.to_ascii_lowercase();
+        assert!(lower.contains("multipart/alternative"), "{raw}");
+        assert!(lower.contains("content-type: text/html; charset=utf-8"), "{raw}");
+        assert!(lower.contains("content-type: text/plain; charset=utf-8"), "{raw}");
+    }
+
+    #[test]
+    fn html_to_text_keeps_visible_text_and_drops_scripts() {
+        assert_eq!(
+            html_to_text("<style>p{color:red}</style><p>第一段</p><div>第二段 &amp; 更多</div>"),
+            "第一段\n第二段 & 更多"
+        );
+        assert_eq!(
+            html_to_text("<script>alert('x')</script><blockquote>引用</blockquote>"),
+            "引用"
+        );
     }
 
     #[test]
@@ -2875,6 +3009,7 @@ BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u2\r\nDTSTART:20260105T
             cc: vec![],
             subject: "草稿".into(),
             body: "body".into(),
+            html: false,
             in_reply_to: None,
             references: vec![],
             attachments: vec![],

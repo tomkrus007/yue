@@ -43,7 +43,7 @@
 - 正文：`mail-parser` 解析 MIME，优先 HTML；HTML 在 `sandbox` iframe 里渲染，并注入 CSP 默认阻断远程图片与脚本
 - 三列布局：文件夹 / 邮件列表 / 正文详情同时可见，两条分隔条可拖动调整第一、二列宽度（默认都取可调的最小值 150px / 240px，把空间留给正文列；拖动时给正文列留最小宽度）；正文列常驻，点列表即打开，「关闭」收起详情
 - 文件夹名按 IMAP modified UTF-7 解码（`utf7-imap`），并把 `INBOX` / `Sent Items` / `Drafts` / `Trash` / `Junk` 等常见英文名统一显示为「收件箱 / 已发送 / 草稿箱 / 已删除 / 垃圾邮件」，自定义目录保持原名；发信后服务端约 20 秒写入「已发送」
-- 本地缓存：独立 `mail.db`（`mail_store.rs`），列表头/正文/同步游标分表；打开文件夹先出缓存再增量同步，UIDVALIDITY 变化整体重建
+- 本地缓存：独立 `mail.db`（`mail_store.rs`），列表头/正文/同步游标分表；打开文件夹先出缓存再增量同步，UIDVALIDITY 变化整体重建。进入页面时先用上次的文件夹列表（`mail.folders.<email>`）+ 本地缓存把侧栏和邮件列表画出来，连接邮箱（`mail_folders`，不重复测 SMTP）与增量同步放后台，首屏不用等 IMAP 握手
 - 重启续读：路由记录 `lastRoute`，登录后回到上次页面；邮件页按账号记录 `mail.mailbox.<email>`，恢复上次文件夹（不存在则回落 INBOX）
 - 离线可读：同步失败回落到缓存并提示「离线」；打开邮件会回写服务端 `\Seen` 并更新本地
 - 未读聚合：按文件夹统计并在侧栏显示徽标；页面打开期间每 60 秒增量同步；正文工具栏可「标记已读 / 标记未读」，同时改服务端 `\Seen` 与本地缓存
@@ -55,13 +55,18 @@
 - 本地归档：`mail_archive` 逐封 `BODY.PEEK[]` 取原文（上限 64 MB）写 `mail_archive` 表，**先写本地再删服务端**；`UNIQUE(account_id, mailbox, uid)` 让重试只补删不产生副本。归档列表走 `mail_archive_page`（`uid` 实为归档自增主键），正文/附件由 `mail_archive_body` / `mail_archive_attachment` 离线解析，侧栏「本地归档」独立入口，轮询与 IMAP 文件夹列表里都不出现
 - 本地缓存：独立 `mail.db`（`mail_store.rs`），列表头/正文/同步游标分表；打开文件夹先出缓存再增量同步，UIDVALIDITY 变化整体重建
 - 全局未读角标：邮件未读与 IM 未读合并后写托盘标题与 Dock 角标（`stores/badges.ts`），侧栏邮件入口同步显示；不在邮件页时后台每 3 分钟对 INBOX 做一次小批量同步（`stores/mailUnread.ts`），仅合并角标、不弹单封通知
-- 草稿：`mail.db` 的 `mail_drafts` 表，写信时 1.5 秒防抖自动保存；本地草稿直接显示在「草稿箱」文件夹顶部，不再在侧栏另开一份，已同步的副本按 `serverUid` 去重；点「存草稿」会额外把草稿 `APPEND` 到服务端草稿箱（同一份用固定 `Message-ID` 覆盖，不会越推越多），列表里带 ☁ 标记；关窗只落本地
+- 写信独立窗口：写信 / 回复 / 转发 / 编辑草稿都在单独的 Tauri 窗口（`WebviewUrl::App("index.html#/compose")`）里完成，不再用模态弹窗挡住主窗口，写邮件和 IM 操作互不影响；预填内容（引用正文等）由主窗口经 `mail_compose_open` 暂存在 Rust 侧、按窗口标签取回，不依赖跨窗口 `localStorage`；同一封草稿重复点击只聚焦已开的窗口。写信窗口只加载编辑器，`App.vue` 里 IM 连接、邮件角标、更新检查都只在主窗口跑一份
+- 富文本正文：写信窗口正文可在「纯文本 / HTML」间切换，HTML 模式提供加粗/斜体/下划线/删除线、列表、引用、链接和清除格式，按 `multipart/alternative` 发送（HTML + 纯文本备选）；纯文本模式按 `text/plain` 发送。正文格式随草稿和「待发送」一起保存；Tab 键在两种模式下都是正文缩进，不会把焦点移出编辑框。回复/转发时原邮件若是 HTML，会先净化（去掉脚本、表单、iframe、`javascript:` 链接和远程图片，只留排版标签与安全行内样式）再以引用块嵌入，保留原排版；粘贴外部内容同样先净化（`services/mailHtml.ts`）
+- 草稿：`mail.db` 的 `mail_drafts` 表，写信窗口里改内容 1.5 秒防抖自动保存；本地草稿直接显示在「草稿箱」文件夹顶部，不再在侧栏另开一份，已同步的副本按 `serverUid` 去重；点「存草稿」会额外把草稿 `APPEND` 到服务端草稿箱（同一份用固定 `Message-ID` 覆盖，不会越推越多），列表里带 ☁ 标记；关窗（含点红叉）先落本地草稿再销毁窗口，主窗口收到 `mail:compose-result` 事件后刷新草稿/待发送
 - 附件：收信时解析附件元数据（随正文缓存，离线可见），点附件用系统保存对话框落盘；写信用文件选择器添加，Rust 直接读文件拼 MIME multipart（前端不读字节，也不走 WebView IPC）
 - 已知限制：分段取附件失败时会回落整封下载（上限 64 MB）；Coremail 不广告 `MOVE`，移动/删除走 COPY 降级；同一会话 `EXPUNGE` 后 UID SEARCH 有可见性延迟，重连后确认；归档只存在本机（换机/重装即丢），规则只对收件箱增量同步到的新信生效、不改历史邮件
 - 回复带原文引用并写 `In-Reply-To` / `References`（最近 20 个），对方客户端能串会话；转发用 `Fwd:` 并附原邮件头，不带线程头；草稿保留线程头
-- 发信显式声明 `text/plain; charset=utf-8`（`lettre` 的 `builder.body()` 不带 `Content-Type`，会让中文正文在接收端乱码）
+- 回复所有：收件人＝原发件人 + 原收件人，抄送保持原抄送不变
+- 正文头部：发件人 / 收件人 / 抄送按本地企业通讯录（`oab_names`，只查 `contacts.db` 不联网）换成姓名，只占一行；折叠几个按当前列宽实测（隐藏量具量每个姓名宽度，窗口或分栏变宽变窄自动重算），放不下的在行末显示「还有 N 个」，点姓名切回邮箱地址（`components/MailAddresses.vue`）
+- 自定义签名：账号设置里按邮箱保存纯文本签名（本机 `localStorage`），写信时加在正文末尾、回复/转发时加在引用内容之前；签名随正文一起存草稿，不会重复追加
+- 发信显式声明 `text/plain; charset=utf-8`（`lettre` 的 `builder.body()` 不带 `Content-Type`，会让中文正文在接收端乱码）；HTML 正文发成 `multipart/alternative`（HTML + 由 HTML 转出的纯文本备选），带附件时再套一层 `multipart/mixed`
 - 会话折叠：同步时按 `References`/`In-Reply-To`/`Message-ID` 算会话根，并额外记录 Exchange `Thread-Index`（转发会继承）；前端把两类键并查集合并，转发也能并回原会话，两者都没有时退回按去前缀主题合并；列表刷新/翻页后按会话键回查本地 `mail.db`（`mail_thread`），把更早分页与「已发送」等其它文件夹里已缓存的同会话邮件并入同一组，条目标注来源文件夹
-- 待发送：发送失败（断网/超时）时弹窗里可「存入发件箱」；整封信落 `mail.db` 的 `mail_outbox`，侧栏显示为「待发送」（与「已发送」区分），点条目手动重试，成功即移出。**不做自动重试**——「发送结果未知」时邮件可能已投递，自动重发会重复发信
+- 待发送：发送失败（断网/超时）时写信窗口里可「存入发件箱」；整封信落 `mail.db` 的 `mail_outbox`，侧栏显示为「待发送」（与「已发送」区分），点条目手动重试，成功即移出。**不做自动重试**——「发送结果未知」时邮件可能已投递，自动重发会重复发信
 - 待办（Stage 4 硬化）：邮件到达弹系统通知、附件拖拽/图片内联预览；连接池、IMAP 分段取附件、服务端草稿 `APPEND`、离线发件箱已完成，详见 `doc/Coremail并行开发规划.md` W3
 
 ### 日程（CalDAV / iMIP）
@@ -195,6 +200,8 @@ YX/
 │   │   ├── config.ts            # 服务端点配置
 │   │   ├── credentials.ts       # 记住密码
 │   │   ├── mail.ts              # 邮件命令封装（IMAP/SMTP/缓存/草稿）
+│   │   ├── mailHtml.ts          # 写信 HTML：文本互转 + 引用邮件净化
+│   │   ├── mailAddressBook.ts   # 邮件头地址解析 + 本地通讯录姓名缓存
 │   │   ├── app-client.ts        # 我的应用（es/authorized 目录与回退）
 │   │   ├── app-desk.ts          # 应用桌面（v2/desk）+ 应用打开/单点登录桥
 │   │   ├── task-client.ts       # 团队任务
@@ -219,6 +226,7 @@ YX/
 │   │   ├── AppsView.vue         # 我的应用
 │   │   ├── WemeetView.vue       # 会议（会前/快速会议/入会/邀请）
 │   │   ├── MailView.vue         # 邮件（列表/正文/附件/草稿/写信/归档）
+│   │   ├── ComposeView.vue      # 独立写信窗口（写信/回复/转发/编辑草稿）
 │   │   └── ZtView.vue           # 零信任（登录/状态）
 │   ├── assets/styles.css
 │   ├── App.vue
@@ -232,6 +240,7 @@ YX/
     ├── wemeet/                  # 腾讯会议 C++ 桥（框架缺失时走 stub）
     ├── src/store_upload.rs      # 附件上传：Rust 流式读临时文件发 multipart（大文件不占 WebView 内存）
     ├── src/app_window.rs        # 应用窗口：写会话 Cookie 后加载应用（免二次登录）
+    ├── src/compose_window.rs    # 独立写信窗口：建窗 + 按窗口标签暂存预填内容
     ├── tauri.conf.json          # CSP 允许 blob/ws/wss/http/https
     └── capabilities/default.json  # http 域名白名单 *.bingolink.biz *.yuexiu.com
 ```

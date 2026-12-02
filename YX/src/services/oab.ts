@@ -229,6 +229,13 @@ export function oabSearchLocal(
   })
 }
 
+/** 内部用户的显示名（邮箱 → 姓名，本地库命中才有）。 */
+export interface OabName {
+  /** 小写邮箱 */
+  email: string
+  name: string
+}
+
 /** 订阅全量同步进度。 */
 export function onOabSyncProgress(handler: (progress: OabSyncProgress) => void): Promise<UnlistenFn> {
   return listen<OabSyncProgress>('oab-sync-progress', (event) => handler(event.payload))
@@ -257,6 +264,17 @@ export function oabAutoMatch(keyword: string, options: { host?: string; limit?: 
     host: options.host ?? null,
     limit: options.limit ?? null,
   })
+}
+
+/**
+ * 按邮箱批量取姓名（只查本地 `contacts.db`，不联网、不需要通讯录会话）。
+ *
+ * 邮件页把收件人/抄送显示成联系人名字用；查不到的邮箱不返回，前端继续显示原地址。
+ */
+export function oabNames(emails: string[], accountId?: string | null): Promise<OabName[]> {
+  const list = [...new Set(emails.map((item) => item.trim().toLowerCase()).filter(Boolean))]
+  if (!list.length) return Promise.resolve([])
+  return call<OabName[]>('oab_names', { emails: list, accountId: accountId ?? null })
 }
 
 /** 登录窗口被关掉（其实是隐藏）时通知界面停掉轮询。 */

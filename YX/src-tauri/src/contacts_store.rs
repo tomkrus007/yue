@@ -72,6 +72,15 @@ pub struct MemberHit {
     pub dept_name: String,
 }
 
+/// 邮箱 → 姓名的批量结果（邮件页把收件人/抄送显示成名字用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NameMatch {
+    /// 小写邮箱。
+    pub email: String,
+    pub name: String,
+}
+
 /// 一个部门的成员读取结果。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -412,19 +421,8 @@ impl ContactsDb {
             return Ok(Vec::new());
         }
         let conn = self.conn()?;
-        let account = match account_id.map(str::trim).filter(|id| !id.is_empty()) {
-            Some(id) => id.to_ascii_lowercase(),
-            None => conn
-                .query_row(
-                    "SELECT account_id FROM oab_meta
-                      ORDER BY MAX(members_synced_at, tree_synced_at) DESC LIMIT 1",
-                    [],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(|e| format!("读取通讯录账号失败：{e}"))?
-                .unwrap_or_default(),
-        };        if account.is_empty() {
+        let account = resolve_account(&conn, account_id)?;
+        if account.is_empty() {
             return Ok(Vec::new());
         }
         let contains = format!("%{}%", escape_like(keyword));
@@ -466,6 +464,51 @@ impl ContactsDb {
         Ok(hits)
     }
 
+    /// 按邮箱精确批量取姓名（邮件正文的收件人/抄送显示名）。
+    ///
+    /// 只查本地库，不联网；同一邮箱出现在多个部门时取第一个非空姓名。
+    /// `account_id` 语义同 [`Self::search_members`]。
+    pub fn names_by_emails(
+        &self,
+        account_id: Option<&str>,
+        emails: &[String],
+    ) -> Result<Vec<NameMatch>, String> {
+        let mut wanted: Vec<String> = Vec::new();
+        for email in emails {
+            let email = email.trim().to_ascii_lowercase();
+            if !email.is_empty() && !wanted.contains(&email) {
+                wanted.push(email);
+            }
+        }
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn()?;
+        let account = resolve_account(&conn, account_id)?;
+        if account.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn
+            .prepare(
+                "SELECT m.name FROM oab_member m
+                  WHERE m.account_id = ?1 AND LOWER(m.email) = ?2
+                    AND TRIM(m.name) <> ''
+                  LIMIT 1",
+            )
+            .map_err(|e| format!("准备姓名查询失败：{e}"))?;
+        let mut hits = Vec::new();
+        for email in wanted {
+            let name: Option<String> = stmt
+                .query_row(params![account, email], |row| row.get(0))
+                .optional()
+                .map_err(|e| format!("查询成员姓名失败：{e}"))?;
+            if let Some(name) = name {
+                hits.push(NameMatch { email, name });
+            }
+        }
+        Ok(hits)
+    }
+
     /// 退出通讯录会话时清掉本人缓存（组织树是公司公开信息，但缓存跟着账号走更安全）。
     pub fn clear(&self, account_id: &str) -> Result<(), String> {
         let conn = self.conn()?;
@@ -481,6 +524,23 @@ impl ContactsDb {
         conn.execute("DELETE FROM oab_meta WHERE account_id = ?1", params![account_id])
             .map_err(|e| format!("清理组织树时间失败：{e}"))?;
         Ok(())
+    }
+}
+
+/// 解析查询用的账号：优先调用方传入的，否则取最近同步过的账号（空串表示没有缓存）。
+fn resolve_account(conn: &Connection, account_id: Option<&str>) -> Result<String, String> {
+    match account_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => Ok(id.to_ascii_lowercase()),
+        None => Ok(conn
+            .query_row(
+                "SELECT account_id FROM oab_meta
+                  ORDER BY MAX(members_synced_at, tree_synced_at) DESC LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| format!("读取通讯录账号失败：{e}"))?
+            .unwrap_or_default()),
     }
 }
 
@@ -737,6 +797,27 @@ mod tests {
         let hits = db.search_members(Some("old@x"), "张三", 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(db.search_members(None, "%", 10).unwrap().is_empty(), "通配符要转义");
+    }
+
+    #[test]
+    fn names_by_emails_matches_case_insensitively() {
+        let db = ContactsDb::in_memory().unwrap();
+        db.replace_tree("me@x", &[node("a/1", "a", "部门")], 1).unwrap();
+        db.put_members("me@x", "a/1", &[member("peng.zhiqiang", "彭志强")], 1, 1)
+            .unwrap();
+        let hits = db
+            .names_by_emails(
+                Some("me@x"),
+                &[
+                    "PENG.ZHIQIANG@yuexiu-finance.com".to_string(),
+                    "nobody@yuexiu-finance.com".to_string(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(hits.len(), 1, "查不到的邮箱不返回");
+        assert_eq!(hits[0].email, "peng.zhiqiang@yuexiu-finance.com");
+        assert_eq!(hits[0].name, "彭志强");
+        assert!(db.names_by_emails(Some("me@x"), &[]).unwrap().is_empty());
     }
 
     #[test]
