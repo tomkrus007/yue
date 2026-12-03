@@ -472,6 +472,8 @@ const loading = ref(false)
 const busy = ref(false)
 const error = ref('')
 const notice = ref('')
+/** 当前提示是否来自「规则处理」：轮询时只允许覆盖它，不动用户动作的提示。 */
+let ruleNotice = ''
 const selected = ref<MailBody | null>(null)
 /** 当前正文所在文件夹（跨文件夹会话里的邮件不一定等于 `mailbox`）。 */
 const selectedMailbox = ref('')
@@ -862,6 +864,7 @@ function startResize(kind: 'folder' | 'list', event: PointerEvent) {
 function clearTips() {
   error.value = ''
   notice.value = ''
+  ruleNotice = ''
 }
 
 /** 文件夹列表缓存：首屏先用上次的列表画侧栏，IMAP 校验/同步放后台。 */
@@ -1025,8 +1028,8 @@ async function loadCachedFirst() {
   }
 }
 
-/** 增量同步 + 重新读缓存。 */
-async function refresh() {
+/** 增量同步 + 重新读缓存。`silent` 是页面轮询：不覆盖用户刚看到的提示（如「已删除」）。 */
+async function refresh(options: { silent?: boolean } = {}) {
   if (!account.value || !mailbox.value) return
   // 归档只存在本地，不连 IMAP。
   if (isArchiveView.value) {
@@ -1037,11 +1040,19 @@ async function refresh() {
   const mailboxName = mailbox.value
   const seq = ++refreshSeq
   loading.value = true
-  clearTips()
+  if (!options.silent) clearTips()
   try {
     const result = await mailSync(current, mailboxName, 100)
     if (seq !== refreshSeq || mailbox.value !== mailboxName) return
-    if (result.filed) notice.value = `已按规则处理 ${result.filed} 封新邮件`
+    // 上一次的规则提示可以被本轮覆盖；用户动作的提示则要留着。
+    if (ruleNotice && notice.value === ruleNotice) {
+      notice.value = ''
+      ruleNotice = ''
+    }
+    if (result.filed && !notice.value && !error.value) {
+      ruleNotice = `已按规则处理 ${result.filed} 封新邮件`
+      notice.value = ruleNotice
+    }
     const page = await mailCachedPage(current.email, mailboxName, 0, PAGE_SIZE)
     if (seq !== refreshSeq || mailbox.value !== mailboxName) return
     messages.value = page.items.map((item) => ({ ...item, mailbox: mailboxName }))
@@ -1182,7 +1193,13 @@ async function openMessage(item: MailSummary) {
       selected.value = cached
       offline.value = true
     } else {
-      error.value = messageOf(e)
+      const message = messageOf(e)
+      error.value = message
+      // 服务端已经取不到这封（Rust 侧刚清掉本地缓存）：从列表里移除，别让用户再点一次。
+      if (message.includes('不在服务器上')) {
+        dropLocalMessage(mailboxName, item.uid)
+        void refresh({ silent: true })
+      }
       return
     }
   } finally {
@@ -1384,7 +1401,8 @@ async function deleteSelectedMany() {
     error.value = messageOf(e)
     clearSelection()
     // 有一封失败时服务端/缓存可能只删掉了一部分，重新同步一次让列表回到真实状态。
-    void refresh()
+    // 用 silent 保留刚设置的错误提示，别被同步开始时的清理冲掉。
+    void refresh({ silent: true })
   } finally {
     operating.value = false
   }
@@ -1419,7 +1437,8 @@ async function refreshUnread() {
 function startPolling() {
   if (pollTimer) return
   pollTimer = setInterval(() => {
-    if (mailbox.value && !isArchiveView.value && !loading.value && !operating.value) void refresh()
+    if (mailbox.value && !isArchiveView.value && !loading.value && !operating.value)
+      void refresh({ silent: true })
   }, 60000)
 }
 
@@ -1498,7 +1517,7 @@ async function archiveSelected() {
     error.value = messageOf(e)
     // 失败前可能已经搬走了一部分，重新同步让列表回到真实状态。
     clearSelection()
-    void refresh()
+    void refresh({ silent: true })
   } finally {
     operating.value = false
   }
