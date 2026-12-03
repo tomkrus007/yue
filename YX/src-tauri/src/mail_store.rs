@@ -1327,6 +1327,23 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("迁移 HTML 正文标记失败：{e}"))?;
     }
+    if version < 13 {
+        // v13：旧版 `mail_list` 会顺手把同步游标推到本页最大 UID，在列表里先露过脸的
+        // 新邮件因此被收件箱规则永久跳过（用户看到的「规则偶尔不生效」）。清掉收件箱
+        // 游标让下一次增量同步按「最后 N 封」重拉一遍并补跑规则；其他文件夹的游标不受
+        // 影响，重拉也不会重复搬移（已经被规则搬走的信不在收件箱里）。
+        // 最小测试库可能没有 mail_sync（只建了 mail_messages），按表是否存在决定要不要清。
+        if table_exists(conn, "mail_sync")? {
+            conn.execute("DELETE FROM mail_sync WHERE lower(mailbox) = 'inbox'", [])
+                .map_err(|e| format!("清理收件箱同步游标失败：{e}"))?;
+        }
+        conn.execute_batch(
+            "BEGIN;
+             PRAGMA user_version = 13;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移收件箱同步游标失败：{e}"))?;
+    }
     Ok(())
 }
 
@@ -1973,6 +1990,47 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert!(version >= 7, "user_version={version}");
+    }
+
+    #[test]
+    fn migrate_v13_rewinds_inbox_cursor_only() {
+        // 旧库：收件箱游标被 `mail_list` 推到了远超缓存的最大 UID。
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE mail_sync (
+               account_id  TEXT    NOT NULL,
+               mailbox     TEXT    NOT NULL,
+               uidvalidity INTEGER NOT NULL,
+               last_uid    INTEGER NOT NULL,
+               synced_at   INTEGER NOT NULL,
+               PRIMARY KEY (account_id, mailbox)
+             );
+             INSERT INTO mail_sync VALUES ('me', 'INBOX', 7, 900, 0);
+             INSERT INTO mail_sync VALUES ('me', 'Trash', 8, 800, 0);
+             PRAGMA user_version = 12;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let inbox: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM mail_sync WHERE lower(mailbox) = 'inbox'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(inbox, 0, "收件箱游标应被清掉，让规则重跑");
+        let trash: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM mail_sync WHERE mailbox = 'Trash'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(trash, 1, "其他文件夹的游标不该动");
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 13);
     }
 
     #[test]

@@ -433,6 +433,23 @@ fn collect_summaries(fetched: &[imap::types::Fetch], out: &mut Vec<MessageSummar
     }
 }
 
+/// 取两个「待补起点」里更早的那个：规则失败的和超出本批上限的都算没处理。
+fn earliest_pending(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// 同步游标不能越过还没处理的新邮件（规则失败或超出本批上限），
+/// 否则游标一跳过去，那些邮件就永久漏跑规则。
+fn next_cursor(max_uid: u32, pending: Option<u32>) -> u32 {
+    match pending {
+        Some(uid) => max_uid.min(uid.saturating_sub(1)),
+        None => max_uid,
+    }
+}
+
 /// 会话根：优先 `References` 第一个，其次 `In-Reply-To`，最后自身 `Message-ID`。
 fn thread_root(parsed: &mail_parser::Message) -> Option<String> {
     parsed
@@ -732,13 +749,9 @@ pub async fn mail_list(
             }
         }
         db.upsert_summaries(&account.email, &mailbox, uidvalidity, &page.items)?;
-        if let Some(max_uid) = page.items.iter().map(|item| item.uid).max() {
-            let last = db
-                .sync_state(&account.email, &mailbox)?
-                .map(|(_, uid)| uid)
-                .unwrap_or(0);
-            db.set_sync_state(&account.email, &mailbox, uidvalidity, last.max(max_uid))?;
-        }
+        // 同步游标只由 `mail_sync` 推进。按序列号翻页时窗口会随新邮件到达整体后移，
+        // 这一页里可能混入还没跑过规则的新邮件；在这里推进游标会让它们永远跳过规则
+        // （规则「偶尔不生效」的根因）。缓存照写，规则留给下一次增量同步补。
         Ok(page)
     })
     .await
@@ -790,6 +803,11 @@ pub async fn mail_sync(
         let mut headers_by_uid: std::collections::HashMap<u32, MailHeaders> =
             std::collections::HashMap::new();
         let mut max_fetched = last_uid;
+        // 这批新邮件里没能处理的起点：游标不越过它，下一轮重新拉取并重试。
+        let mut pending_from: Option<u32> = None;
+        let mut retry_from: Option<u32> = None;
+        // 本批是否被 limit 截断（有积压）。
+        let mut truncated = false;
         if last_uid == 0 {
             let end = exists;
             let start = end.saturating_sub(limit - 1).max(1);
@@ -814,7 +832,12 @@ pub async fn mail_sync(
             let mut fresh: Vec<u32> = found.into_iter().filter(|uid| *uid > last_uid).collect();
             fresh.sort_unstable();
             if fresh.len() > limit as usize {
-                fresh = fresh[fresh.len() - limit as usize..].to_vec();
+                // 突发大量新邮件时按到达顺序一批批补：先处理最旧的 limit 封，记下没处理
+                // 那封的起点让游标停住，下一轮接着来。若反过来只取最新的一批，被挤掉的
+                // 中间那部分会永远轮不到（每轮都先把最新的一批处理掉）。
+                pending_from = Some(fresh[limit as usize]);
+                fresh.truncate(limit as usize);
+                truncated = true;
             }
             if !fresh.is_empty() {
                 let spec = fresh
@@ -840,8 +863,10 @@ pub async fn mail_sync(
         }
 
         // 到达规则：首条命中就执行，搬走/删除的邮件不进源文件夹缓存。
-        // 单封规则失败不拖垮整次同步，邮件留在收件箱等下次。
-        let rules = if items.is_empty() {
+        // 单封规则失败不拖垮整次同步，游标停在失败的那封之前，下一轮重试。
+        // 到达规则只对收件箱生效：别的文件夹不解析头信息，这里也直接跳过，
+        // 避免以后改动把规则误用到已发送/已删除等文件夹上。
+        let rules = if items.is_empty() || !apply_rules {
             Vec::new()
         } else {
             db.rules(&account.email)?
@@ -855,12 +880,25 @@ pub async fn mail_sync(
                 match apply_rule(&mut session, &rules, &headers, item.uid, &mut targets) {
                     Ok(RuleOutcome::Kept) => kept.push(item),
                     Ok(RuleOutcome::MarkedRead) => {
+                        // 本来就已读时规则什么也没改，不该算进「已处理」的提示。
+                        let changed = !item.seen;
                         item.seen = true;
                         kept.push(item);
+                        if changed {
+                            filed += 1;
+                        }
+                    }
+                    Ok(RuleOutcome::Removed) => {
+                        // 这封可能已经被 `mail_list`（按序列号翻页）先写进缓存了：
+                        // 规则搬走/删掉之后必须同步清掉本地行，否则列表里会留下
+                        // 一封点开就报「邮件正文不存在或已被删除」的幽灵邮件。
+                        let _ = db.remove_messages(&account.email, &mailbox, &[item.uid]);
                         filed += 1;
                     }
-                    Ok(RuleOutcome::Removed) => filed += 1,
-                    Err(_) => kept.push(item),
+                    Err(_) => {
+                        retry_from = Some(retry_from.map_or(item.uid, |uid: u32| uid.min(item.uid)));
+                        kept.push(item);
+                    }
                 }
             }
             items = kept;
@@ -916,6 +954,12 @@ pub async fn mail_sync(
             .unwrap_or(max_fetched)
             .max(max_fetched)
             .max(last_uid);
+        // 有没处理完的新邮件（规则失败或超出本批上限）时把游标退到它前面，
+        // 下一轮同步会重新拉到它并补跑规则；已搬走的邮件不在收件箱里，重拉不会重复处理。
+        // 有积压时不为失败重试退游标：优先保证新邮件能继续进来，否则一条永远失败的
+        // 规则会把同步卡在同一批上、后面的邮件再也拉不到。
+        let retry = if truncated { None } else { retry_from };
+        let max_uid = next_cursor(max_uid, earliest_pending(pending_from, retry));
         db.set_sync_state(&account.email, &mailbox, uidvalidity, max_uid)?;
         let total = db.total(&account.email, &mailbox)?;
         Ok(SyncResult {
@@ -1454,10 +1498,24 @@ pub async fn mail_body(
         let messages = session
             .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
             .map_err(|e| format!("读取邮件失败：{e}"))?;
-        let raw = messages
-            .iter()
-            .find_map(|message| message.body())
-            .ok_or_else(|| "邮件正文不存在或已被删除".to_string())?;
+        let raw = match messages.iter().find_map(|message| message.body()) {
+            Some(raw) => raw,
+            None => {
+                // 服务端已经取不到这封（别的客户端删了、或规则搬走后留下的缓存行）：
+                // 先确认它真的不在，避免偶发的空响应把还能打开的邮件从列表里删掉。
+                let gone = session
+                    .uid_search(format!("UID {uid}"))
+                    .map(|set| !set.contains(&uid))
+                    .unwrap_or(false);
+                if gone {
+                    let _ = db.remove_messages(&account.email, &mailbox, &[uid]);
+                    return Err(
+                        "这封邮件已不在服务器上（可能已被移动或删除），已从本地列表移除".into(),
+                    );
+                }
+                return Err("邮件正文不存在或已被删除".into());
+            }
+        };
         if raw.len() > MAX_BODY_BYTES {
             return Err(format!(
                 "邮件过大（{:.1} MB），首期暂不支持在客户端内打开",
@@ -1565,10 +1623,13 @@ pub async fn mail_attachment_save(
         let messages = session
             .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
             .map_err(|e| format!("读取邮件失败：{e}"))?;
-        let raw = messages
-            .iter()
-            .find_map(|message| message.body())
-            .ok_or_else(|| "邮件正文不存在或已被删除".to_string())?;
+        let raw = match messages.iter().find_map(|message| message.body()) {
+            Some(raw) => raw,
+            None => {
+                let _ = db.remove_messages(&account.email, &mailbox, &[uid]);
+                return Err("这封邮件已不在服务器上（可能已被移动或删除），已从本地列表移除".into());
+            }
+        };
         if raw.len() > MAX_ATTACHMENT_MESSAGE_BYTES {
             return Err(format!(
                 "邮件过大（{:.1} MB），暂不支持保存其中的附件",
@@ -1623,11 +1684,14 @@ pub async fn mail_archive(
                 .map_err(|e| format!("读取第 {uid} 封邮件失败：{e}"))?;
             let Some(message) = fetched.iter().next() else {
                 // 服务端已经没有了：没东西可归档，跳过而不是报错。
+                let _ = db.remove_messages(&account.email, &mailbox, &[uid]);
                 continue;
             };
-            let raw = message
-                .body()
-                .ok_or_else(|| format!("第 {uid} 封邮件正文不存在或已被删除"))?;
+            let Some(raw) = message.body() else {
+                // 同上，缓存里可能还留着这一封，顺手清掉。
+                let _ = db.remove_messages(&account.email, &mailbox, &[uid]);
+                continue;
+            };
             if raw.len() > MAX_ATTACHMENT_MESSAGE_BYTES {
                 return Err(format!(
                     "第 {uid} 封邮件过大（{:.1} MB），已归档 {done} 封后停止",
@@ -2398,6 +2462,23 @@ mod tests {
             tz_minute: 0,
         };
         assert_eq!(format_date(&date), "2026-11-30T16:05:09+08:00");
+    }
+
+    #[test]
+    fn sync_cursor_never_skips_pending_mail() {
+        // 没有待处理的就正常前进。
+        assert_eq!(next_cursor(120, None), 120);
+        // 规则在 118 失败：游标停在 117，下一轮重拉 118 重试。
+        assert_eq!(next_cursor(120, Some(118)), 117);
+        // 起点比当前游标还大时不前进（不会因为异常数据把游标推到未来）。
+        assert_eq!(next_cursor(110, Some(118)), 110);
+        // 起点是 1 时退到 0（下一个同步会从头拉）。
+        assert_eq!(next_cursor(5, Some(1)), 0);
+        // 规则失败与超出上限两个起点取更早的。
+        assert_eq!(earliest_pending(Some(130), Some(118)), Some(118));
+        assert_eq!(earliest_pending(None, Some(118)), Some(118));
+        assert_eq!(earliest_pending(Some(118), None), Some(118));
+        assert_eq!(earliest_pending(None, None), None);
     }
 
     #[test]
