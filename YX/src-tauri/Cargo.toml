@@ -46,6 +46,9 @@ native-tls = "0.2"
 lettre = "0.11"
 utf7-imap = "0.3"
 mail-parser = { version = "1", features = ["full_encoding"] }
+base64 = "0.22"
+dom_query = "0.28"
+percent-encoding = "2"
 # 日程：CalDAV 时间解析与本地时区
 chrono = "0.4"
 chrono-tz = "0.10"

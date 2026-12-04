@@ -38,7 +38,7 @@
           <li v-for="draft in drafts" :key="draft.id" @click="openDraft(draft)">
             <span class="draft-subject">{{ draft.subject || '(无主题)' }}</span>
             <span v-if="draft.serverUid" class="draft-cloud" title="已保存到服务器草稿箱">☁</span>
-            <button class="draft-remove" title="删除草稿" @click.stop="removeDraft(draft.id)" aria-label="删除草稿"><AppIcon name="close" /></button>
+            <button class="row-delete" :disabled="operating" title="删除草稿" @click.stop="requestDelete([draftKey(draft.id)])" aria-label="删除草稿"><AppIcon name="trash" /></button>
           </li>
         </ul>
       </div>
@@ -76,7 +76,7 @@
     ></div>
 
     <!-- 邮件列表 -->
-    <section class="list-column">
+    <section class="list-column" @keydown="onListKeydown">
       <header class="mail-header" data-tauri-drag-region="deep">
         <h4>{{ currentFolderLabel }}</h4>
         <span class="count">{{ total }} 封</span>
@@ -88,17 +88,17 @@
           :aria-pressed="allLoadedSelected"
           :disabled="operating"
           @click="toggleLoadedSelection"
-        ><AppIcon :name="allLoadedSelected ? 'checked' : 'select'" /></button>
+        >全选</button>
         <template v-if="selectedCount">
           <span class="spacer"></span>
           <span class="count">已选 {{ selectedCount }} 封</span>
           <button
-            v-if="!isArchiveView"
+            v-if="!isArchiveView && !isDraftsView"
             class="ghost"
             :disabled="operating"
             title="保存到本机并从服务端删除"
             @click="archiveSelected" aria-label="归档"><AppIcon name="archive" /></button>
-          <button class="ghost danger" :disabled="operating" @click="askDeleteSelected" title="删除" aria-label="删除"><AppIcon name="trash" /></button>
+          <button class="ghost danger" :disabled="operating" @click="requestDelete([...selection])" title="删除" aria-label="删除"><AppIcon name="trash" /></button>
           <button class="ghost" @click="clearSelection" title="取消" aria-label="取消"><AppIcon name="close" /></button>
         </template>
         <template v-else>
@@ -122,17 +122,35 @@
       <p v-else-if="offline" class="banner offline">离线：显示本地缓存，恢复网络后自动刷新</p>
       <p v-else-if="notice" class="banner notice">{{ notice }}</p>
 
-      <div ref="listWrap" class="list-wrap" @scroll.passive="maybeLoadMore">
+      <div
+        ref="listWrap"
+        class="list-wrap"
+        tabindex="0"
+        aria-label="邮件列表"
+        @scroll.passive="maybeLoadMore"
+        @pointerdown="startMailSelection"
+        @pointermove="moveMailSelection"
+        @pointerup="endMailSelection"
+        @pointercancel="endMailSelection"
+        @lostpointercapture="endMailSelection"
+        @click.capture="onListClick"
+      >
         <div v-if="isDraftsView && drafts.length" class="local-drafts">
           <div class="local-drafts-head">
             <span>本地草稿</span>
             <span class="draft-count">{{ drafts.length }}</span>
           </div>
           <ul class="draft-list">
-            <li v-for="draft in drafts" :key="draft.id" @click="openDraft(draft)">
+            <li
+              v-for="draft in drafts"
+              :key="draft.id"
+              :data-mail-keys="JSON.stringify([draftKey(draft.id)])"
+              :class="{ chosen: selection.has(draftKey(draft.id)) }"
+              @click="openDraft(draft)"
+            >
               <span class="draft-subject">{{ draft.subject || '(无主题)' }}</span>
               <span v-if="draft.serverUid" class="draft-cloud" title="已保存到服务器草稿箱">☁</span>
-              <button class="draft-remove" title="删除草稿" @click.stop="removeDraft(draft.id)" aria-label="删除草稿"><AppIcon name="close" /></button>
+              <button class="row-delete" :disabled="operating" title="删除草稿" @click.stop="requestDelete([draftKey(draft.id)])" aria-label="删除草稿"><AppIcon name="trash" /></button>
             </li>
           </ul>
         </div>
@@ -140,19 +158,10 @@
           <li v-for="group in displayConversations" :key="group.key" class="thread">
             <div
               class="msg-row"
-              :class="{ unread: groupHasUnread(group), active: isCurrentGroup(group) }"
+              :class="{ unread: groupHasUnread(group), active: isCurrentGroup(group), chosen: groupChosen(group) }"
+              :data-mail-keys="JSON.stringify(groupKeys(group))"
               @click="group.items.length > 1 ? toggleThread(group.key) : openMessage(group.items[0])"
             >
-              <input
-                v-if="selectableItems(group).length"
-                type="checkbox"
-                class="msg-check"
-                :checked="groupSelected(group)"
-                :indeterminate.prop="groupPartial(group)"
-                title="选择这封（会话）"
-                @click.stop
-                @change="toggleGroupSelection(group)"
-              />
               <span class="dot" aria-hidden="true"></span>
               <div class="msg-main">
                 <div class="row">
@@ -164,13 +173,22 @@
                   <span v-if="group.items.length > 1" class="thread-count">{{ group.items.length }}</span>
                 </div>
               </div>
+              <button
+                v-if="groupKeys(group).length"
+                class="row-delete"
+                :disabled="operating"
+                :title="group.items.length > 1 ? '删除当前文件夹中的会话邮件' : '删除邮件'"
+                :aria-label="group.items.length > 1 ? '删除当前文件夹中的会话邮件' : '删除邮件'"
+                @click.stop="requestDelete(groupKeys(group))"
+              ><AppIcon name="trash" /></button>
               <span v-if="group.items.length > 1" class="chevron" :class="{ open: isExpanded(group.key) }">›</span>
             </div>
             <ul v-if="group.items.length > 1 && isExpanded(group.key)" class="thread-items">
               <li
                 v-for="item in group.items"
                 :key="itemKeyOf(item)"
-                :class="{ unread: !item.seen, active: isCurrentItem(item) }"
+                :class="{ unread: !item.seen, active: isCurrentItem(item), chosen: selection.has(itemKeyOf(item)) }"
+                :data-mail-keys="inCurrentFolder(item) ? JSON.stringify([itemKeyOf(item)]) : '[]'"
                 @click="openMessage(item)"
               >
                 <span class="dot" aria-hidden="true"></span>
@@ -186,6 +204,13 @@
                     </span>
                   </div>
                 </div>
+                <button
+                  class="row-delete"
+                  :disabled="operating"
+                  :title="inCurrentFolder(item) ? '删除邮件' : `从「${folderLabel(item.mailbox || mailbox)}」删除邮件`"
+                  :aria-label="inCurrentFolder(item) ? '删除邮件' : `从「${folderLabel(item.mailbox || mailbox)}」删除邮件`"
+                  @click.stop="requestDelete([itemKeyOf(item)])"
+                ><AppIcon name="trash" /></button>
               </li>
             </ul>
           </li>
@@ -265,7 +290,7 @@
               :disabled="operating"
               @click="archiveCurrent" aria-label="归档到本地"><AppIcon name="archive" /></button>
           </template>
-          <button class="ghost danger" :disabled="operating" @click="deleteSelected" :title="deleteArmed ? '确认删除' : readingArchive ? '删除归档' : '删除'" :aria-label="deleteArmed ? '确认删除' : readingArchive ? '删除归档' : '删除'"><AppIcon name="trash" /><template v-if="deleteArmed"> 确认删除</template></button>
+          <button class="ghost danger" :disabled="operating" @click="requestDelete([`${selectedMailbox}:${selected.uid}`])" title="删除" aria-label="删除"><AppIcon name="trash" /></button>
         </div>
         <div v-if="selected.calendar" class="mail-calendar-note" :class="{ error: selected.calendar.action === 'error' }">
           {{ selected.calendar.detail }}
@@ -396,7 +421,6 @@ import {
   mailCachedBody,
   mailCachedPage,
   mailClearTrash,
-  mailDelete,
   mailDeleteMany,
   mailDraftDelete,
   mailDraftDiscard,
@@ -487,10 +511,9 @@ const selectedSeen = ref(true)
 /** 移动目标与操作互斥标记。 */
 const moveTarget = ref('')
 const operating = ref(false)
-const deleteArmed = ref(false)
-let deleteTimer: ReturnType<typeof setTimeout> | undefined
 /** 正文请求序号：连点两封时丢弃先返回的结果。 */
 let bodySeq = 0
+let pendingBodyKey = ''
 /** 离线：同步失败但缓存里有内容时只读展示。 */
 const offline = ref(false)
 const drafts = ref<MailDraft[]>([])
@@ -502,7 +525,7 @@ const selection = ref<Set<string>>(new Set())
 /** 批量删除 / 清空垃圾箱的二次确认。 */
 const confirm = reactive({
   open: false,
-  kind: '' as '' | 'delete' | 'trash',
+  action: null as (() => void) | null,
   title: '',
   message: '',
   okText: '确认',
@@ -679,34 +702,110 @@ function toggleLoadedSelection() {
   else selection.value = new Set(loadedKeys.value)
 }
 
-/** 当前文件夹里能多选的邮件；跨文件夹补进来的会话成员不参与，避免误删别的文件夹。 */
-function selectableItems(group: MailThread): MailSummary[] {
-  return group.items.filter((item) => (item.mailbox || mailbox.value) === mailbox.value)
+/** 跨文件夹补齐的同会话邮件可以阅读，批量操作只作用于当前文件夹。 */
+function inCurrentFolder(item: MailSummary): boolean {
+  return (item.mailbox || mailbox.value) === mailbox.value
 }
 
-function groupSelected(group: MailThread): boolean {
-  const items = selectableItems(group)
-  return items.length > 0 && items.every((item) => selection.value.has(itemKeyOf(item)))
+function groupKeys(group: MailThread): string[] {
+  return group.items.filter(inCurrentFolder).map(itemKeyOf)
 }
 
-function groupPartial(group: MailThread): boolean {
-  const items = selectableItems(group)
-  const chosen = items.filter((item) => selection.value.has(itemKeyOf(item))).length
-  return chosen > 0 && chosen < items.length
+function groupChosen(group: MailThread): boolean {
+  const keys = groupKeys(group)
+  return keys.length > 0 && keys.every((key) => selection.value.has(key))
 }
 
-function toggleGroupSelection(group: MailThread) {
-  const items = selectableItems(group)
-  const next = new Set(selection.value)
-  const all = items.length > 0 && items.every((item) => next.has(itemKeyOf(item)))
-  for (const item of items) {
-    if (all) next.delete(itemKeyOf(item))
-    else next.add(itemKeyOf(item))
+function draftKey(id: string): string {
+  return `draft:${id}`
+}
+
+let mailDrag: { pointer: number; anchor: HTMLElement; x: number; y: number } | undefined
+let draggedMail = false
+let mailSelectionAnchor: HTMLElement | null = null
+
+function startMailSelection(event: PointerEvent) {
+  draggedMail = false
+  if (event.button !== 0 || event.pointerType !== 'mouse' || operating.value) return
+  if (!(event.target instanceof Element) || event.target.closest('button')) return
+  const anchor = event.target.closest<HTMLElement>('[data-mail-keys]')
+  if (!anchor || !rowMailKeys(anchor).length) return
+  listWrap.value?.focus({ preventScroll: true })
+  if (event.shiftKey || event.metaKey) return
+  mailDrag = { pointer: event.pointerId, anchor, x: event.clientX, y: event.clientY }
+  anchor.setPointerCapture(event.pointerId)
+}
+
+function moveMailSelection(event: PointerEvent) {
+  if (!mailDrag || mailDrag.pointer !== event.pointerId || !listWrap.value) return
+  if (!draggedMail && Math.hypot(event.clientX - mailDrag.x, event.clientY - mailDrag.y) < 5) return
+  draggedMail = true
+  const rows = [...listWrap.value.querySelectorAll<HTMLElement>('[data-mail-keys]')]
+  const from = rows.indexOf(mailDrag.anchor)
+  if (from < 0) return
+  mailSelectionAnchor = mailDrag.anchor
+  const to = rows.findIndex((row) => event.clientY < row.getBoundingClientRect().bottom)
+  const end = to < 0 ? rows.length - 1 : to
+  selection.value = new Set(rows.slice(Math.min(from, end), Math.max(from, end) + 1).flatMap(rowMailKeys))
+}
+
+function rowMailKeys(row: HTMLElement): string[] {
+  return JSON.parse(row.dataset.mailKeys ?? '[]') as string[]
+}
+
+function endMailSelection(event: PointerEvent) {
+  if (mailDrag?.pointer === event.pointerId) mailDrag = undefined
+}
+
+function onListClick(event: MouseEvent) {
+  if (draggedMail && event.detail > 0) {
+    draggedMail = false
+    event.stopPropagation()
+    return
   }
-  selection.value = next
+  if (!(event.target instanceof Element) || event.target.closest('button')) return
+  const row = event.target.closest<HTMLElement>('[data-mail-keys]')
+  const keys = row ? rowMailKeys(row) : []
+  if (event.shiftKey || event.metaKey) {
+    if (!row) return
+    event.stopPropagation()
+    if (!keys.length || operating.value) return
+    if (event.shiftKey) {
+      const rows = [...(listWrap.value?.querySelectorAll<HTMLElement>('[data-mail-keys]') ?? [])]
+      const end = rows.indexOf(row)
+      const start = mailSelectionAnchor ? rows.indexOf(mailSelectionAnchor) : -1
+      const anchor = start < 0 ? end : start
+      const range = rows.slice(Math.min(anchor, end), Math.max(anchor, end) + 1).flatMap(rowMailKeys)
+      selection.value = new Set(event.metaKey ? [...selection.value, ...range] : range)
+      if (start < 0) mailSelectionAnchor = row
+    } else {
+      const next = new Set(selection.value)
+      const remove = keys.every((key) => next.has(key))
+      for (const key of keys) {
+        if (remove) next.delete(key)
+        else next.add(key)
+      }
+      selection.value = next
+      mailSelectionAnchor = row
+    }
+    return
+  }
+  mailSelectionAnchor = keys.length ? row : null
+  selection.value = new Set(keys)
+}
+
+function onListKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Delete' && event.key !== 'Backspace') return
+  if (!selection.value.size || operating.value || confirm.open || setup.open || folderDialog.open || rulesDialog.open) return
+  if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+  if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]')) return
+  event.preventDefault()
+  if (!event.repeat) requestDelete([...selection.value])
 }
 
 function clearSelection() {
+  mailSelectionAnchor = null
+  mailDrag = undefined
   selection.value = new Set()
 }
 
@@ -997,6 +1096,8 @@ async function connectSaved() {
 /** 缓存优先：先立刻显示本地内容，再增量同步后刷新。 */
 async function openFolder(name: string) {
   mailbox.value = name
+  bodySeq++
+  pendingBodyKey = ''
   clearSelection()
   confirm.open = false
   // 记住当前账号停留的文件夹，重启后优先恢复。
@@ -1221,10 +1322,11 @@ async function openMessage(item: MailSummary) {
   const seq = ++bodySeq
   // 跨文件夹补齐的邮件要按它自己的文件夹打开，不能用当前选中的文件夹。
   const mailboxName = item.mailbox || mailbox.value
+  pendingBodyKey = itemKeyOf(item)
+  selected.value = null
   selectedMailbox.value = mailboxName
   selectedSeen.value = item.seen
   moveTarget.value = ''
-  deleteArmed.value = false
   clearTips()
   loading.value = true
   const archived = mailboxName === LOCAL_ARCHIVE
@@ -1255,7 +1357,10 @@ async function openMessage(item: MailSummary) {
       return
     }
   } finally {
-    if (seq === bodySeq) loading.value = false
+    if (seq === bodySeq) {
+      pendingBodyKey = ''
+      loading.value = false
+    }
   }
   if (!item.seen && !archived) {
     item.seen = true
@@ -1284,6 +1389,11 @@ function markLocalSeen(mailboxName: string, uid: number, seen: boolean) {
 /** 从列表与正文缓存移除被移动/删除的邮件。 */
 function dropLocalMessage(mailboxName: string, uid: number) {
   const key = `${mailboxName}:${uid}`
+  if (pendingBodyKey === key) {
+    bodySeq++
+    pendingBodyKey = ''
+    loading.value = false
+  }
   // 被删/被移走的就是当前打开的这封时，详情列一起关掉，避免留着打不开的正文。
   if (selected.value && selected.value.uid === uid && selectedMailbox.value === mailboxName) {
     selected.value = null
@@ -1337,61 +1447,28 @@ async function moveSelected() {
   }
 }
 
-/** 删除需要点两次（3 秒内确认），避免 macOS WebView 不支持原生 confirm 时误删。 */
-async function deleteSelected() {
-  if (!account.value || !selected.value || operating.value) return
-  if (!deleteArmed.value) {
-    deleteArmed.value = true
-    if (deleteTimer) clearTimeout(deleteTimer)
-    deleteTimer = setTimeout(() => {
-      deleteArmed.value = false
-      deleteTimer = undefined
-    }, 3000)
+function requestDelete(keys: string[]) {
+  if (!keys.length || operating.value || confirm.open) return
+  const inbox = folders.value.find((folder) =>
+    folder.name.toUpperCase() === 'INBOX' || folder.display === '收件箱' ||
+    folder.attributes.some((attribute) => attribute.toLowerCase() === '\\inbox'),
+  )?.name ?? 'INBOX'
+  const localDraftKeys = new Set(drafts.value.map((draft) => draftKey(draft.id)))
+  if (keys.every((key) => localDraftKeys.has(key) || key.slice(0, key.lastIndexOf(':')) === inbox)) {
+    void deleteMailKeys(keys)
     return
   }
-  if (deleteTimer) clearTimeout(deleteTimer)
-  deleteTimer = undefined
-  const current = account.value
-  const box = selectedMailbox.value
-  const uid = selected.value.uid
-  operating.value = true
-  clearTips()
-  try {
-    if (box === LOCAL_ARCHIVE) {
-      const removed = await mailArchiveDelete(current.email, [uid])
-      dropLocalMessage(box, uid)
-      archiveBadge.value = Math.max(0, archiveBadge.value - removed)
-      selected.value = null
-      deleteArmed.value = false
-      notice.value = '已删除归档邮件'
-      return
-    }
-    await mailDelete(current, box, uid)
-    dropLocalMessage(box, uid)
-    selected.value = null
-    deleteArmed.value = false
-    notice.value = '已删除'
-    await refreshMailUnread()
-  } catch (e) {
-    error.value = messageOf(e)
-  } finally {
-    operating.value = false
-  }
-}
-
-function askDeleteSelected() {
-  if (!selectedCount.value) return
-  confirm.kind = 'delete'
+  confirm.action = () => void deleteMailKeys(keys)
   confirm.title = '删除邮件'
-  confirm.message = isArchiveView.value
-    ? `确定从本地归档删除选中的 ${selectedCount.value} 封邮件吗？此操作不可恢复。`
-    : `确定删除选中的 ${selectedCount.value} 封邮件吗？删除后会移入「已删除」。`
+  confirm.message = keys.some((key) => key.startsWith(`${LOCAL_ARCHIVE}:`))
+    ? `确定从本地归档删除这 ${keys.length} 封邮件吗？此操作不可恢复。`
+    : `确定删除这 ${keys.length} 封邮件吗？`
   confirm.okText = '删除'
   confirm.open = true
 }
 
 function askClearTrash() {
-  confirm.kind = 'trash'
+  confirm.action = () => void clearTrash()
   confirm.title = '清空垃圾箱'
   confirm.message = '确定清空「已删除」文件夹吗？此操作不可恢复。'
   confirm.okText = '清空'
@@ -1399,63 +1476,63 @@ function askClearTrash() {
 }
 
 function onConfirm() {
-  const kind = confirm.kind
+  const action = confirm.action
   confirm.open = false
-  if (kind === 'delete') void deleteSelectedMany()
-  else if (kind === 'trash') void clearTrash()
+  confirm.action = null
+  action?.()
 }
 
-/** 批量删除：按文件夹分组，一次连接删一批。 */
-async function deleteSelectedMany() {
+/** 每个文件夹用一个 UID 集合删除，行内按钮只处理传入的邮件。 */
+async function deleteMailKeys(keys: string[]) {
   const current = account.value
-  if (!current || !selection.value.size || operating.value) return
-  // 本地归档没有服务端副本，直接删库。
-  if (isArchiveView.value) {
-    const ids = [...selection.value]
-      .map((key) => Number(key.slice(key.lastIndexOf(':') + 1)))
-      .filter((id) => Number.isFinite(id))
-    operating.value = true
-    clearTips()
-    try {
-      const removed = await mailArchiveDelete(current.email, ids)
-      for (const id of ids) dropLocalMessage(LOCAL_ARCHIVE, id)
-      archiveBadge.value = Math.max(0, archiveBadge.value - removed)
-      clearSelection()
-      notice.value = `已删除 ${removed} 封归档邮件`
-    } catch (e) {
-      error.value = messageOf(e)
-    } finally {
-      operating.value = false
-    }
-    return
-  }
+  if (!current || operating.value) return
+  const source = mailbox.value
   const byMailbox = new Map<string, number[]>()
-  for (const item of [...messages.value, ...extraMessages.value]) {
-    if (!selection.value.has(itemKeyOf(item))) continue
-    const box = item.mailbox || mailbox.value
-    const list = byMailbox.get(box) ?? []
-    list.push(item.uid)
-    byMailbox.set(box, list)
-  }
-  if (!byMailbox.size) return
+  const draftsByKey = new Map(drafts.value.map((draft) => [draftKey(draft.id), draft.id]))
   operating.value = true
   clearTips()
   let deleted = 0
   try {
+    for (const key of keys) {
+      const id = draftsByKey.get(key)
+      if (id) {
+        await mailDraftDiscard(current, id)
+        await mailDraftDelete(current.email, id)
+        deleted++
+        continue
+      }
+      const split = key.lastIndexOf(':')
+      const box = key.slice(0, split)
+      const uids = byMailbox.get(box) ?? []
+      uids.push(Number(key.slice(split + 1)))
+      byMailbox.set(box, uids)
+    }
     for (const [box, uids] of byMailbox) {
-      deleted += await mailDeleteMany(current, box, uids)
+      const removed = box === LOCAL_ARCHIVE
+        ? await mailArchiveDelete(current.email, uids)
+        : await mailDeleteMany(current, box, uids)
+      deleted += removed
+      if (account.value?.email !== current.email) return
+      if (box === LOCAL_ARCHIVE) archiveBadge.value = Math.max(0, archiveBadge.value - removed)
       for (const uid of uids) dropLocalMessage(box, uid)
     }
-    clearSelection()
-    notice.value = `已删除 ${deleted} 封`
+    if (account.value?.email === current.email && mailbox.value === source) {
+      notice.value = `已删除 ${deleted} 封`
+    }
     await refreshMailUnread()
   } catch (e) {
-    error.value = messageOf(e)
-    clearSelection()
-    // 有一封失败时服务端/缓存可能只删掉了一部分，重新同步一次让列表回到真实状态。
-    // 用 silent 保留刚设置的错误提示，别被同步开始时的清理冲掉。
-    void refresh({ silent: true })
+    if (account.value?.email === current.email && mailbox.value === source) {
+      error.value = messageOf(e)
+      void refresh({ silent: true })
+    }
   } finally {
+    if (account.value?.email === current.email) {
+      if (keys.some((key) => draftsByKey.has(key))) await refreshDrafts()
+      if (mailbox.value === source) {
+        const deletedKeys = new Set(keys)
+        selection.value = new Set([...selection.value].filter((key) => !deletedKeys.has(key)))
+      }
+    }
     operating.value = false
   }
 }
@@ -1783,13 +1860,6 @@ function formatSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }
 
-async function removeDraft(id: string) {
-  if (!account.value) return
-  await mailDraftDiscard(account.value, id).catch(() => {})
-  await mailDraftDelete(account.value.email, id).catch(() => {})
-  await refreshDrafts()
-}
-
 async function refreshDrafts() {
   if (!account.value) return
   try {
@@ -1859,13 +1929,10 @@ function friendlyDate(value: string): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
-// 回到列表时收起正文相关的临时状态，避免「确认删除」残留到下一封。
+// 关闭详情时重置移动目标。
 watch(selected, (value) => {
   if (value) return
   moveTarget.value = ''
-  deleteArmed.value = false
-  if (deleteTimer) clearTimeout(deleteTimer)
-  deleteTimer = undefined
 })
 
 onMounted(async () => {
@@ -1918,8 +1985,6 @@ onUnmounted(() => {
   pollTimer = undefined
   unlistenCompose?.()
   unlistenCompose = undefined
-  if (deleteTimer) clearTimeout(deleteTimer)
-  deleteTimer = undefined
 })
 </script>
 
@@ -2028,7 +2093,6 @@ onUnmounted(() => {
   display: flex; align-items: center; gap: 6px;
   padding: 4px 18px; font-size: 11px; color: var(--text-muted);
 }
-.msg-check { width: 14px; height: 14px; flex-shrink: 0; margin-right: 2px; }
 .list-column,
 .reader-column {
   display: flex; flex-direction: column;
@@ -2049,13 +2113,28 @@ onUnmounted(() => {
 .banner.notice { background: var(--success-soft); color: var(--success); }
 .banner.offline { background: var(--warning-soft); color: var(--warning-text); }
 .list-wrap { flex: 1; overflow-y: auto; display: flex; flex-direction: column; }
-.msg-list { list-style: none; }
+.msg-list { list-style: none; user-select: none; }
+.local-drafts { user-select: none; }
 .msg-row, .thread-items li {
   display: flex; gap: 10px; padding: 10px 16px;
   border-bottom: 1px solid var(--divider); cursor: pointer;
 }
 .msg-row:hover, .thread-items li:hover { background: var(--hover); }
 .msg-row.active, .thread-items li.active { background: var(--primary-soft); }
+.msg-row.chosen, .thread-items li.chosen, .draft-list li.chosen {
+  background: var(--primary-soft);
+  box-shadow: inset 3px 0 var(--primary);
+}
+.row-delete {
+  align-self: center; flex: 0 0 24px; width: 24px; height: 24px;
+  padding: 0; background: transparent; color: var(--text-muted);
+  opacity: 0; pointer-events: none;
+}
+.msg-row:hover > .row-delete, .thread-items li:hover > .row-delete,
+.draft-list li:hover > .row-delete, .row-delete:focus-visible {
+  opacity: 1; pointer-events: auto;
+}
+.row-delete:hover { color: var(--danger); background: var(--danger-soft); }
 .msg-row.unread .subject, .thread-items li.unread .subject { font-weight: 600; }
 .msg-row.unread .from, .thread-items li.unread .from { color: var(--text); }
 .thread-items { list-style: none; background: var(--panel); }
