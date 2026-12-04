@@ -3,7 +3,7 @@
     <section class="share-dialog" role="dialog" aria-modal="true" aria-label="网盘共享">
       <header>
         <h3>{{ edit ? '编辑共享' : '共享' }}</h3>
-        <button class="secondary small" :disabled="submitting" @click="close">关闭</button>
+        <button class="secondary small" :disabled="submitting" @click="close" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
       </header>
 
       <div v-if="item" class="share-target">

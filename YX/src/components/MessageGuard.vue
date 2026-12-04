@@ -23,7 +23,7 @@
   <Teleport to="body">
     <div v-if="opened" class="read-mask" @click.self="close" @keydown.esc="close">
       <section ref="panel" role="dialog" aria-modal="true" aria-label="无痕消息" tabindex="-1">
-        <header><strong>无痕消息 · {{ remaining }} 秒</strong><button @click="close">关闭</button></header>
+        <header><strong>无痕消息 · {{ remaining }} 秒</strong><button @click="close" title="关闭" aria-label="关闭"><AppIcon name="close" /></button></header>
         <p v-if="im.readConfirmationError(message.msg_id)" class="guard-error" role="status">{{ im.readConfirmationError(message.msg_id) }} <button @click="retryConfirmation">重新提交确认</button></p>
         <slot />
       </section>

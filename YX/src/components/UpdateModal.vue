@@ -13,7 +13,7 @@
           <h3>检查更新</h3>
           <p class="sub">当前版本 {{ appVersion || '读取中…' }}</p>
         </div>
-        <button class="secondary small" @click="ui.closeUpdate()">关闭</button>
+        <button class="secondary small" @click="ui.closeUpdate()" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
       </header>
 
       <div class="update-body">

@@ -1,7 +1,7 @@
 <template>
   <div class="receipt-mask" @click.self="emit('close')" @keydown.esc="emit('close')">
     <section ref="panel" class="receipt-modal" role="dialog" aria-modal="true" aria-label="阅读回执：本机捕获名单" tabindex="-1">
-      <header><div><h3>阅读回执 · 本机捕获名单</h3><p>{{ session.name }}</p></div><button class="secondary small" @click="emit('close')">关闭</button></header>
+      <header><div><h3>阅读回执 · 本机捕获名单</h3><p>{{ session.name }}</p></div><button class="secondary small" @click="emit('close')" title="关闭" aria-label="关闭"><AppIcon name="close" /></button></header>
       <div class="receipt-summary">
         <p>已读依据本机收到的阅读确认，未收到回执不等于尚未阅读。</p>
         <p v-if="loading">正在捕获接收人名单…</p>

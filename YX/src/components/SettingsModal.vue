@@ -13,7 +13,7 @@
           <h3>设置</h3>
           <p class="sub">配置保存在本机，重启应用后继续生效。</p>
         </div>
-        <button class="secondary small" @click="ui.closeSettings()">关闭</button>
+        <button class="secondary small" @click="ui.closeSettings()" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
       </header>
 
       <div class="settings-body">

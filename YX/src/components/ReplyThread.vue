@@ -1,7 +1,7 @@
 <template>
   <div class="reply-mask" @click.self="emit('close')" @keydown.esc="emit('close')">
     <section ref="panel" role="dialog" aria-modal="true" aria-label="回复详情" tabindex="-1">
-      <header><h3>回复详情</h3><button class="secondary small" @click="emit('close')">关闭</button></header>
+      <header><h3>回复详情</h3><button class="secondary small" @click="emit('close')" title="关闭" aria-label="关闭"><AppIcon name="close" /></button></header>
       <p class="hint">{{ progress?.running ? `正在自动补全，已检查 ${progress.scanned} 条历史消息` : progress?.complete ? `已扫描当前时间范围内的历史，共 ${progress.scanned} 条` : '历史尚未全部扫描，可继续补全原文与关联回复' }} · 当前识别 {{ replies.length }} 条回复</p>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
       <p v-if="progress?.error" class="error" role="alert">{{ progress.error }}</p>

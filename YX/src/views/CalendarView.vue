@@ -81,7 +81,7 @@
     <aside v-if="selected" class="detail">
       <header class="detail-head">
         <h4>{{ selected.summary }}</h4>
-        <button class="icon-btn" title="关闭" @click="selected = null">✕</button>
+        <button class="icon-btn" title="关闭" @click="selected = null" aria-label="关闭"><AppIcon name="close" /></button>
       </header>
       <div class="detail-body">
         <p class="when">{{ fullRange(selected) }}</p>

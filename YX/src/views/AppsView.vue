@@ -73,8 +73,7 @@
                 <button
                   class="app-remove"
                   title="从桌面移除"
-                  @click.stop="removeFromDesk(a, f.id)"
-                >×</button>
+                  @click.stop="removeFromDesk(a, f.id)" aria-label="从桌面移除"><AppIcon name="close" /></button>
               </div>
             </div>
           </section>
@@ -118,7 +117,7 @@
             placeholder="搜索应用"
             @input="onAllKeyword"
           />
-          <button class="secondary small" @click="showAll = false">关闭</button>
+          <button class="secondary small" @click="showAll = false" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
         </header>
         <div class="all-body">
           <nav class="all-cats">

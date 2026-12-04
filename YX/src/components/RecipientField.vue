@@ -7,8 +7,7 @@
         type="button"
         class="token-remove"
         title="移除"
-        @click="removeAt(index)"
-      >✕</button>
+        @click="removeAt(index)" aria-label="移除"><AppIcon name="close" /></button>
     </span>
     <input
       ref="inputEl"

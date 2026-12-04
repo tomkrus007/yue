@@ -6,7 +6,7 @@
           <h3>历史消息</h3>
           <div class="sub">{{ session?.name }}</div>
         </div>
-        <button class="secondary small" @click="close">关闭</button>
+        <button class="secondary small" @click="close" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
       </header>
 
       <div class="history-search">

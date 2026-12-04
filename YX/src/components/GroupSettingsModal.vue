@@ -3,7 +3,7 @@
     <section class="gs" role="dialog" aria-modal="true" aria-label="群设置">
       <header>
         <h3>群设置</h3>
-        <button class="secondary small" :disabled="busyLeave" @click="close">关闭</button>
+        <button class="secondary small" :disabled="busyLeave" @click="close" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
       </header>
 
       <div v-if="detailError" class="state error">{{ detailError }}</div>

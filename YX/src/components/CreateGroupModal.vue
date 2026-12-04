@@ -3,7 +3,7 @@
     <section class="group-dialog" role="dialog" aria-modal="true" aria-label="创建群组">
       <header>
         <h3>创建群组</h3>
-        <button class="secondary small" :disabled="busy" @click="close">关闭</button>
+        <button class="secondary small" :disabled="busy" @click="close" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
       </header>
 
       <label class="name-field">
@@ -27,8 +27,7 @@
               type="button"
               :disabled="busy"
               :aria-label="`移除${m.name}`"
-              @click="unselect(m.id)"
-            >×</button>
+              @click="unselect(m.id)" title="移除"><AppIcon name="close" /></button>
           </span>
           <span v-if="!selected.length" class="chip-empty">点击下方按钮选择至少 1 位同事</span>
         </div>
