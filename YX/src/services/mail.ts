@@ -4,7 +4,7 @@
  * 邮箱与云上越秀登录共用同一套账号密码：登录云上越秀时由 Rust 把邮箱密码写入本地 SQLite。
  * 后续邮件命令由 Rust 直接读取凭据。邮箱本地部分与登录名相同，域名不同（`@yuexiu-finance.com`）。
  */
-import { invoke } from '@tauri-apps/api/core'
+import { Channel, invoke } from '@tauri-apps/api/core'
 
 export interface MailAccount {
   email: string
@@ -288,8 +288,15 @@ export function mailList(
   return call('读取邮件', 'mail_list', { account, mailbox, offset, limit, password: null })
 }
 
-export function mailBody(account: MailAccount, mailbox: string, uid: number): Promise<MailBody> {
-  return call('读取正文', 'mail_body', { account, mailbox, uid, password: null })
+export function mailBody(
+  account: MailAccount,
+  mailbox: string,
+  uid: number,
+  showPreview: (body: MailBody) => void,
+): Promise<MailBody> {
+  const onPreview = new Channel<MailBody>()
+  onPreview.onmessage = showPreview
+  return call('读取正文', 'mail_body', { account, mailbox, uid, password: null, onPreview })
 }
 
 export function loadTrashRetentionDays(email: string): number {
