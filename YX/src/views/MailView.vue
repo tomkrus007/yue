@@ -99,7 +99,6 @@
             title="保存到本机并从服务端删除"
             @click="archiveSelected" aria-label="归档"><AppIcon name="archive" /></button>
           <button class="ghost danger" :disabled="operating" @click="requestDelete([...selection])" title="删除" aria-label="删除"><AppIcon name="trash" /></button>
-          <button class="ghost" @click="clearSelection" title="取消" aria-label="取消"><AppIcon name="close" /></button>
         </template>
         <template v-else>
           <span class="spacer"></span>
@@ -300,12 +299,15 @@
             v-for="attachment in selected.attachments"
             :key="attachment.index"
             class="attach-chip"
-            :title="`${attachment.mime} · ${formatSize(attachment.size)}`"
+            :disabled="attachmentLoad !== 'ready'"
+            :title="attachmentLoad === 'ready' ? `${attachment.mime} · ${formatSize(attachment.size)}` : attachment.name"
             @click="saveAttachment(attachment)"
           >
             <AppIcon name="paperclip" />
-            <span class="attach-name">{{ attachment.name }}</span>
-            <span class="attach-size">{{ formatSize(attachment.size) }}</span>
+            <span v-if="attachmentLoad === 'ready'" class="attach-name">{{ attachment.name }}</span>
+            <span v-if="attachmentLoad === 'downloading'" class="attach-name" role="status">正在下载 {{ attachment.name }}</span>
+            <span v-else-if="attachmentLoad === 'failed'" class="attach-name">下载失败：{{ attachment.name }}</span>
+            <span v-else class="attach-size">{{ formatSize(attachment.size) }}</span>
           </button>
         </div>
         <iframe
@@ -501,6 +503,7 @@ const notice = ref('')
 /** 当前提示是否来自「规则处理」：轮询时只允许覆盖它，不动用户动作的提示。 */
 let ruleNotice = ''
 const selected = ref<MailBody | null>(null)
+const attachmentLoad = ref<'ready' | 'downloading' | 'failed'>('ready')
 /** 当前正文所在文件夹（跨文件夹会话里的邮件不一定等于 `mailbox`）。 */
 const selectedMailbox = ref('')
 /** 正文来自本地归档：不能移动/改已读/再归档，删除也不是删服务端。 */
@@ -1335,19 +1338,28 @@ async function openMessage(item: MailSummary) {
   const mailboxName = item.mailbox || mailbox.value
   pendingBodyKey = itemKeyOf(item)
   selected.value = null
+  attachmentLoad.value = 'ready'
   selectedMailbox.value = mailboxName
   selectedSeen.value = item.seen
   moveTarget.value = ''
   clearTips()
   loading.value = true
   const archived = mailboxName === LOCAL_ARCHIVE
+  let previewShown = false
   try {
     const body = archived
       ? await mailArchiveBody(current.email, item.uid)
-      : await mailBody(current, mailboxName, item.uid)
+      : await mailBody(current, mailboxName, item.uid, (preview) => {
+          if (seq !== bodySeq || pendingBodyKey !== itemKeyOf(item)) return
+          previewShown = true
+          attachmentLoad.value = 'downloading'
+          selected.value = preview
+          loading.value = false
+        })
     // 连点两封时只保留最后一次的结果。
     if (seq !== bodySeq) return
     selected.value = body
+    attachmentLoad.value = 'ready'
   } catch (e) {
     if (seq !== bodySeq) return
     const cached = archived
@@ -1356,9 +1368,11 @@ async function openMessage(item: MailSummary) {
     if (seq !== bodySeq) return
     if (cached) {
       selected.value = cached
+      attachmentLoad.value = 'ready'
       offline.value = true
     } else {
       const message = messageOf(e)
+      if (previewShown) attachmentLoad.value = 'failed'
       error.value = message
       // 服务端已经取不到这封（Rust 侧刚清掉本地缓存）：从列表里移除，别让用户再点一次。
       if (message.includes('不在服务器上')) {
@@ -1370,7 +1384,7 @@ async function openMessage(item: MailSummary) {
   } finally {
     if (seq === bodySeq) {
       pendingBodyKey = ''
-      loading.value = false
+      if (!previewShown) loading.value = false
     }
   }
   if (!item.seen && !archived) {
@@ -1403,7 +1417,7 @@ function dropLocalMessage(mailboxName: string, uid: number) {
   if (pendingBodyKey === key) {
     bodySeq++
     pendingBodyKey = ''
-    loading.value = false
+    if (attachmentLoad.value !== 'downloading') loading.value = false
   }
   // 被删/被移走的就是当前打开的这封时，详情列一起关掉，避免留着打不开的正文。
   if (selected.value && selected.value.uid === uid && selectedMailbox.value === mailboxName) {
@@ -1849,8 +1863,11 @@ function extractEmail(value: string): string {
 }
 
 async function saveAttachment(attachment: MailAttachment) {
-  if (!account.value || !selected.value) return
+  if (!account.value || !selected.value || attachmentLoad.value !== 'ready') return
+  const seq = bodySeq
+  const body = selected.value
   const path = await save({ defaultPath: attachment.name })
+  if (seq !== bodySeq || selected.value !== body) return
   if (!path) return
   loading.value = true
   clearTips()

@@ -16,14 +16,14 @@ use dom_query::Document;
 use mail_parser::PartId;
 use percent_encoding::percent_decode_str;
 
-use imap_proto::types::{BodyStructure, SectionPath};
+use imap_proto::types::{BodyStructure, MessageSection, SectionPath};
 use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::{Message, Transport};
 use mail_parser::DateTime;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::async_runtime::spawn_blocking;
-use tauri::State;
+use tauri::{ipc::Channel, State};
 use utf7_imap::{decode_utf7_imap, encode_utf7_imap};
 
 use crate::calendar::MailCalendar;
@@ -1655,6 +1655,7 @@ pub async fn mail_body(
     password: Option<String>,
     mailbox: String,
     uid: u32,
+    on_preview: Channel<MailBody>,
 ) -> Result<MailBody, String> {
     let db = db.inner().clone();
     let calendar_db = calendar_db.inner().clone();
@@ -1665,6 +1666,9 @@ pub async fn mail_body(
         session
             .select(&mailbox)
             .map_err(|e| format!("打开文件夹失败：{e}"))?;
+        if let Some(preview) = fetch_body_preview(&mut session, uid) {
+            let _ = on_preview.send(preview);
+        }
         let messages = session
             .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
             .map_err(|e| format!("读取邮件失败：{e}"))?;
@@ -1705,6 +1709,94 @@ pub async fn mail_body(
     })
     .await
     .map_err(|e| format!("读取邮件失败：{e}"))?
+}
+
+/// 大附件邮件先取正文分片。预览中的附件索引只用于展示，完整解析后才允许保存。
+fn fetch_body_preview(
+    session: &mut imap::Session<impl std::io::Read + std::io::Write>,
+    uid: u32,
+) -> Option<MailBody> {
+    const LARGE_ATTACHMENT_BYTES: u32 = 1024 * 1024;
+
+    let metadata = session
+        .uid_fetch(uid.to_string(), "(BODYSTRUCTURE BODY.PEEK[HEADER])")
+        .ok()?;
+    let structure = metadata
+        .iter()
+        .find_map(|message| message.bodystructure())?;
+    if !matches!(structure, BodyStructure::Multipart { .. }) {
+        return None;
+    }
+    let parts = body_parts(structure);
+    let (body_parts, attachment_parts): (Vec<_>, Vec<_>) = parts.iter().partition(|part| {
+        part.name.is_none()
+            && !part.attachment
+            && (part.mime.eq_ignore_ascii_case("text/plain")
+                || part.mime.eq_ignore_ascii_case("text/html"))
+    });
+    if !attachment_parts
+        .iter()
+        .any(|part| part.octets >= LARGE_ATTACHMENT_BYTES)
+    {
+        return None;
+    }
+
+    let header = metadata.iter().find_map(|message| message.header())?;
+    let parsed = parse_mail_body(header).ok()?;
+    let mut preview = body_from_parsed(uid, &parsed);
+    preview.text = None;
+    preview.html = None;
+    for mime in ["text/plain", "text/html"] {
+        let Some(part) = body_parts
+            .iter()
+            .find(|part| part.mime.eq_ignore_ascii_case(mime))
+        else {
+            continue;
+        };
+        let path = part
+            .section
+            .split('.')
+            .map(str::parse)
+            .collect::<Result<Vec<u32>, _>>()
+            .ok()?;
+        let result = session
+            .uid_fetch(
+                uid.to_string(),
+                format!("(BODY.PEEK[{0}.MIME] BODY.PEEK[{0}])", part.section),
+            )
+            .ok()?;
+        let mime_path = SectionPath::Part(path.clone(), Some(MessageSection::Mime));
+        let body_path = SectionPath::Part(path, None);
+        let mime_header = result
+            .iter()
+            .find_map(|message| message.section(&mime_path))?;
+        let content = result
+            .iter()
+            .find_map(|message| message.section(&body_path))?;
+        let raw = [mime_header, content].concat();
+        let parsed = parse_mail_body(&raw).ok()?;
+        if mime == "text/plain" {
+            preview.text = parsed.body_text(0).map(|text| text.into_owned());
+        } else {
+            preview.html = parsed.body_html(0).map(|html| wrapped_html(&html));
+        }
+    }
+    if preview.text.is_none() && preview.html.is_none() {
+        return None;
+    }
+
+    preview.attachments = attachment_parts
+        .iter()
+        .enumerate()
+        .map(|(index, part)| MailAttachment {
+            index,
+            name: part.name.as_deref().unwrap_or("附件").to_string(),
+            mime: part.mime.clone(),
+            size: u64::from(part.octets),
+            inline: false,
+        })
+        .collect();
+    Some(preview)
 }
 
 fn parse_mail_body(raw: &[u8]) -> Result<mail_parser::Message<'_>, String> {
@@ -2039,6 +2131,7 @@ struct BodyPart {
     section: String,
     /// 声明了文件名才算附件候选（内嵌图片通常只有 Content-ID）。
     name: Option<String>,
+    attachment: bool,
     mime: String,
     /// 传输编码后的字节数（base64 约是解码后的 4/3）。
     octets: u32,
@@ -2167,6 +2260,10 @@ fn leaf(
             .collect::<Vec<_>>()
             .join("."),
         name: part_name(common),
+        attachment: common
+            .disposition
+            .as_ref()
+            .is_some_and(|value| value.ty.eq_ignore_ascii_case("attachment")),
         mime: format!("{}/{}", common.ty.ty, common.ty.subtype),
         octets: other.octets,
         encoding: match &other.transfer_encoding {
@@ -2701,6 +2798,72 @@ fn guess_mime(name: &str) -> &'static str {
 mod tests {
     use super::*;
     use crate::mail_transport::connect_imap;
+
+    #[test]
+    fn previews_mail_before_fetching_large_attachment() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut stream = BufReader::new(stream);
+            let header =
+                "Subject: Large attachment\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n";
+            let mime = "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n";
+            let structure = concat!(
+                r#"(("TEXT" "PLAIN" ("CHARSET" "UTF-8") NIL NIL "BASE64" 8 1)"#,
+                r#"("APPLICATION" "OCTET-STREAM" NIL NIL NIL "BASE64" 2097152 NIL ("ATTACHMENT" ("FILENAME" "large.bin")))"#,
+                r#" "MIXED")"#,
+            );
+            let metadata = format!(
+                "* 1 FETCH (UID 1 BODYSTRUCTURE {structure} BODY[HEADER] {{{}}}\r\n{header})\r\n",
+                header.len()
+            );
+            let body = format!(
+                "* 1 FETCH (UID 1 BODY[1.MIME] {{{}}}\r\n{mime} BODY[1] {{8}}\r\naGVsbG8=)\r\n",
+                mime.len()
+            );
+
+            for (expected, response) in [
+                ("LOGIN ", ""),
+                (
+                    "UID FETCH 1 (BODYSTRUCTURE BODY.PEEK[HEADER])",
+                    metadata.as_str(),
+                ),
+                (
+                    "UID FETCH 1 (BODY.PEEK[1.MIME] BODY.PEEK[1])",
+                    body.as_str(),
+                ),
+            ] {
+                let mut request = String::new();
+                stream.read_line(&mut request).unwrap();
+                let (tag, command) = request.trim_end().split_once(' ').unwrap();
+                assert!(command.starts_with(expected), "{command}");
+                write!(stream.get_mut(), "{response}{tag} OK completed\r\n").unwrap();
+            }
+        });
+
+        let stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut session = imap::Client::new(stream)
+            .login("test", "test")
+            .ok()
+            .unwrap();
+        let preview = fetch_body_preview(&mut session, 1).unwrap();
+        server.join().unwrap();
+        assert_eq!(preview.subject, "Large attachment");
+        assert_eq!(preview.text.as_deref(), Some("hello"));
+        assert_eq!(preview.attachments.len(), 1);
+        assert_eq!(preview.attachments[0].name, "large.bin");
+    }
 
     #[test]
     fn opens_mail_with_large_attachment() {
