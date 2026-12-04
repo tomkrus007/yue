@@ -33,8 +33,8 @@ use crate::mail_rules::{self, MailHeaders, RuleAction};
 use crate::mail_store::{ArchiveEntry, MailDb};
 use crate::mail_transport::{smtp_transport, ImapPool, ImapSession};
 
-/// 单封正文上限，避免超大邮件把 WebView 顶爆。
-const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// 正文内嵌图片展开后的总字节上限，避免 WebView 负担过重。
+const MAX_EMBEDDED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// 取附件时允许整封原始邮件的大小（附件包含在原始邮件里）。
 const MAX_ATTACHMENT_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -1686,14 +1686,7 @@ pub async fn mail_body(
                 return Err("邮件正文不存在或已被删除".into());
             }
         };
-        if raw.len() > MAX_BODY_BYTES {
-            return Err(format!(
-                "邮件过大（{:.1} MB），首期暂不支持在客户端内打开",
-                raw.len() as f64 / 1024.0 / 1024.0
-            ));
-        }
-        let parsed =
-            mail_parser::MessageParser::default().parse(raw).ok_or_else(|| "邮件解析失败".to_string())?;
+        let parsed = parse_mail_body(raw)?;
         let mut body = body_from_parsed(uid, &parsed);
         body.calendar = calendar_invite(&parsed).and_then(|ics| {
             match crate::calendar::ingest_imip(&calendar_db, &account.email, &ics) {
@@ -1712,6 +1705,12 @@ pub async fn mail_body(
     })
     .await
     .map_err(|e| format!("读取邮件失败：{e}"))?
+}
+
+fn parse_mail_body(raw: &[u8]) -> Result<mail_parser::Message<'_>, String> {
+    mail_parser::MessageParser::default()
+        .parse(raw)
+        .ok_or_else(|| "邮件解析失败".to_string())
 }
 
 /// 把解析好的 MIME 消息转成前端要的正文结构（不含日历副作用，归档也能直接复用）。
@@ -1794,7 +1793,7 @@ fn embed_mail_images(html: &str, parsed: &mail_parser::Message) -> (String, Hash
     }
     let document = Document::from(html);
     // 同一张图片可被多次引用，限制展开后的大小，避免重复引用撑爆 WebView。
-    let mut remaining = MAX_BODY_BYTES * 2;
+    let mut remaining = MAX_EMBEDDED_IMAGE_BYTES;
     for image in document.select("img[src]").nodes() {
         let Some(src) = image.attr("src") else { continue };
         let src = src.trim();
@@ -2702,6 +2701,38 @@ fn guess_mime(name: &str) -> &'static str {
 mod tests {
     use super::*;
     use crate::mail_transport::connect_imap;
+
+    #[test]
+    fn opens_mail_with_large_attachment() {
+        let mut raw = concat!(
+            "Subject: Large attachment\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=test\r\n\r\n",
+            "--test\r\n",
+            "Content-Type: text/plain\r\n\r\n",
+            "Example body\r\n",
+            "--test\r\n",
+            "Content-Type: application/octet-stream\r\n",
+            "Content-Disposition: attachment; filename=large.bin\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+        )
+        .as_bytes()
+        .to_vec();
+        let line = [b'A'; 76];
+        for _ in 0..227_000 {
+            raw.extend_from_slice(&line);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(b"--test--\r\n");
+
+        let parsed = parse_mail_body(&raw).unwrap();
+        let body = body_from_parsed(1, &parsed);
+        assert_eq!(body.text.as_deref().map(str::trim), Some("Example body"));
+        assert_eq!(body.attachments.len(), 1);
+        assert_eq!(body.attachments[0].name, "large.bin");
+        assert_eq!(body.attachments[0].size, 227_000 * 57);
+        assert_eq!(body.attachments[0].index, 0);
+    }
 
     #[test]
     fn date_is_iso8601() {
