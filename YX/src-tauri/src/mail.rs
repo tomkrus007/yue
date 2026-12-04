@@ -23,7 +23,7 @@ use mail_parser::DateTime;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::async_runtime::spawn_blocking;
-use tauri::{ipc::Channel, State};
+use tauri::State;
 use utf7_imap::{decode_utf7_imap, encode_utf7_imap};
 
 use crate::calendar::MailCalendar;
@@ -110,7 +110,7 @@ pub struct SyncResult {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MailAttachment {
-    /// 在 `Message::attachments()` 中的序号，保存时按同序取回。
+    /// 正文附件列表中的序号；保存时按它从缓存的正文里取名称/类型再定位分片。
     pub index: usize,
     pub name: String,
     pub mime: String,
@@ -1655,19 +1655,26 @@ pub async fn mail_body(
     password: Option<String>,
     mailbox: String,
     uid: u32,
-    on_preview: Channel<MailBody>,
 ) -> Result<MailBody, String> {
     let db = db.inner().clone();
     let calendar_db = calendar_db.inner().clone();
     let pool = pool.inner().clone();
     let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
+        // 正文已经缓存过就直接返回：查看邮件（尤其是带大附件的）不该每次都重下整封。
+        if let Some(cached) = db.body(&account.email, &mailbox, uid).ok().flatten() {
+            return Ok(cached);
+        }
         let mut session = pool.session(&account, &password)?;
         session
             .select(&mailbox)
             .map_err(|e| format!("打开文件夹失败：{e}"))?;
-        if let Some(preview) = fetch_body_preview(&mut session, uid) {
-            let _ = on_preview.send(preview);
+        // 大附件邮件只取正文分片与内嵌图片，附件本体等用户点保存时再单独下载。
+        if let Some(partial) = fetch_body_without_attachments(&mut session, uid) {
+            let mut body = partial.body;
+            body.calendar = ingest_calendar(&calendar_db, &account.email, partial.calendar);
+            db.save_body(&account.email, &mailbox, &body)?;
+            return Ok(body);
         }
         let messages = session
             .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
@@ -1692,18 +1699,7 @@ pub async fn mail_body(
         };
         let parsed = parse_mail_body(raw)?;
         let mut body = body_from_parsed(uid, &parsed);
-        body.calendar = calendar_invite(&parsed).and_then(|ics| {
-            match crate::calendar::ingest_imip(&calendar_db, &account.email, &ics) {
-                Ok(result) => result,
-                Err(error) => Some(MailCalendar {
-                    method: String::new(),
-                    uid: String::new(),
-                    summary: String::new(),
-                    action: "error".into(),
-                    detail: format!("日程处理失败：{error}"),
-                }),
-            }
-        });
+        body.calendar = ingest_calendar(&calendar_db, &account.email, calendar_invite(&parsed));
         db.save_body(&account.email, &mailbox, &body)?;
         Ok(body)
     })
@@ -1711,11 +1707,20 @@ pub async fn mail_body(
     .map_err(|e| format!("读取邮件失败：{e}"))?
 }
 
-/// 大附件邮件先取正文分片。预览中的附件索引只用于展示，完整解析后才允许保存。
-fn fetch_body_preview(
+/// 大附件邮件的正文分片读取：只取头部、正文与内嵌图片，不下载附件本体。
+///
+/// 返回 `None` 表示这封邮件不适合分片读取（没有大附件、服务器不回
+/// `BODYSTRUCTURE`、或取不到正文），由调用方回落到整封下载。
+struct PartialBody {
+    body: MailBody,
+    /// 邮件里附带的 iCalendar 原文，交给调用方做 iMIP 处理。
+    calendar: Option<String>,
+}
+
+fn fetch_body_without_attachments(
     session: &mut imap::Session<impl std::io::Read + std::io::Write>,
     uid: u32,
-) -> Option<MailBody> {
+) -> Option<PartialBody> {
     const LARGE_ATTACHMENT_BYTES: u32 = 1024 * 1024;
 
     let metadata = session
@@ -1728,14 +1733,16 @@ fn fetch_body_preview(
         return None;
     }
     let parts = body_parts(structure);
-    let (body_parts, attachment_parts): (Vec<_>, Vec<_>) = parts.iter().partition(|part| {
+    let is_body_text = |part: &BodyPart| {
         part.name.is_none()
             && !part.attachment
             && (part.mime.eq_ignore_ascii_case("text/plain")
                 || part.mime.eq_ignore_ascii_case("text/html"))
-    });
-    if !attachment_parts
+    };
+    // 没有大附件时整封下载更快，也能一次拿到全部内容。
+    if !parts
         .iter()
+        .filter(|part| !is_body_text(part))
         .any(|part| part.octets >= LARGE_ATTACHMENT_BYTES)
     {
         return None;
@@ -1743,60 +1750,212 @@ fn fetch_body_preview(
 
     let header = metadata.iter().find_map(|message| message.header())?;
     let parsed = parse_mail_body(header).ok()?;
-    let mut preview = body_from_parsed(uid, &parsed);
-    preview.text = None;
-    preview.html = None;
+    let mut body = body_from_parsed(uid, &parsed);
+    body.text = None;
+    body.html = None;
+    body.attachments.clear();
+    body.calendar = None;
+
     for mime in ["text/plain", "text/html"] {
-        let Some(part) = body_parts
+        let Some(part) = parts
             .iter()
-            .find(|part| part.mime.eq_ignore_ascii_case(mime))
+            .find(|part| is_body_text(part) && part.mime.eq_ignore_ascii_case(mime))
         else {
             continue;
         };
-        let path = part
-            .section
-            .split('.')
-            .map(str::parse)
-            .collect::<Result<Vec<u32>, _>>()
-            .ok()?;
-        let result = session
-            .uid_fetch(
-                uid.to_string(),
-                format!("(BODY.PEEK[{0}.MIME] BODY.PEEK[{0}])", part.section),
-            )
-            .ok()?;
-        let mime_path = SectionPath::Part(path.clone(), Some(MessageSection::Mime));
-        let body_path = SectionPath::Part(path, None);
-        let mime_header = result
-            .iter()
-            .find_map(|message| message.section(&mime_path))?;
-        let content = result
-            .iter()
-            .find_map(|message| message.section(&body_path))?;
-        let raw = [mime_header, content].concat();
+        let raw = fetch_mime_part(session, uid, part)?;
         let parsed = parse_mail_body(&raw).ok()?;
         if mime == "text/plain" {
-            preview.text = parsed.body_text(0).map(|text| text.into_owned());
+            body.text = parsed.body_text(0).map(|text| text.into_owned());
         } else {
-            preview.html = parsed.body_html(0).map(|html| wrapped_html(&html));
+            body.html = parsed.body_html(0).map(|html| wrapped_html(&html));
         }
     }
-    if preview.text.is_none() && preview.html.is_none() {
+    if body.text.is_none() && body.html.is_none() {
         return None;
     }
 
-    preview.attachments = attachment_parts
+    // 内嵌图片照常展开；引用到的图片分片不再出现在附件栏里。
+    let rendered = match body.html.take() {
+        Some(html) => {
+            let (html, rendered) = embed_inline_images(session, uid, &html, &parts);
+            body.html = Some(html);
+            rendered
+        }
+        None => HashSet::new(),
+    };
+
+    let calendar = parts
         .iter()
-        .enumerate()
-        .map(|(index, part)| MailAttachment {
-            index,
-            name: part.name.as_deref().unwrap_or("附件").to_string(),
+        .find(|part| part.mime.eq_ignore_ascii_case("text/calendar"))
+        .and_then(|part| fetch_part_decoded(session, uid, part))
+        .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
+        .or_else(|| {
+            body.text
+                .as_deref()
+                .filter(|text| text.trim_start().starts_with("BEGIN:VCALENDAR"))
+                .map(str::to_string)
+        });
+
+    let mut attachments = Vec::new();
+    for (part_index, part) in parts.iter().enumerate() {
+        if is_body_text(part) || rendered.contains(&part_index) {
+            continue;
+        }
+        attachments.push(MailAttachment {
+            index: attachments.len(),
+            name: part.name.clone().unwrap_or_else(|| "附件".to_string()),
             mime: part.mime.clone(),
-            size: u64::from(part.octets),
-            inline: false,
-        })
-        .collect();
-    Some(preview)
+            size: decoded_octets(part),
+            inline: !part.attachment,
+        });
+    }
+    body.attachments = attachments;
+
+    Some(PartialBody { body, calendar })
+}
+
+/// 取分片的 MIME 头 + 内容；带上 MIME 头 `mail_parser` 才能正确解 charset/编码。
+fn fetch_mime_part(
+    session: &mut imap::Session<impl std::io::Read + std::io::Write>,
+    uid: u32,
+    part: &BodyPart,
+) -> Option<Vec<u8>> {
+    let path = section_path(&part.section)?;
+    let result = session
+        .uid_fetch(
+            uid.to_string(),
+            format!("(BODY.PEEK[{0}.MIME] BODY.PEEK[{0}])", part.section),
+        )
+        .ok()?;
+    let mime_path = SectionPath::Part(path.clone(), Some(MessageSection::Mime));
+    let body_path = SectionPath::Part(path, None);
+    let mime_header = result
+        .iter()
+        .find_map(|message| message.section(&mime_path))?;
+    let content = result
+        .iter()
+        .find_map(|message| message.section(&body_path))?;
+    Some([mime_header, content].concat())
+}
+
+/// 只取一个分片并按 `Content-Transfer-Encoding` 解码。
+fn fetch_part_decoded(
+    session: &mut imap::Session<impl std::io::Read + std::io::Write>,
+    uid: u32,
+    part: &BodyPart,
+) -> Option<Vec<u8>> {
+    let path = section_path(&part.section)?;
+    let fetched = session
+        .uid_fetch(uid.to_string(), format!("(BODY.PEEK[{}])", part.section))
+        .ok()?;
+    let raw = fetched
+        .iter()
+        .find_map(|message| message.section(&SectionPath::Part(path.clone(), None)))?;
+    Some(part_encoding(&part.encoding).decode(raw).into_owned())
+}
+
+fn section_path(section: &str) -> Option<Vec<u32>> {
+    section
+        .split('.')
+        .map(|segment| segment.parse::<u32>().ok())
+        .collect()
+}
+
+/// 把正文 HTML 里引用的内嵌图片分片取回来，转成 `data:` URL。
+///
+/// 返回实际内嵌的分片下标（`body_parts` 里的位置），这些分片不再算附件。
+fn embed_inline_images(
+    session: &mut imap::Session<impl std::io::Read + std::io::Write>,
+    uid: u32,
+    html: &str,
+    parts: &[BodyPart],
+) -> (String, HashSet<usize>) {
+    let mut ids: HashMap<String, (usize, &'static str)> = HashMap::new();
+    let mut locations: HashMap<String, (usize, &'static str)> = HashMap::new();
+    for (index, part) in parts.iter().enumerate() {
+        let Some(mime) = inline_image_mime(&part.mime) else {
+            continue;
+        };
+        if let Some(id) = part.content_id.as_deref() {
+            ids.entry(normalize_message_id(id)).or_insert((index, mime));
+        }
+        if let Some(location) = part.location.as_deref() {
+            locations
+                .entry(location.trim().to_string())
+                .or_insert((index, mime));
+        }
+    }
+
+    let mut rendered = HashSet::new();
+    if ids.is_empty() && locations.is_empty() {
+        return (html.to_string(), rendered);
+    }
+    let document = Document::from(html);
+    // 同一张图片可被多次引用，限制展开后的大小，避免重复引用撑爆 WebView。
+    let mut remaining = MAX_EMBEDDED_IMAGE_BYTES;
+    let mut fetched: HashMap<usize, Vec<u8>> = HashMap::new();
+    for image in document.select("img[src]").nodes() {
+        let Some(src) = image.attr("src") else { continue };
+        let src = src.trim();
+        let resource = match src.split_once(':') {
+            Some((scheme, id)) if scheme.eq_ignore_ascii_case("cid") => {
+                let id = percent_decode_str(id).decode_utf8_lossy();
+                ids.get(&normalize_message_id(&id))
+            }
+            _ => locations.get(src),
+        };
+        let Some(&(index, mime)) = resource else { continue };
+        // 先用 BODYSTRUCTURE 的长度挡掉超大图片，避免白下载一份用不上的数据。
+        if parts[index].octets as usize + mime.len() + 13 > remaining {
+            continue;
+        }
+        if !fetched.contains_key(&index) {
+            let Some(bytes) = fetch_part_decoded(session, uid, &parts[index]) else {
+                continue;
+            };
+            fetched.insert(index, bytes);
+        }
+        let bytes = &fetched[&index];
+        let size = bytes.len().div_ceil(3) * 4 + mime.len() + 13;
+        if size > remaining {
+            continue;
+        }
+        remaining -= size;
+        let data = STANDARD.encode(bytes);
+        image.set_attr("src", &format!("data:{mime};base64,{data}"));
+        image.remove_attr("srcset");
+        rendered.insert(index);
+    }
+    let html = if rendered.is_empty() {
+        html.to_string()
+    } else {
+        document.html().to_string()
+    };
+    (html, rendered)
+}
+
+/// 内嵌图片只认常见位图格式，其余继续按附件处理。
+fn inline_image_mime(mime: &str) -> Option<&'static str> {
+    match mime.to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/png" => Some("image/png"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        "image/bmp" => Some("image/bmp"),
+        "image/avif" => Some("image/avif"),
+        _ => None,
+    }
+}
+
+/// 传输编码后的长度 → 解码后的大致长度（base64 约是 3/4）。
+fn decoded_octets(part: &BodyPart) -> u64 {
+    let octets = u64::from(part.octets);
+    if part.encoding.eq_ignore_ascii_case("base64") {
+        octets.saturating_mul(3) / 4
+    } else {
+        octets
+    }
 }
 
 fn parse_mail_body(raw: &[u8]) -> Result<mail_parser::Message<'_>, String> {
@@ -2136,6 +2295,10 @@ struct BodyPart {
     /// 传输编码后的字节数（base64 约是解码后的 4/3）。
     octets: u32,
     encoding: String,
+    /// `Content-ID`，内嵌图片按 `cid:` 引用时靠它对上。
+    content_id: Option<String>,
+    /// `Content-Location`，少数内嵌图片直接按该路径引用。
+    location: Option<String>,
 }
 
 /// 只下载目标附件那一个分片。
@@ -2153,21 +2316,7 @@ fn fetch_attachment_part(
     let structure = messages.iter().find_map(|message| message.bodystructure())?;
     let parts = body_parts(structure);
     let part = match_part(&parts, target)?;
-    let path = part
-        .section
-        .split('.')
-        .map(|segment| segment.parse::<u32>().ok())
-        .collect::<Option<Vec<u32>>>()?;
-    if path.is_empty() {
-        return None;
-    }
-    let fetched = session
-        .uid_fetch(uid.to_string(), format!("(BODY.PEEK[{}])", part.section))
-        .ok()?;
-    let raw = fetched
-        .iter()
-        .find_map(|message| message.section(&SectionPath::Part(path.clone(), None)))?;
-    Some(part_encoding(&part.encoding).decode(raw).into_owned())
+    fetch_part_decoded(session, uid, part)
 }
 
 /// 从名称对分片；同名多个时用「编码后长度」挑最接近的，仍不确定就放弃。
@@ -2274,6 +2423,8 @@ fn leaf(
             | imap_proto::types::ContentEncoding::Binary => "7bit".to_string(),
             imap_proto::types::ContentEncoding::Other(other) => other.to_string(),
         },
+        content_id: other.id.map(str::to_string),
+        location: common.location.map(str::to_string),
     }
 }
 
@@ -2336,6 +2487,26 @@ fn attachments_of(
             }
         })
         .collect()
+}
+
+/// 解析邮件里的 iCalendar 并写入日程库；失败时返回可展示的错误说明。
+fn ingest_calendar(
+    calendar_db: &CalendarDb,
+    email: &str,
+    ics: Option<String>,
+) -> Option<MailCalendar> {
+    ics.and_then(|ics| {
+        match crate::calendar::ingest_imip(calendar_db, email, &ics) {
+            Ok(result) => result,
+            Err(error) => Some(MailCalendar {
+                method: String::new(),
+                uid: String::new(),
+                summary: String::new(),
+                action: "error".into(),
+                detail: format!("日程处理失败：{error}"),
+            }),
+        }
+    })
 }
 
 /// 取邮件里的 `text/calendar`，兼容「作为附件」和「整封就是日历」两种形态。
@@ -2857,12 +3028,86 @@ mod tests {
             .login("test", "test")
             .ok()
             .unwrap();
-        let preview = fetch_body_preview(&mut session, 1).unwrap();
+        let preview = fetch_body_without_attachments(&mut session, 1).unwrap();
         server.join().unwrap();
-        assert_eq!(preview.subject, "Large attachment");
-        assert_eq!(preview.text.as_deref(), Some("hello"));
-        assert_eq!(preview.attachments.len(), 1);
-        assert_eq!(preview.attachments[0].name, "large.bin");
+        assert_eq!(preview.body.subject, "Large attachment");
+        assert_eq!(preview.body.text.as_deref(), Some("hello"));
+        assert_eq!(preview.body.attachments.len(), 1);
+        assert_eq!(preview.body.attachments[0].name, "large.bin");
+        assert!(preview.calendar.is_none());
+    }
+
+    #[test]
+    fn partial_body_embeds_inline_images_and_skips_them_as_attachments() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut stream = BufReader::new(stream);
+            let header =
+                "Subject: Inline image\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n";
+            let structure = concat!(
+                r#"(("TEXT" "HTML" ("CHARSET" "UTF-8") NIL NIL "7BIT" 29 1)"#,
+                r#"("IMAGE" "PNG" ("NAME" "logo.png") "<logo>" NIL "BASE64" 96 NIL ("INLINE" ("FILENAME" "logo.png")))"#,
+                r#"("APPLICATION" "OCTET-STREAM" NIL NIL NIL "BASE64" 2097152 NIL ("ATTACHMENT" ("FILENAME" "large.bin")))"#,
+                r#" "MIXED")"#,
+            );
+            let metadata = format!(
+                "* 1 FETCH (UID 1 BODYSTRUCTURE {structure} BODY[HEADER] {{{}}}\r\n{header})\r\n",
+                header.len()
+            );
+            let html_mime =
+                "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\n\r\n";
+            let html = r#"<p>hi</p><img src="cid:logo">"#;
+            let text = format!(
+                "* 1 FETCH (UID 1 BODY[1.MIME] {{{}}}\r\n{html_mime} BODY[1] {{{}}}\r\n{html})\r\n",
+                html_mime.len(),
+                html.len()
+            );
+            let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+            let image = format!(
+                "* 1 FETCH (UID 1 BODY[2] {{{}}}\r\n{png})\r\n",
+                png.len()
+            );
+
+            for (expected, response) in [
+                ("LOGIN ", String::new()),
+                (
+                    "UID FETCH 1 (BODYSTRUCTURE BODY.PEEK[HEADER])",
+                    metadata,
+                ),
+                ("UID FETCH 1 (BODY.PEEK[1.MIME] BODY.PEEK[1])", text),
+                ("UID FETCH 1 (BODY.PEEK[2])", image),
+            ] {
+                let mut request = String::new();
+                stream.read_line(&mut request).unwrap();
+                let (tag, command) = request.trim_end().split_once(' ').unwrap();
+                assert!(command.starts_with(expected), "{command}");
+                write!(stream.get_mut(), "{response}{tag} OK completed\r\n").unwrap();
+            }
+        });
+
+        let stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut session = imap::Client::new(stream)
+            .login("test", "test")
+            .ok()
+            .unwrap();
+        let partial = fetch_body_without_attachments(&mut session, 1).unwrap();
+        server.join().unwrap();
+        let html = partial.body.html.expect("应取到 HTML 正文");
+        assert!(html.contains("data:image/png;base64,"), "{html}");
+        assert_eq!(partial.body.attachments.len(), 1);
+        assert_eq!(partial.body.attachments[0].name, "large.bin");
     }
 
     #[test]
