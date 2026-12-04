@@ -134,7 +134,7 @@ async function doLogin() {
   }
   const ok = await auth.login(username.value, password.value)
   if (!ok) return false
-  // 邮箱与云上越秀共用同一套账号密码：登录成功即同步给邮箱（写系统钥匙串）。
+  // 邮箱与云上越秀共用同一套账号密码：登录成功即同步给邮箱（写本地 SQLite）。
   try {
     await bindLoginPassword(username.value, password.value)
     // 账号可能刚切换：重置托盘/角标的邮件计数来源，避免沿用上一个账号的缓存。

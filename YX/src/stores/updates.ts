@@ -1,12 +1,5 @@
-/**
- * 在线更新状态机。
- *
- * 只做「检查 → 发现 → 下载安装 → 重启」这一条单向流程：
- * - 检查结果要么 `available`（可安装）要么 `up-to-date`（已是最新）；
- * - 下载/安装只在用户点「下载并安装」后发生，自动检查永不自动安装。
- */
 import { defineStore } from 'pinia'
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import type { DownloadEvent, Update } from '@tauri-apps/plugin-updater'
 import {
   checkForUpdate,
@@ -22,6 +15,7 @@ export type UpdateState =
   | 'up-to-date'
   | 'downloading'
   | 'installing'
+  | 'restart-required'
   | 'error'
 
 export interface UpdateInfo {
@@ -42,59 +36,58 @@ export const useUpdatesStore = defineStore('updates', () => {
   const downloaded = ref(0)
   const total = ref<number | null>(null)
 
-  /** 已发现的更新资源；下载安装后或重新检查前释放。 */
+  // 检查失败时保留上次发现的更新，下载失败时复用同一资源。
   let pending: Update | null = null
+  const busy = computed(() => ['checking', 'downloading', 'installing'].includes(state.value))
+  const canInstall = computed(() => !!info.value && ['available', 'error'].includes(state.value))
 
-  function busy(): boolean {
-    return ['checking', 'downloading', 'installing'].includes(state.value)
-  }
-
-  async function release() {
-    if (pending) {
-      const update = pending
-      pending = null
-      try {
-        await discard(update)
-      } catch {
-        // 资源释放失败不影响状态
-      }
-    }
-  }
-
-  async function check(): Promise<void> {
-    if (busy()) return
-    await release()
+  async function check(): Promise<boolean> {
+    if (busy.value || state.value === 'restart-required') return false
     state.value = 'checking'
     error.value = ''
-    info.value = null
+    let found: Update | null
     try {
-      const found = await checkForUpdate()
-      pending = found
-      if (found) {
-        info.value = {
-          version: found.version,
-          currentVersion: found.currentVersion,
-          body: found.body ?? null,
-          date: found.date ?? null,
-        }
-        state.value = 'available'
-      } else {
-        state.value = 'up-to-date'
-      }
+      found = await checkForUpdate()
     } catch (reason) {
       error.value = errorText(reason)
       state.value = 'error'
+      return false
+    }
+
+    const previous = pending
+    pending = found
+    if (previous) await discard(previous).catch(() => {})
+    info.value = found ? {
+      version: found.version,
+      currentVersion: found.currentVersion,
+      body: found.body ?? null,
+      date: found.date ?? null,
+    } : null
+    state.value = found ? 'available' : 'up-to-date'
+    return !!found
+  }
+
+  async function restart(): Promise<void> {
+    if (state.value !== 'restart-required') return
+    state.value = 'installing'
+    error.value = ''
+    try {
+      await restartApp()
+    } catch (reason) {
+      error.value = errorText(reason)
+      state.value = 'restart-required'
     }
   }
 
   async function install(): Promise<void> {
-    if (!pending || state.value !== 'available') return
+    if (!pending || !canInstall.value) return
+    const update = pending
     downloaded.value = 0
     total.value = null
     error.value = ''
     state.value = 'downloading'
     try {
-      await downloadAndInstall(pending, (event: DownloadEvent) => {
+      await downloadAndInstall(update, (event: DownloadEvent) => {
         if (event.event === 'Started') {
           total.value = event.data.contentLength ?? null
         } else if (event.event === 'Progress') {
@@ -103,14 +96,16 @@ export const useUpdatesStore = defineStore('updates', () => {
           state.value = 'installing'
         }
       })
-      pending = null
-      state.value = 'installing'
-      // macOS/Linux 要重启才运行新版本；Windows 安装器会自己重启，这里不会执行到。
-      await restartApp()
     } catch (reason) {
       error.value = errorText(reason)
       state.value = 'error'
+      return
     }
+    pending = null
+    await discard(update).catch(() => {})
+    // Windows 安装器自行重启，macOS/Linux 由应用重启。
+    state.value = 'restart-required'
+    await restart()
   }
 
   return {
@@ -119,7 +114,10 @@ export const useUpdatesStore = defineStore('updates', () => {
     error,
     downloaded,
     total,
+    busy,
+    canInstall,
     check,
     install,
+    restart,
   }
 })

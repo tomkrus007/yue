@@ -38,7 +38,7 @@
 ### 邮件（IMAP/SMTP）
 - 直连 `mail.yuexiu-finance.com`：IMAP 993 隐式 TLS + SMTP 465 隐式 TLS，客户端专用密码
 - Rust 侧 `src-tauri/src/mail.rs`：`mail_verify` / `mail_list` / `mail_body` / `mail_send`，全部在 `spawn_blocking` 里跑，WebView 不碰裸 TCP
-- 密码存系统钥匙串（`keyring`，服务名 `com.tom.YX.mail`），前端只存账号元信息；`mail_clear_password` 可清除
+- 邮箱密码由 Rust 按邮箱写入应用数据目录下的 `yx.db`，以明文保存在数据库中。旧版用户重新登录云上越秀后会写入本地库，`mail_clear_password` 可清除本地凭据
 - 读取统一用 `BODY.PEEK[...]`，看信不会误标已读；列表按序列号倒序分页
 - 正文：`mail-parser` 解析 MIME，优先 HTML；HTML 在 `sandbox` iframe 里渲染，并注入 CSP 默认阻断远程图片与脚本
 - 三列布局：文件夹 / 邮件列表 / 正文详情同时可见，两条分隔条可拖动调整第一、二列宽度（默认都取可调的最小值 150px / 240px，把空间留给正文列；拖动时给正文列留最小宽度）；正文列常驻，点列表即打开，「关闭」收起详情
@@ -70,7 +70,7 @@
 - 待办（Stage 4 硬化）：邮件到达弹系统通知、附件拖拽/图片内联预览；连接池、IMAP 分段取附件、服务端草稿 `APPEND`、离线发件箱已完成，详见 `doc/Coremail并行开发规划.md` W3
 
 ### 日程（CalDAV / iMIP）
-- 账号与密码复用邮件：`mail.account` 的邮箱/服务器 + 系统钥匙串，不新增密码存储
+- 账号与密码复用邮件：`mail.account` 的邮箱/服务器 + 本地邮箱凭据，不新增密码存储
 - 发现走 `PROPFIND /.well-known/caldav` → principal → `calendar-home-set` → 日历集合；Coremail 的 `cas/default` 实测可读
 - 增量同步：集合级 `ctag` 相同直接复用缓存；变化时 `PROPFIND Depth:1` 取每事件 `etag`，只对变化项发 `calendar-multiget`
 - 本地库独立 `calendar.db`（`calendar_store.rs`，v1），与 `mail.db` / `yx.db` 分开，便于并行开发
@@ -256,7 +256,7 @@ pnpm tauri build  # 打包
 ## 在线更新
 
 - 客户端：`tauri-plugin-updater`，更新源为 GitHub Release 上的 `latest.json`（`releases/latest/download/latest.json`）。
-- 入口：左侧导航「更多 → 设置 → 更新」，可手动「检查更新」；「自动检查更新」开关默认开启，启动时静默检查、只提示不自动安装。
+- 入口：左侧导航「更多 → 检查更新」打开窗口时会立即检查。启动时默认自动检查并以红点提醒，也可选择弹出窗口确认或后台静默下载安装。关闭更新窗口后，待安装版本的红点会保留。
 - 签名：更新包用 ed25519 私钥签名，公钥内嵌在 `tauri.conf.json`；私钥只放 GitHub Secret `TAURI_SIGNING_PRIVATE_KEY`，CI 打包时注入。本地 `pnpm tauri build` 不产出更新包，也不依赖私钥。
 - 更新包本身不含会议组件（TMSDK）：更新会整包替换 `YX.app`，已装组件按既有逻辑从本地缓存离线回装。
 - 发版：CI 先建草稿 Release 传包，`manifest` job 挂完 `latest.json` 才把 Release 转正，所以 `releases/latest` 只会指向「清单已就绪」的版本；打包失败时停在草稿，客户端继续看到上一版。

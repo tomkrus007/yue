@@ -8,6 +8,8 @@ import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
 import { SETTING_KEYS, settingsGetAll, settingsSet, type SettingView } from '../services/settings'
 
+export type UpdateAction = 'badge' | 'prompt' | 'silent'
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
@@ -69,6 +71,15 @@ export const usePreferencesStore = defineStore('preferences', () => {
   const appOpenInBrowser = computed(() => effective(SETTING_KEYS.appOpenInBrowser) === '1')
   const autoCheckUpdates = computed(() => effective(SETTING_KEYS.autoCheckUpdates) !== '0')
 
+  const updateAction = computed<UpdateAction>(() => {
+    const action = effective(SETTING_KEYS.updateAction)
+    return action === 'prompt' || action === 'silent' ? action : 'badge'
+  })
+
+  function setUpdateAction(action: UpdateAction): Promise<void> {
+    return update(SETTING_KEYS.updateAction, action)
+  }
+
   function setMentionCenter(enabled: boolean): Promise<void> {
     return update(SETTING_KEYS.mentionCenter, enabled ? '1' : '0')
   }
@@ -101,6 +112,8 @@ export const usePreferencesStore = defineStore('preferences', () => {
     downloadDirCustomized,
     appOpenInBrowser,
     autoCheckUpdates,
+    updateAction,
+    setUpdateAction,
     setMentionCenter,
     setMessageSound,
     setDownloadDir,

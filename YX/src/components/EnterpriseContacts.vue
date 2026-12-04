@@ -187,7 +187,7 @@
  * 企业通讯录面板（本地镜像 + 全公司搜索）。
  *
  * 页面默认只读 `contacts.db`（秒开、离线可用）；点「同步」才回源，一次把组织树和
- * 所有部门成员拉全。会话靠内嵌 WebView 取得（`oab_auto_login`）：默认用系统钥匙串
+ * 所有部门成员拉全。会话靠内嵌 WebView 取得（`oab_auto_login`）：默认用本地库
  * 里的邮箱密码在隐藏窗口自动登录，密码不经过前端、不保存 sid；失败再弹窗口手动登录。
  */
 import { computed, onMounted, ref } from 'vue'

@@ -7,7 +7,7 @@
 //!   一张**完整的 Web 会话 Cookie**（`Coremail.sid` / `uid` / `JSESSIONID` /
 //!   `tgw_l7_route` / `X-BackEndCookie` …），只带 sid 会被判 `FA_SECURITY`。这些 Cookie
 //!   是 HttpOnly，页面 JS 读不到，浏览器之外也拼不出来；
-//! - 会话由**内嵌 WebView** 取得：默认用系统钥匙串里的邮箱密码在隐藏窗口里自动填表
+//! - 会话由**内嵌 WebView** 取得：默认用本地数据库中的邮箱密码在隐藏窗口里自动填表
 //!   （`oab_auto_login`，密码不经过前端、不落盘），失败或需要二次验证时再亮出窗口让
 //!   用户自己登录；Cookie 由 `WebviewWindow::cookies()` 从 WebView 的 Cookie 仓库整体读出；
 //! - 读 Cookie 之后 HTTP 请求放 Rust 侧发：前端直连要进 capability 白名单，而且会把
@@ -960,15 +960,16 @@ fn login_fill_script(uid: &str, password: &str) -> String {
     )
 }
 
-/// 自动登录：用系统钥匙串里的邮箱密码，在**隐藏**窗口里替用户填表登录。
+/// 自动登录：用本地数据库中的邮箱密码，在**隐藏**窗口里替用户填表登录。
 ///
 /// - 成功：隐藏窗口并返回 `ready`，整个流程用户无感；
 /// - 需要二次验证 / 超时：把窗口亮出来交给用户，返回 `pending`；
-/// - 钥匙串里没有密码：返回 `not_logged_in`，前端回退到手动登录窗口。
+/// - 本地数据库中没有密码：返回 `not_logged_in`，前端回退到手动登录窗口。
 ///
-/// 密码只在 Rust 内存里过一遍，不经过前端 IPC、不落盘、不进日志。
+/// Rust 直接读取本地凭据，自动登录命令不向前端返回密码。
 #[tauri::command]
 pub async fn oab_auto_login(
+    credentials: State<'_, crate::db::Db>,
     app: AppHandle,
     state: State<'_, OabState>,
     account_email: Option<String>,
@@ -983,13 +984,8 @@ pub async fn oab_auto_login(
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| !value.is_empty())
         .ok_or_else(OabError::not_logged_in)?;
-    let password = spawn_blocking({
-        let email = email.clone();
-        move || crate::mail::resolve_password(&email, None)
-    })
-    .await
-    .map_err(|e| OabError::new("internal", format!("读取系统钥匙串失败：{e}")))?
-    .map_err(|_| OabError::not_logged_in())?;
+    let password = crate::mail::resolve_password(&credentials, &email, None)
+        .map_err(|_| OabError::not_logged_in())?;
     let window = session_window(&app, &host, false).map_err(|e| OabError::new("internal", e))?;
     let script = login_fill_script(&email, &password);
     let timeout = Duration::from_millis(

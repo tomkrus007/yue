@@ -1,9 +1,8 @@
 /**
  * 邮件（IMAP/SMTP）。
  *
- * 邮箱与云上越秀登录共用同一套账号密码：登录云上越秀时把密码写进系统钥匙串
- * （Rust `keyring`），前端只记账号元信息；后续命令不传 `password`，由 Rust 从
- * 钥匙串取。邮箱本地部分与登录名相同，域名不同（`@yuexiu-finance.com`）。
+ * 邮箱与云上越秀登录共用同一套账号密码：登录云上越秀时由 Rust 把邮箱密码写入本地 SQLite。
+ * 后续邮件命令由 Rust 直接读取凭据。邮箱本地部分与登录名相同，域名不同（`@yuexiu-finance.com`）。
  */
 import { invoke } from '@tauri-apps/api/core'
 
@@ -263,7 +262,7 @@ export function mailFolderRename(
 
 /**
  * 登录云上越秀后把同一密码同步给邮箱。
- * - 同一用户重新登录：只刷新钥匙串密码，沿用用户可能改过的邮箱地址/服务器设置；
+ * - 同一用户重新登录：只刷新本地邮箱凭据，沿用用户可能改过的邮箱地址/服务器设置；
  * - 首次登录或切换账号：按登录名推导邮箱并写入默认账号。
  */
 export async function bindLoginPassword(username: string, password: string): Promise<void> {

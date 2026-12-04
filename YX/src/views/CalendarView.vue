@@ -35,7 +35,7 @@
       <p v-if="error" class="banner error">{{ error }}</p>
       <p v-else-if="notice" class="banner notice">{{ notice }}</p>
       <p v-else-if="!account" class="banner">
-        请先在「邮件 → 设置」里绑定邮箱账号；日历复用同一账号与系统钥匙串密码。
+        请先在「邮件 → 设置」里绑定邮箱账号；日历复用同一账号与本地邮箱凭据。
       </p>
 
       <div class="week-head">

@@ -141,7 +141,7 @@ onMounted(() => void loadCapabilities())
 /** 全部 + 折叠两个分组的未读之和（tabs 内已排除服务号） */
 const chatUnread = computed(() => im.tabs.reduce((sum, t) => sum + t.unread, 0))
 /** 有可用更新时在「更多」按钮上打一个红点，引导用户去设置里安装。 */
-const hasUpdate = computed(() => updates.state === 'available')
+const hasUpdate = computed(() => updates.info !== null)
 
 function onSettings() {
   menuOpen.value = false
@@ -151,6 +151,7 @@ function onSettings() {
 function onCheckUpdates() {
   menuOpen.value = false
   ui.openUpdate()
+  void updates.check()
 }
 
 function onLogs() {
