@@ -1,9 +1,14 @@
 <template>
   <div v-if="open" class="modal-backdrop" @click.self="close">
     <div class="modal rules">
-      <h3>邮件规则</h3>
+      <header class="rules-header">
+        <h3>邮件规则</h3>
+        <button type="button" class="ghost" title="关闭" aria-label="关闭" @click="close">
+          <AppIcon name="close" />
+        </button>
+      </header>
       <p class="hint">
-        只对收件箱新到的邮件生效一次，按列表顺序取第一条命中的规则；自定义文件夹请先在「文件夹」里建好。
+        新到邮件按列表顺序执行第一条命中的规则。已有的收件箱邮件可按单条规则补跑。自定义文件夹请先在「文件夹」里建好。
       </p>
       <p v-if="error" class="banner error">{{ error }}</p>
       <p v-else-if="notice" class="banner notice">{{ notice }}</p>
@@ -22,9 +27,10 @@
             <div class="rule-name">{{ rule.name || '(未命名规则)' }}</div>
             <div class="rule-desc">{{ describe(rule) }}</div>
           </div>
-          <button class="ghost" :disabled="busy" @click="edit(rule)">编辑</button>
-          <button class="ghost danger" :disabled="busy" @click="askRemove(rule)">
-            {{ removing === rule.id ? '确认删除' : '删除' }}
+          <button class="ghost" :disabled="busy || !rule.enabled" @click="replayRule = rule" title="补跑规则" aria-label="补跑规则"><AppIcon name="refresh" /></button>
+          <button class="ghost" :disabled="busy" @click="edit(rule)" title="编辑" aria-label="编辑"><AppIcon name="edit" /></button>
+          <button class="ghost danger" :disabled="busy" @click="askRemove(rule)" :title="removing === rule.id ? '确认删除' : '删除'" :aria-label="removing === rule.id ? '确认删除' : '删除'">
+            <AppIcon name="trash" /><template v-if="removing === rule.id"> 确认删除</template>
           </button>
         </li>
       </ul>
@@ -62,13 +68,10 @@
             class="ghost"
             :disabled="busy || form.conditions.length <= 1"
             title="删除条件"
-            @click="form.conditions.splice(index, 1)"
-          >
-            ✕
-          </button>
+            @click="form.conditions.splice(index, 1)" aria-label="删除条件"><AppIcon name="close" /></button>
         </div>
         <button type="button" class="ghost add-cond" :disabled="busy" @click="addCondition">
-          + 添加条件
+          <AppIcon name="plus" /> 添加条件
         </button>
 
         <label>
@@ -97,14 +100,23 @@
 
         <div class="actions">
           <button v-if="form.id" type="button" class="ghost" :disabled="busy" @click="resetForm">
-            取消编辑
+            <AppIcon name="close" /> 取消编辑
           </button>
           <button type="submit" class="primary" :disabled="busy">
-            {{ busy ? '保存中…' : '保存规则' }}
+            <AppIcon name="save" /> {{ busy && !replaying ? '保存中…' : '保存规则' }}
           </button>
         </div>
       </form>
     </div>
+    <ConfirmDialog
+      :open="!!replayRule"
+      title="补跑邮件规则"
+      :message="replayMessage"
+      ok-text="补跑"
+      :danger="replayRule?.action === 'delete'"
+      @close="replayRule = null"
+      @confirm="replay"
+    />
   </div>
 </template>
 
@@ -113,24 +125,28 @@
  * 邮件到达规则。
  *
  * 规则存在本地 `mail.db`，由 Rust 在收件箱增量同步到新邮件时执行；界面只负责
- * 增删改查。动作里的「移动到文件夹」用 IMAP 原始名（含 modified UTF-7），
+ * 管理规则和发起补跑。动作里的「移动到文件夹」用 IMAP 原始名（含 modified UTF-7），
  * 展示用 `folder.display`。
  */
 import { computed, reactive, ref, watch } from 'vue'
+import ConfirmDialog from './ConfirmDialog.vue'
 import {
   mailRuleDelete,
+  mailRuleReplay,
   mailRuleSave,
   mailRules,
+  type MailAccount,
   type MailFolder,
   type MailRule,
 } from '../services/mail'
 
 const props = defineProps<{
   open: boolean
-  accountId: string
+  account: MailAccount | null
   folders: MailFolder[]
 }>()
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: []; replayed: [] }>()
+const accountId = computed(() => props.account?.email ?? '')
 
 interface ConditionForm {
   field: string
@@ -153,6 +169,14 @@ const rules = ref<MailRule[]>([])
 const error = ref('')
 const notice = ref('')
 const busy = ref(false)
+const replaying = ref(false)
+const replayRule = ref<MailRule | null>(null)
+const replayMessage = computed(() => {
+  const rule = replayRule.value
+  if (!rule) return ''
+  const warning = rule.action === 'delete' ? '。删除后不可恢复。' : '。'
+  return `扫描当前收件箱，补跑规则「${rule.name}」。${describe(rule)}${warning}`
+})
 const removing = ref('')
 let removeTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -208,6 +232,7 @@ function clearTips() {
 }
 
 function close() {
+  if (replaying.value) return
   emit('close')
 }
 
@@ -217,11 +242,33 @@ function resetForm() {
 }
 
 async function load() {
-  if (!props.accountId) return
+  if (!accountId.value) return
   try {
-    rules.value = await mailRules(props.accountId)
+    rules.value = await mailRules(accountId.value)
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)
+  }
+}
+
+async function replay() {
+  const rule = replayRule.value
+  const account = props.account
+  replayRule.value = null
+  if (!rule || !account || busy.value || replaying.value) return
+  clearTips()
+  busy.value = true
+  replaying.value = true
+  notice.value = '正在扫描收件箱…'
+  try {
+    const result = await mailRuleReplay(account, rule.id)
+    notice.value = `补跑完成，已处理 ${result.filed} 封邮件`
+    if (result.failed) notice.value += `，${result.failed} 封处理失败`
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    replaying.value = false
+    busy.value = false
+    emit('replayed')
   }
 }
 
@@ -268,7 +315,7 @@ async function save() {
   }
   busy.value = true
   try {
-    await mailRuleSave(props.accountId, {
+    await mailRuleSave(accountId.value, {
       id: form.id || undefined,
       name: form.name.trim(),
       enabled: form.enabled,
@@ -295,7 +342,7 @@ async function toggle(rule: MailRule) {
   busy.value = true
   clearTips()
   try {
-    await mailRuleSave(props.accountId, {
+    await mailRuleSave(accountId.value, {
       id: rule.id,
       name: rule.name,
       enabled: !rule.enabled,
@@ -336,7 +383,7 @@ async function removeRule(rule: MailRule) {
   busy.value = true
   clearTips()
   try {
-    await mailRuleDelete(props.accountId, rule.id)
+    await mailRuleDelete(accountId.value, rule.id)
     if (form.id === rule.id) Object.assign(form, blank())
     await load()
     notice.value = '规则已删除'
@@ -360,6 +407,7 @@ watch(
 </script>
 
 <style scoped>
+.rules-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .modal-backdrop {
   position: fixed; inset: 0; z-index: 85; background: var(--overlay);
   display: flex; align-items: center; justify-content: center;

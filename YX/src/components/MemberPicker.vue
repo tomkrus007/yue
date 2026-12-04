@@ -3,7 +3,7 @@
     <section class="picker" role="dialog" aria-modal="true" :aria-label="title">
       <header>
         <h3>{{ title }}</h3>
-        <button class="secondary small" :disabled="busy" @click="close">关闭</button>
+        <button class="secondary small" :disabled="busy" @click="close" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
       </header>
 
       <input

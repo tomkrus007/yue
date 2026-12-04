@@ -773,6 +773,7 @@ pub async fn mail_sync(
     let password = resolve_password(&account.email, password)?;
     let limit = limit.clamp(1, 500);
     spawn_blocking(move || {
+        let _sync = db.lock_sync()?;
         let mut session = pool.session(&account, &password)?;
         let selected = session
             .select(&mailbox)
@@ -877,7 +878,7 @@ pub async fn mail_sync(
             let mut kept = Vec::with_capacity(items.len());
             for mut item in items {
                 let headers = headers_by_uid.remove(&item.uid).unwrap_or_default();
-                match apply_rule(&mut session, &rules, &headers, item.uid, &mut targets) {
+                match apply_rule(&mut session, &rules, &headers, item.uid, &mut targets, None) {
                     Ok(RuleOutcome::Kept) => kept.push(item),
                     Ok(RuleOutcome::MarkedRead) => {
                         // 本来就已读时规则什么也没改，不该算进「已处理」的提示。
@@ -947,19 +948,13 @@ pub async fn mail_sync(
         }
 
         db.upsert_summaries(&account.email, &mailbox, uidvalidity, &items)?;
-        let max_uid = items
-            .iter()
-            .map(|item| item.uid)
-            .max()
-            .unwrap_or(max_fetched)
-            .max(max_fetched)
-            .max(last_uid);
+        // 会话回填只修复本地缓存，只有新邮件扫描能推进同步游标。
         // 有没处理完的新邮件（规则失败或超出本批上限）时把游标退到它前面，
         // 下一轮同步会重新拉到它并补跑规则；已搬走的邮件不在收件箱里，重拉不会重复处理。
         // 有积压时不为失败重试退游标：优先保证新邮件能继续进来，否则一条永远失败的
         // 规则会把同步卡在同一批上、后面的邮件再也拉不到。
         let retry = if truncated { None } else { retry_from };
-        let max_uid = next_cursor(max_uid, earliest_pending(pending_from, retry));
+        let max_uid = next_cursor(max_fetched, earliest_pending(pending_from, retry));
         db.set_sync_state(&account.email, &mailbox, uidvalidity, max_uid)?;
         let total = db.total(&account.email, &mailbox)?;
         Ok(SyncResult {
@@ -971,6 +966,84 @@ pub async fn mail_sync(
     })
     .await
     .map_err(|e| format!("同步邮件失败：{e}"))?
+}
+
+#[derive(Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleReplayResult {
+    pub filed: u32,
+    pub failed: u32,
+}
+
+/// 对当前收件箱补跑一条规则，沿用原有规则优先级和邮件同步游标。
+#[tauri::command]
+pub async fn mail_rule_replay(
+    db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
+    account: MailAccount,
+    rule_id: String,
+) -> Result<RuleReplayResult, String> {
+    const INBOX: &str = "INBOX";
+    let db = db.inner().clone();
+    let pool = pool.inner().clone();
+    let password = resolve_password(&account.email, None)?;
+    spawn_blocking(move || {
+        let _sync = db.lock_sync()?;
+        let rules = db.rules(&account.email)?;
+        if !rules.iter().any(|rule| rule.id == rule_id && rule.enabled) {
+            return Err("这条规则已停用或删除".into());
+        }
+        let mut session = pool.session(&account, &password)?;
+        let selected = session
+            .select(INBOX)
+            .map_err(|e| format!("打开收件箱失败：{e}"))?;
+        let uidvalidity = selected.uid_validity.unwrap_or(0);
+        let cache_valid = db
+            .sync_state(&account.email, INBOX)?
+            .is_some_and(|(cached, _)| cached == uidvalidity);
+        let mut uids: Vec<u32> = session
+            .uid_search("ALL")
+            .map_err(|e| format!("查询收件箱失败：{e}"))?
+            .into_iter()
+            .collect();
+        uids.sort_unstable();
+        let mut result = RuleReplayResult::default();
+        let mut targets = RuleTargets::default();
+        for batch in uids.chunks(100) {
+            let spec = batch.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+            let fetched = session
+                .uid_fetch(spec, "(UID FLAGS BODY.PEEK[HEADER])")
+                .map_err(|e| format!("读取邮件失败：{e}"))?;
+            for message in fetched.iter() {
+                let (Some(uid), Some(raw)) = (message.uid, message.header()) else {
+                    result.failed += 1;
+                    continue;
+                };
+                let headers = rule_headers(raw);
+                match apply_rule(&mut session, &rules, &headers, uid, &mut targets, Some(&rule_id)) {
+                    Ok(RuleOutcome::Removed) => {
+                        if cache_valid {
+                            db.remove_messages(&account.email, INBOX, &[uid])?;
+                        }
+                        result.filed += 1;
+                    }
+                    Ok(RuleOutcome::MarkedRead) => {
+                        if cache_valid {
+                            db.mark_seen(&account.email, INBOX, uid, true)?;
+                        }
+                        if !message.flags().contains(&imap::types::Flag::Seen) {
+                            result.filed += 1;
+                        }
+                    }
+                    Ok(RuleOutcome::Kept) => {}
+                    Err(_) => result.failed += 1,
+                }
+            }
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|e| format!("补跑邮件规则失败：{e}"))?
 }
 
 /// 打开邮件时把服务端旗标置为已读（本地缓存同步更新）。
@@ -1147,6 +1220,12 @@ fn rule_headers(raw: &[u8]) -> MailHeaders {
     };
     MailHeaders {
         from: address_text(parsed.from()),
+        from_address: parsed
+            .from()
+            .and_then(|list| list.first())
+            .and_then(|sender| sender.address())
+            .unwrap_or_default()
+            .to_string(),
         to: address_text(parsed.to()),
         cc: address_text(parsed.cc()),
         subject: ok_or_empty(parsed.subject()),
@@ -1160,10 +1239,14 @@ fn apply_rule(
     headers: &MailHeaders,
     uid: u32,
     targets: &mut RuleTargets,
+    only_rule_id: Option<&str>,
 ) -> Result<RuleOutcome, String> {
     let Some(hit) = mail_rules::first_hit(rules, headers) else {
         return Ok(RuleOutcome::Kept);
     };
+    if only_rule_id.is_some_and(|id| id != hit.rule.id) {
+        return Ok(RuleOutcome::Kept);
+    }
     // 先打 \Seen 再搬：MOVE / COPY 都会带上旗标，目标文件夹里直接就是已读。
     if hit.rule.mark_read && hit.action != RuleAction::MarkRead {
         session
@@ -1184,10 +1267,7 @@ fn apply_rule(
                 move_remote(session, uid, &trash)?;
                 Ok(RuleOutcome::Removed)
             }
-            None => {
-                delete_remote(session, uid)?;
-                Ok(RuleOutcome::Removed)
-            }
+            None => Err("找不到已删除文件夹".into()),
         },
         RuleAction::Junk => {
             if let Some(junk) = targets.junk(session) {
@@ -2462,6 +2542,32 @@ mod tests {
             tz_minute: 0,
         };
         assert_eq!(format_date(&date), "2026-11-30T16:05:09+08:00");
+    }
+
+    #[test]
+    fn exact_sender_rule_matches_mailbox_with_or_without_display_name() {
+        let rule = mail_rules::MailRule {
+            id: "its".into(),
+            name: "运维告警".into(),
+            enabled: true,
+            match_mode: "all".into(),
+            conditions: vec![mail_rules::MailRuleCondition {
+                field: "from".into(),
+                op: "equals".into(),
+                value: "alerts@example.com".into(),
+            }],
+            action: "trash".into(),
+            target: String::new(),
+            mark_read: false,
+        };
+        for from in ["alerts@example.com", "IT Service <ALERTS@example.com>"] {
+            let raw = format!("From: {from}\r\nSubject: Alert\r\n\r\n");
+            let hit = mail_rules::first_hit(std::slice::from_ref(&rule), &rule_headers(raw.as_bytes()))
+                .map(|hit| hit.action);
+            assert_eq!(hit, Some(RuleAction::Trash), "{from}");
+        }
+        let raw = b"From: \"alerts@example.com\" <other@example.com>\r\nSubject: Alert\r\n\r\n";
+        assert!(mail_rules::first_hit(&[rule], &rule_headers(raw)).is_none());
     }
 
     #[test]

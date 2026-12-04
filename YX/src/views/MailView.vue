@@ -11,7 +11,7 @@
     <aside class="folder-panel">
       <div class="panel-header" data-tauri-drag-region="deep">
         <h3>邮件</h3>
-        <button class="icon-btn" title="写信" :disabled="!folders.length" @click="openCompose">✎</button>
+        <button class="icon-btn" title="写信" :disabled="!folders.length" @click="openCompose" aria-label="写信"><AppIcon name="edit" /></button>
       </div>
       <ul class="folder-list">
         <li
@@ -38,7 +38,7 @@
           <li v-for="draft in drafts" :key="draft.id" @click="openDraft(draft)">
             <span class="draft-subject">{{ draft.subject || '(无主题)' }}</span>
             <span v-if="draft.serverUid" class="draft-cloud" title="已保存到服务器草稿箱">☁</span>
-            <button class="draft-remove" title="删除草稿" @click.stop="removeDraft(draft.id)">✕</button>
+            <button class="draft-remove" title="删除草稿" @click.stop="removeDraft(draft.id)" aria-label="删除草稿"><AppIcon name="close" /></button>
           </li>
         </ul>
       </div>
@@ -57,15 +57,15 @@
             <span class="draft-subject" :class="{ failed: item.error }">
               {{ item.subject || '(无主题)' }}
             </span>
-            <button class="draft-remove" title="移出待发送" @click.stop="removeOutbox(item.id)">✕</button>
+            <button class="draft-remove" title="移出待发送" @click.stop="removeOutbox(item.id)" aria-label="移出待发送"><AppIcon name="close" /></button>
           </li>
         </ul>
       </div>
       <div class="folder-footer">
         <span class="account" :title="account?.email">{{ account?.email || '未配置账号' }}</span>
-        <button class="link" title="管理自定义文件夹" @click="folderDialog.open = true">文件夹</button>
-        <button class="link" title="新邮件自动分类规则" @click="rulesDialog.open = true">规则</button>
-        <button class="link" @click="openSetup()">设置</button>
+        <button class="link" title="管理自定义文件夹" @click="folderDialog.open = true" aria-label="文件夹"><AppIcon name="folder" /></button>
+        <button class="link" title="新邮件自动分类规则" @click="rulesDialog.open = true" aria-label="规则"><AppIcon name="rules" /></button>
+        <button class="link" @click="openSetup()" title="设置" aria-label="设置"><AppIcon name="settings" /></button>
       </div>
     </aside>
 
@@ -80,6 +80,15 @@
       <header class="mail-header" data-tauri-drag-region="deep">
         <h4>{{ currentFolderLabel }}</h4>
         <span class="count">{{ total }} 封</span>
+        <button
+          v-if="loadedKeys.length"
+          class="ghost"
+          :title="allLoadedSelected ? '取消全选' : '全选已加载邮件'"
+          :aria-label="allLoadedSelected ? '取消全选' : '全选已加载邮件'"
+          :aria-pressed="allLoadedSelected"
+          :disabled="operating"
+          @click="toggleLoadedSelection"
+        ><AppIcon :name="allLoadedSelected ? 'checked' : 'select'" /></button>
         <template v-if="selectedCount">
           <span class="spacer"></span>
           <span class="count">已选 {{ selectedCount }} 封</span>
@@ -88,12 +97,9 @@
             class="ghost"
             :disabled="operating"
             title="保存到本机并从服务端删除"
-            @click="archiveSelected"
-          >
-            归档
-          </button>
-          <button class="ghost danger" :disabled="operating" @click="askDeleteSelected">删除</button>
-          <button class="ghost" @click="clearSelection">取消</button>
+            @click="archiveSelected" aria-label="归档"><AppIcon name="archive" /></button>
+          <button class="ghost danger" :disabled="operating" @click="askDeleteSelected" title="删除" aria-label="删除"><AppIcon name="trash" /></button>
+          <button class="ghost" @click="clearSelection" title="取消" aria-label="取消"><AppIcon name="close" /></button>
         </template>
         <template v-else>
           <span class="spacer"></span>
@@ -102,19 +108,13 @@
             class="ghost"
             title="把这个文件夹里的邮件全部标为已读"
             :disabled="operating || loading"
-            @click="markAllSeen"
-          >
-            全部已读
-          </button>
+            @click="markAllSeen" aria-label="全部已读"><AppIcon name="check" /></button>
           <button
             v-if="isTrashView"
             class="ghost danger"
             :disabled="operating || !total"
-            @click="askClearTrash"
-          >
-            清空垃圾箱
-          </button>
-          <button class="ghost" :disabled="loading || !mailbox" @click="reload">刷新</button>
+            @click="askClearTrash" title="清空垃圾箱" aria-label="清空垃圾箱"><AppIcon name="trash" /></button>
+          <button class="ghost" :disabled="loading || !mailbox" @click="reload" title="刷新" aria-label="刷新"><AppIcon name="refresh" /></button>
         </template>
       </header>
 
@@ -122,7 +122,7 @@
       <p v-else-if="offline" class="banner offline">离线：显示本地缓存，恢复网络后自动刷新</p>
       <p v-else-if="notice" class="banner notice">{{ notice }}</p>
 
-      <div class="list-wrap">
+      <div ref="listWrap" class="list-wrap" @scroll.passive="maybeLoadMore">
         <div v-if="isDraftsView && drafts.length" class="local-drafts">
           <div class="local-drafts-head">
             <span>本地草稿</span>
@@ -132,7 +132,7 @@
             <li v-for="draft in drafts" :key="draft.id" @click="openDraft(draft)">
               <span class="draft-subject">{{ draft.subject || '(无主题)' }}</span>
               <span v-if="draft.serverUid" class="draft-cloud" title="已保存到服务器草稿箱">☁</span>
-              <button class="draft-remove" title="删除草稿" @click.stop="removeDraft(draft.id)">✕</button>
+              <button class="draft-remove" title="删除草稿" @click.stop="removeDraft(draft.id)" aria-label="删除草稿"><AppIcon name="close" /></button>
             </li>
           </ul>
         </div>
@@ -198,12 +198,12 @@
         </p>
         <p v-if="loading" class="empty">加载中…</p>
         <button
-          v-if="messages.length < total"
+          v-if="pageFailed && messages.length < total"
           class="more"
           :disabled="loading"
           @click="loadMore"
         >
-          加载更多
+          重试加载
         </button>
       </div>
     </section>
@@ -220,7 +220,7 @@
         <h4>{{ selected ? selected.subject || '(无主题)' : '邮件详情' }}</h4>
         <template v-if="selected">
           <span class="spacer"></span>
-          <button class="ghost" title="关闭详情" @click="selected = null">关闭</button>
+          <button class="ghost" title="关闭详情" @click="selected = null" aria-label="关闭详情"><AppIcon name="close" /></button>
         </template>
       </header>
 
@@ -235,9 +235,9 @@
             />
             <span class="muted">{{ selected.date ? friendlyDate(selected.date) : '' }}</span>
             <span class="spacer"></span>
-            <button class="ghost" @click="forwardOf(selected)">转发</button>
-            <button class="ghost" @click="replyAllTo(selected)">回复所有</button>
-            <button class="ghost" @click="replyTo(selected)">回复</button>
+            <button class="ghost" @click="forwardOf(selected)" title="转发" aria-label="转发"><AppIcon name="forward" /></button>
+            <button class="ghost" @click="replyAllTo(selected)" title="回复所有" aria-label="回复所有"><AppIcon name="replyAll" /></button>
+            <button class="ghost" @click="replyTo(selected)" title="回复" aria-label="回复"><AppIcon name="reply" /></button>
           </div>
           <div v-if="selected.to" class="meta-row">
             <span class="meta-label">收件人</span>
@@ -250,29 +250,22 @@
         </div>
         <div class="reader-actions">
           <template v-if="!readingArchive">
-            <button class="ghost" :disabled="operating" @click="toggleSelectedSeen">
-              {{ selectedSeen ? '标记未读' : '标记已读' }}
-            </button>
+            <button class="ghost" :disabled="operating" @click="toggleSelectedSeen" :title="selectedSeen ? '标记未读' : '标记已读'" :aria-label="selectedSeen ? '标记未读' : '标记已读'"><AppIcon name="mail" /></button>
             <select v-model="moveTarget" class="move-select" :disabled="operating">
               <option value="" disabled>移动到…</option>
               <option v-for="folder in moveTargets" :key="folder.name" :value="folder.name">
                 {{ folder.display }}
               </option>
             </select>
-            <button class="ghost" :disabled="operating || !moveTarget" @click="moveSelected">移动</button>
+            <button class="ghost" :disabled="operating || !moveTarget" @click="moveSelected" title="移动" aria-label="移动"><AppIcon name="move" /></button>
             <button
               v-if="canArchiveSelected"
               class="ghost"
               title="保存到本机并从服务端删除"
               :disabled="operating"
-              @click="archiveCurrent"
-            >
-              归档到本地
-            </button>
+              @click="archiveCurrent" aria-label="归档到本地"><AppIcon name="archive" /></button>
           </template>
-          <button class="ghost danger" :disabled="operating" @click="deleteSelected">
-            {{ deleteArmed ? '确认删除' : readingArchive ? '删除归档' : '删除' }}
-          </button>
+          <button class="ghost danger" :disabled="operating" @click="deleteSelected" :title="deleteArmed ? '确认删除' : readingArchive ? '删除归档' : '删除'" :aria-label="deleteArmed ? '确认删除' : readingArchive ? '删除归档' : '删除'"><AppIcon name="trash" /><template v-if="deleteArmed"> 确认删除</template></button>
         </div>
         <div v-if="selected.calendar" class="mail-calendar-note" :class="{ error: selected.calendar.action === 'error' }">
           {{ selected.calendar.detail }}
@@ -285,6 +278,7 @@
             :title="`${attachment.mime} · ${formatSize(attachment.size)}`"
             @click="saveAttachment(attachment)"
           >
+            <AppIcon name="paperclip" />
             <span class="attach-name">{{ attachment.name }}</span>
             <span class="attach-size">{{ formatSize(attachment.size) }}</span>
           </button>
@@ -340,9 +334,9 @@
           </div>
         </details>
         <div class="actions">
-          <button type="button" class="ghost" @click="setup.open = false">取消</button>
+          <button type="button" class="ghost" @click="setup.open = false" title="取消" aria-label="取消"><AppIcon name="close" /></button>
           <button type="submit" class="primary" :disabled="busy">
-            {{ busy ? '连接中…' : '连接' }}
+            <AppIcon name="link" /> {{ busy ? '连接中…' : '连接' }}
           </button>
         </div>
       </form>
@@ -370,9 +364,10 @@
 
     <MailRulesDialog
       :open="rulesDialog.open"
-      :account-id="account?.email || ''"
+      :account="account"
       :folders="folders"
       @close="rulesDialog.open = false"
+      @replayed="onRulesReplayed"
     />
   </div>
 </template>
@@ -527,7 +522,9 @@ const setup = reactive({
   signature: signature.value,
 })
 
-const PAGE_SIZE = 30
+const PAGE_SIZE = 50
+const listWrap = ref<HTMLElement | null>(null)
+const pageFailed = ref(false)
 
 const currentFolderLabel = computed(() => {
   if (isArchiveView.value) return '本地归档'
@@ -672,6 +669,15 @@ const displayConversations = computed<MailThread[]>(() => {
 })
 
 const selectedCount = computed(() => selection.value.size)
+const loadedKeys = computed(() => isDraftsView.value ? [] : messages.value.map(itemKeyOf))
+const allLoadedSelected = computed(() =>
+  loadedKeys.value.length > 0 && loadedKeys.value.every((key) => selection.value.has(key)),
+)
+
+function toggleLoadedSelection() {
+  if (allLoadedSelected.value) clearSelection()
+  else selection.value = new Set(loadedKeys.value)
+}
 
 /** 当前文件夹里能多选的邮件；跨文件夹补进来的会话成员不参与，避免误删别的文件夹。 */
 function selectableItems(group: MailThread): MailSummary[] {
@@ -1006,6 +1012,9 @@ async function openFolder(name: string) {
   threadRequest += 1
   // 让还在飞的同步结果作废，避免旧文件夹的邮件覆盖新列表。
   refreshSeq += 1
+  loading.value = false
+  pageFailed.value = false
+  if (listWrap.value) listWrap.value.scrollTop = 0
   clearTips()
   await loadCachedFirst()
   void refresh()
@@ -1053,17 +1062,9 @@ async function refresh(options: { silent?: boolean } = {}) {
       ruleNotice = `已按规则处理 ${result.filed} 封新邮件`
       notice.value = ruleNotice
     }
-    const page = await mailCachedPage(current.email, mailboxName, 0, PAGE_SIZE)
+    await replaceCachedPage(current, mailboxName, seq, result.total)
     if (seq !== refreshSeq || mailbox.value !== mailboxName) return
-    messages.value = page.items.map((item) => ({ ...item, mailbox: mailboxName }))
-    total.value = page.total
     offline.value = false
-    // 同步后删除掉的邮件不能再留在多选里，否则下次批量删除会对着已经不存在的 UID 报错。
-    if (selection.value.size) {
-      const alive = new Set(messages.value.map(itemKeyOf))
-      selection.value = new Set([...selection.value].filter((key) => alive.has(key)))
-    }
-    void loadRelatedThreads()
     await refreshUnread()
     void refreshDrafts()
     void refreshOutbox()
@@ -1081,32 +1082,76 @@ async function refresh(options: { silent?: boolean } = {}) {
   }
 }
 
-async function loadMore() {
-  if (!account.value || !mailbox.value) return
-  if (isArchiveView.value) {
-    await loadArchive(messages.value.length, false)
-    return
+async function replaceCachedPage(current: MailAccount, mailboxName: string, seq: number, remoteTotal = total.value) {
+  const count = Math.max(PAGE_SIZE, messages.value.length)
+  const page = await mailCachedPage(current.email, mailboxName, 0, count)
+  if (seq !== refreshSeq || mailbox.value !== mailboxName || account.value?.email !== current.email) return
+  messages.value = page.items.map((item) => ({ ...item, mailbox: mailboxName }))
+  total.value = Math.max(remoteTotal, page.items.length)
+  if (selection.value.size) {
+    const alive = new Set(messages.value.map(itemKeyOf))
+    selection.value = new Set([...selection.value].filter((key) => alive.has(key)))
   }
+  void loadRelatedThreads()
+}
+
+async function onRulesReplayed() {
   const current = account.value
   const mailboxName = mailbox.value
+  if (current && mailboxName.toUpperCase() === 'INBOX') {
+    try {
+      await replaceCachedPage(current, mailboxName, refreshSeq)
+    } catch (e) {
+      error.value = messageOf(e)
+    }
+  }
+  await refreshUnread()
+}
+
+function maybeLoadMore() {
+  const list = listWrap.value
+  if (!list || pageFailed.value || !messages.value.length) return
+  if (list.scrollHeight - list.scrollTop - list.clientHeight <= 160) void loadMore()
+}
+
+watch([loading, operating, total, () => messages.value.length], maybeLoadMore, { flush: 'post' })
+
+async function loadMore() {
+  if (!account.value || !mailbox.value || loading.value || operating.value || messages.value.length >= total.value) return
+  const current = account.value
+  const mailboxName = mailbox.value
+  const offset = messages.value.length
+  pageFailed.value = false
+  if (isArchiveView.value) {
+    await loadArchive(offset, false)
+    return
+  }
+  const seq = refreshSeq
+  const isCurrent = () => seq === refreshSeq && mailbox.value === mailboxName && account.value?.email === current.email
   loading.value = true
   clearTips()
   try {
-    const page = await mailList(current, mailboxName, messages.value.length, PAGE_SIZE)
-    if (mailbox.value !== mailboxName) return
-    total.value = page.total
-    mergePage(page.items)
-    offline.value = false
+    try {
+      const page = await mailList(current, mailboxName, offset, PAGE_SIZE)
+      if (!isCurrent()) return
+      total.value = page.total
+      mergePage(page.items)
+      offline.value = false
+    } catch {
+      if (!isCurrent()) return
+      const page = await mailCachedPage(current.email, mailboxName, offset, PAGE_SIZE)
+      if (!isCurrent()) return
+      mergePage(page.items)
+      offline.value = true
+    }
+    if (messages.value.length === offset && offset < total.value) pageFailed.value = true
     void loadRelatedThreads()
   } catch (e) {
-    if (mailbox.value !== mailboxName) return
-    const page = await mailCachedPage(current.email, mailboxName, messages.value.length, PAGE_SIZE)
-    if (mailbox.value !== mailboxName) return
-    mergePage(page.items)
-    offline.value = true
-    if (!page.items.length) error.value = messageOf(e)
+    if (!isCurrent()) return
+    pageFailed.value = true
+    error.value = messageOf(e)
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
@@ -1125,6 +1170,7 @@ function mergePage(items: MailSummary[]) {
 }
 
 function reload() {
+  pageFailed.value = false
   void refresh()
 }
 
@@ -1142,12 +1188,15 @@ async function refreshArchiveBadge() {
 /** 读一页本地归档（`offset = 0` 时重置列表）。 */
 async function loadArchive(offset: number, reset: boolean) {
   if (!account.value) return
+  const email = account.value.email
+  const seq = ++refreshSeq
+  const isCurrent = () => seq === refreshSeq && isArchiveView.value && account.value?.email === email
   loading.value = true
   clearTips()
   try {
-    const page = await mailArchivePage(account.value.email, offset, PAGE_SIZE)
+    const page = await mailArchivePage(email, offset, PAGE_SIZE)
     // 读库期间已经切到别的文件夹：归档结果不能落到普通文件夹的列表里。
-    if (!isArchiveView.value) return
+    if (!isCurrent()) return
     if (reset) {
       messages.value = []
       selection.value = new Set()
@@ -1155,11 +1204,14 @@ async function loadArchive(offset: number, reset: boolean) {
     total.value = page.total
     archiveBadge.value = page.total
     mergePage(page.items)
+    pageFailed.value = !page.items.length && offset < total.value
     offline.value = false
   } catch (e) {
+    if (!isCurrent()) return
+    pageFailed.value = true
     error.value = messageOf(e)
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
@@ -1985,11 +2037,12 @@ onUnmounted(() => {
 .reader-empty { margin: auto; }
 .mail-header {
   height: var(--titlebar-height); flex-shrink: 0;
-  display: flex; align-items: center; gap: 10px;
-  padding: 0 16px; border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; gap: 6px;
+  padding: 0 12px; border-bottom: 1px solid var(--border);
 }
+.mail-header .ghost { padding-inline: 6px; }
 .mail-header h4 { font-size: 14px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.count { font-size: 12px; color: var(--text-muted); }
+.count { white-space: nowrap; font-size: 12px; color: var(--text-muted); }
 .spacer { flex: 1; }
 .banner { margin: 0; padding: 8px 16px; font-size: 12px; }
 .banner.error { background: var(--danger-soft); color: var(--danger); }

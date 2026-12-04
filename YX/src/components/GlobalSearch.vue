@@ -15,7 +15,7 @@
             aria-label="搜索"
           />
           <span v-if="loading" class="gs-loading">搜索中…</span>
-          <button type="button" class="gs-esc" aria-label="关闭搜索" @click="close">Esc</button>
+          <button type="button" class="gs-esc" aria-label="关闭搜索" @click="close" title="关闭"><AppIcon name="close" /></button>
         </div>
 
         <div class="gs-body">

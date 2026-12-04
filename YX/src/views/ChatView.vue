@@ -208,33 +208,6 @@
             <h3>{{ im.currentSession.name }}</h3>
             <span class="muted">{{ im.sessionTypeLabel(im.currentSession.type) }}</span>
           </div>
-          <div class="head-actions">
-            <button
-              v-if="im.currentSession.type === 2"
-              class="small secondary"
-              @click="groupSettingsOpen = true"
-            >
-              群设置
-            </button>
-            <button v-if="im.currentSession.type === 1" class="small secondary" @click="groupChatOpen = true">群聊</button>
-            <button class="small secondary" @click="historyOpen = true">历史</button>
-            <button
-              v-if="[1, 2, 4, 8].includes(im.currentSession.type)"
-              class="small secondary"
-              :disabled="meetingBusy || !im.authed"
-              @click="startVideoMeeting"
-            >
-              {{ meetingBusy ? '会议启动中…' : '视频会议' }}
-            </button>
-            <button v-if="prefs.mentionCenter && [2, 4, 8].includes(im.currentSession.type)" class="small secondary" :disabled="locating" @click="mentionsOpen = true">待处理@（{{ currentPendingMentions.length }}）</button>
-            <button
-              v-if="drawerAllowed"
-              class="small secondary"
-              @click="drawerOpen = !drawerOpen"
-            >
-              {{ drawerOpen ? '收起任务与文档' : '任务与文档' }}
-            </button>
-          </div>
         </header>
 
         <div v-if="prefs.mentionCenter && activeMention" class="active-mention-bar">
@@ -242,7 +215,7 @@
           <button class="secondary small" :disabled="locating || !mentions.pending.length" @click="nextMention(-1)">上一条</button><button class="secondary small" :disabled="locating || !mentions.pending.length" @click="nextMention(1)">下一条</button>
           <button class="secondary small" :disabled="locating" @click="locateMention(activeMention, true)">回复</button>
           <button v-if="activeMention.status === 'pending'" class="secondary small" @click="mentions.handle(activeMention.id)">标记已处理</button><button v-else class="secondary small" @click="mentions.reopen(activeMention.id)">重新待处理</button>
-          <button class="secondary small" @click="activeMentionId = ''">关闭</button>
+          <button class="secondary small" @click="activeMentionId = ''" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
         </div>
         <div v-if="locating" class="lookup-progress">正在定位，已检查 {{ im.lookupProgress.scanned }} 条历史消息 <button class="secondary small" @click="cancelLocate">停止</button></div>
         <p v-if="actionError" class="chat-action-error" role="status">{{ actionError }}</p>
@@ -347,7 +320,7 @@
                 <img v-if="item.preview" :src="item.preview" :alt="item.file.name" />
                 <span v-else class="pending-file-icon">📄</span>
                 <span class="pending-name">{{ item.file.name }}</span>
-                <button class="remove-attachment" :disabled="submitting" :aria-label="`删除待发送附件：${item.file.name}`" @click="removeAttachment(composerKey, item.id)">×</button>
+                <button class="remove-attachment" :disabled="submitting" :aria-label="`删除待发送附件：${item.file.name}`" @click="removeAttachment(composerKey, item.id)" title="移除"><AppIcon name="close" /></button>
               </div>
             </div>
             <div v-if="composerBlocked" class="composer-blocked" role="status">
@@ -376,18 +349,34 @@
           <div class="composer-actions">
             <div class="composer-tools">
               <div class="emoji-picker" @keydown.esc="emojiOpen = false">
-                <button class="composer-tool" title="表情" aria-label="选择表情" :aria-expanded="emojiOpen" :disabled="submitting || composerBlocked" @mousedown.prevent @click="emojiOpen = !emojiOpen">☺</button>
+                <button class="composer-tool" title="表情" aria-label="选择表情" :aria-expanded="emojiOpen" :disabled="submitting || composerBlocked" @mousedown.prevent @click="emojiOpen = !emojiOpen"><AppIcon name="smile" /></button>
                 <template v-if="emojiOpen">
                   <div class="emoji-dismiss" @click="emojiOpen = false"></div>
                   <div class="emoji-panel" role="dialog" aria-label="选择表情">
-                    <div class="emoji-heading">表情 <button aria-label="关闭表情" @click="emojiOpen = false">×</button></div>
+                    <div class="emoji-heading">表情 <button aria-label="关闭表情" @click="emojiOpen = false" title="移除"><AppIcon name="close" /></button></div>
                     <div class="composer-emojis">
                       <button v-for="face in OFFICIAL_FACES" :key="face.name" :title="face.name" :aria-label="face.name" @mousedown.prevent @click="insertEmoji(face.text)"><img :src="face.url" :alt="face.text" width="26" height="26" /></button>
                     </div>
                   </div>
                 </template>
               </div>
-              <button class="composer-tool" title="添加图片 / 文件" aria-label="添加图片或文件" :disabled="submitting || im.sending || !im.authed || composerBlocked" @click="fileInput?.click()">＋</button>
+              <button class="composer-tool" title="添加图片 / 文件" aria-label="添加图片或文件" :disabled="submitting || im.sending || !im.authed || composerBlocked" @click="fileInput?.click()"><AppIcon name="paperclip" /></button>
+              <button
+                v-if="im.currentSession.type === 2"
+                class="composer-tool"
+                @click="groupSettingsOpen = true" title="群设置" aria-label="群设置"><AppIcon name="settings" /></button>
+              <button v-if="im.currentSession.type === 1" class="composer-tool" @click="groupChatOpen = true" title="群聊" aria-label="群聊"><AppIcon name="users" /></button>
+              <button class="composer-tool" @click="historyOpen = true" title="历史" aria-label="历史"><AppIcon name="history" /></button>
+              <button
+                v-if="[1, 2, 4, 8].includes(im.currentSession.type)"
+                class="composer-tool"
+                :disabled="meetingBusy || !im.authed"
+                @click="startVideoMeeting" :title="meetingBusy ? '会议启动中…' : '视频会议'" :aria-label="meetingBusy ? '会议启动中…' : '视频会议'"><AppIcon name="video" /></button>
+              <button v-if="prefs.mentionCenter && [2, 4, 8].includes(im.currentSession.type)" class="composer-tool" :disabled="locating" @click="mentionsOpen = true" :title="'待处理@（' + currentPendingMentions.length + '）'" :aria-label="'待处理@（' + currentPendingMentions.length + '）'"><AppIcon name="at" /></button>
+              <button
+                v-if="drawerAllowed"
+                class="composer-tool"
+                @click="drawerOpen = !drawerOpen" :title="drawerOpen ? '收起任务与文档' : '任务与文档'" :aria-label="drawerOpen ? '收起任务与文档' : '任务与文档'"><AppIcon name="folder" /></button>
             </div>
             <span class="composer-hint">Enter 发送 · Shift+Enter 换行</span>
             <button
@@ -397,8 +386,7 @@
               :aria-pressed="receiptMode"
               title="群聊/部门消息：成员看到就自动回执，仅支持文字"
               :disabled="submitting || composerBlocked"
-              @click="toggleReceiptMode"
-            >回执消息</button>
+              @click="toggleReceiptMode" aria-label="回执消息"><AppIcon name="check" /></button>
             <button
               v-if="canUseReceipt"
               class="composer-mode"
@@ -406,8 +394,7 @@
               :aria-pressed="cardMode"
               title="群聊/部门消息：成员点开后才回执，仅支持文字"
               :disabled="submitting || composerBlocked"
-              @click="toggleCardMode"
-            >回执卡片</button>
+              @click="toggleCardMode" aria-label="回执卡片"><AppIcon name="mail" /></button>
             <button
               v-if="canUseBurn"
               class="composer-mode"
@@ -415,12 +402,10 @@
               :aria-pressed="burnMode"
               title="单聊消息：对方打开后 30 秒销毁，仅支持文字"
               :disabled="submitting || composerBlocked"
-              @click="toggleBurnMode"
-            >无痕消息</button>
+              @click="toggleBurnMode" aria-label="无痕消息"><AppIcon name="history" /></button>
             <button
               @click="onSend"
-              :disabled="submitting || im.sending || !im.authed || composerBlocked || (!draft.trim() && !pendingAttachments.length)"
-            >发送</button>
+              :disabled="submitting || im.sending || !im.authed || composerBlocked || (!draft.trim() && !pendingAttachments.length)" title="发送"><AppIcon name="send" /> 发送</button>
           </div>
         </footer>
       </template>
@@ -485,7 +470,7 @@
         <h3>日志</h3>
         <div class="log-actions">
           <button class="small secondary" :disabled="!appLog.entries.length" @click="clearLogs">清空</button>
-          <button class="small secondary" @click="showLogs = false">关闭</button>
+          <button class="small secondary" @click="showLogs = false" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
         </div>
       </div>
       <div class="log-filters" role="group" aria-label="日志来源筛选">
@@ -1557,7 +1542,6 @@ function openPreview(payload: { url: string; name: string; image?: ImageMeta }) 
 }
 .panel-search-global:hover { background: var(--hover); color: var(--text); }
 .panel-search-global svg { width: 15px; height: 15px; }
-.head-actions { display: flex; gap: 6px; }
 .log-panel .panel-header { justify-content: space-between; padding: 0 10px 0 16px; }
 .small { padding: 4px 10px; font-size: 12px; }
 
@@ -1864,7 +1848,7 @@ function openPreview(payload: { url: string; name: string; image?: ImageMeta }) 
 .composer-tools { display: flex; align-items: center; gap: 4px; }
 .composer-tool { background: transparent; color: var(--text-muted); width: 26px; height: 26px; padding: 0; font-size: 18px; line-height: 1; border-radius: 4px; }
 .composer-tool:hover { background: var(--bg); color: var(--text); }
-.composer-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
+.composer-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; }
 .composer-hint { margin-left: auto; }
 .composer-actions span { font-size: 11px; color: var(--text-muted); }
 .composer-tools { flex-shrink: 0; }

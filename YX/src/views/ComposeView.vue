@@ -4,7 +4,7 @@
       <h3>{{ title }}</h3>
       <span v-if="account" class="account" :title="account.email">{{ account.email }}</span>
       <span class="spacer"></span>
-      <button class="icon-btn" title="关闭窗口" @click="requestClose">✕</button>
+      <button class="icon-btn" title="关闭窗口" @click="requestClose" aria-label="关闭窗口"><AppIcon name="close" /></button>
     </header>
 
     <p v-if="!ready" class="compose-empty">{{ error || '正在准备写信窗口…' }}</p>
@@ -31,27 +31,27 @@
               :class="{ active: !htmlMode }"
               title="纯文本：按 text/plain 发送，不解析 HTML 标签"
               @click="switchMode(false)"
-            >纯文本</button>
+            ><AppIcon name="list" /> 纯文本</button>
             <button
               type="button"
               :class="{ active: htmlMode }"
               title="HTML：支持格式，发送时同时带纯文本备选"
               @click="switchMode(true)"
-            >HTML</button>
+            ><AppIcon name="edit" /> HTML</button>
           </div>
         </div>
         <div v-if="htmlMode" class="editor-box">
           <div class="editor-toolbar" role="toolbar" aria-label="正文格式">
-            <button type="button" title="加粗" @mousedown.prevent="format('bold')"><b>B</b></button>
-            <button type="button" title="斜体" @mousedown.prevent="format('italic')"><i>I</i></button>
-            <button type="button" title="下划线" @mousedown.prevent="format('underline')"><u>U</u></button>
-            <button type="button" title="删除线" @mousedown.prevent="format('strikeThrough')"><s>S</s></button>
+            <button type="button" title="加粗" @mousedown.prevent="format('bold')" aria-label="加粗"><AppIcon name="bold" /></button>
+            <button type="button" title="斜体" @mousedown.prevent="format('italic')" aria-label="斜体"><AppIcon name="italic" /></button>
+            <button type="button" title="下划线" @mousedown.prevent="format('underline')" aria-label="下划线"><AppIcon name="underline" /></button>
+            <button type="button" title="删除线" @mousedown.prevent="format('strikeThrough')" aria-label="删除线"><AppIcon name="strike" /></button>
             <span class="divider"></span>
-            <button type="button" title="无序列表" @mousedown.prevent="format('insertUnorderedList')">• 列表</button>
-            <button type="button" title="有序列表" @mousedown.prevent="format('insertOrderedList')">1. 列表</button>
-            <button type="button" title="引用原文" @mousedown.prevent="formatBlock('blockquote')">❝ 引用</button>
-            <button type="button" title="插入链接" @mousedown.prevent="openLink">🔗 链接</button>
-            <button type="button" title="清除格式" @mousedown.prevent="removeFormat">清除格式</button>
+            <button type="button" title="无序列表" @mousedown.prevent="format('insertUnorderedList')" aria-label="无序列表"><AppIcon name="list" /></button>
+            <button type="button" title="有序列表" @mousedown.prevent="format('insertOrderedList')" aria-label="有序列表"><AppIcon name="ordered" /></button>
+            <button type="button" title="引用原文" @mousedown.prevent="formatBlock('blockquote')" aria-label="引用原文"><AppIcon name="quote" /></button>
+            <button type="button" title="插入链接" @mousedown.prevent="openLink" aria-label="插入链接"><AppIcon name="link" /></button>
+            <button type="button" title="清除格式" @mousedown.prevent="removeFormat" aria-label="清除格式"><AppIcon name="close" /></button>
           </div>
           <div v-if="link.open" class="link-row">
             <input
@@ -60,8 +60,8 @@
               placeholder="https://"
               @keydown.enter.prevent="applyLink"
             />
-            <button type="button" class="ghost" @click="applyLink">确定</button>
-            <button type="button" class="ghost" @click="link.open = false">取消</button>
+            <button type="button" class="ghost" @click="applyLink"><AppIcon name="check" /> 确定</button>
+            <button type="button" class="ghost" @click="link.open = false" title="取消"><AppIcon name="close" /> 取消</button>
           </div>
           <div
             ref="editor"
@@ -82,7 +82,7 @@
         ></textarea>
       </div>
       <div class="attach-edit">
-        <button type="button" class="ghost" @click="pickAttachments">添加附件</button>
+        <button type="button" class="ghost" @click="pickAttachments" title="添加附件" aria-label="添加附件"><AppIcon name="paperclip" /></button>
         <ul v-if="attachments.length" class="attach-list">
           <li v-for="(path, index) in attachments" :key="path">
             <span class="attach-name">{{ baseName(path) }}</span>
@@ -90,8 +90,7 @@
               type="button"
               class="draft-remove"
               title="移除附件"
-              @click="attachments.splice(index, 1)"
-            >✕</button>
+              @click="attachments.splice(index, 1)" aria-label="移除附件"><AppIcon name="close" /></button>
           </li>
         </ul>
       </div>
@@ -100,8 +99,8 @@
       </p>
       <p v-if="error" class="compose-error">{{ error }}</p>
       <div class="actions">
-        <button type="button" class="ghost" @click="requestClose">取消</button>
-        <button type="button" class="ghost" :disabled="busy" @click="saveDraftNow">存草稿</button>
+        <button type="button" class="ghost" @click="requestClose" title="取消"><AppIcon name="close" /> 取消</button>
+        <button type="button" class="ghost" :disabled="busy" @click="saveDraftNow" title="存草稿"><AppIcon name="save" /> 存草稿</button>
         <button
           v-if="error && canQueue"
           type="button"
@@ -110,11 +109,9 @@
           title="发送失败时先把这封信留在本地，联网后再试"
           @click="queueFailedSend"
         >
-          存入待发送
+          <AppIcon name="archive" /> 存入待发送
         </button>
-        <button type="submit" class="primary" :disabled="busy">
-          {{ busy ? '发送中…' : '发送' }}
-        </button>
+        <button type="submit" class="primary" :disabled="busy" :title="busy ? '发送中…' : '发送'"><AppIcon name="send" /> {{ busy ? '发送中…' : '发送' }}</button>
       </div>
     </form>
   </div>

@@ -1,7 +1,7 @@
 <template>
   <div class="forward-mask" @click.self="close">
     <section class="forward-dialog" role="dialog" aria-modal="true" aria-label="转发消息">
-      <header><h3>{{ combine ? '合并转发' : '逐一转发' }} · {{ pending.length }} 条消息</h3><button class="secondary small" @click="close">关闭</button></header>
+      <header><h3>{{ combine ? '合并转发' : '逐一转发' }} · {{ pending.length }} 条消息</h3><button class="secondary small" @click="close" title="关闭" aria-label="关闭"><AppIcon name="close" /></button></header>
       <p>选择接收人或群组，文件沿用原附件，无需重新上传。</p>
       <fieldset class="forward-mode" :disabled="started">
         <legend>转发方式</legend>
@@ -17,7 +17,7 @@
               <span class="target-name" :title="t.name">{{ t.name }}</span>
               <small v-if="t.type === 1" class="target-meta">{{ t.company || '子公司未提供' }} · {{ t.dept || '组织未提供' }}</small>
             </div>
-            <button class="remove-target" :disabled="started" :aria-label="`移除${t.name}`" @click="removeTarget(t)">×</button>
+            <button class="remove-target" :disabled="started" :aria-label="`移除${t.name}`" @click="removeTarget(t)" title="移除"><AppIcon name="close" /></button>
           </div>
         </div>
       </div>

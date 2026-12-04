@@ -1,7 +1,7 @@
 <template>
   <div class="modal-mask" @click.self="emit('close')" @keydown.esc="emit('close')">
     <section class="favorites-modal" role="dialog" aria-modal="true" aria-label="我的收藏" tabindex="-1">
-      <header><h3>我的收藏</h3><button class="secondary small" @click="emit('close')">关闭</button></header>
+      <header><h3>我的收藏</h3><button class="secondary small" @click="emit('close')" title="关闭" aria-label="关闭"><AppIcon name="close" /></button></header>
       <form class="filters" @submit.prevent="search">
         <input ref="searchInput" v-model="keyword" placeholder="搜索收藏" aria-label="搜索收藏" />
         <select v-model="contentTypes" aria-label="收藏类型" @change="search">

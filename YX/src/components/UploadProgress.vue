@@ -9,7 +9,7 @@
           <button class="mini" :title="uploads.collapsed ? '展开' : '收起'" @click="uploads.collapsed = !uploads.collapsed">
             {{ uploads.collapsed ? '▴' : '▾' }}
           </button>
-          <button class="mini" title="关闭" @click="uploads.close()">×</button>
+          <button class="mini" title="关闭" @click="uploads.close()" aria-label="关闭"><AppIcon name="close" /></button>
         </span>
       </header>
 

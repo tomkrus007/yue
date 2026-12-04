@@ -298,6 +298,14 @@ export function mailSync(account: MailAccount, mailbox: string, limit = 100): Pr
   return call('同步邮件', 'mail_sync', { account, mailbox, limit, password: null })
 }
 
+/** 对收件箱中已有的邮件补跑指定规则。 */
+export function mailRuleReplay(
+  account: MailAccount,
+  ruleId: string,
+): Promise<{ filed: number; failed: number }> {
+  return call('补跑邮件规则', 'mail_rule_replay', { account, ruleId })
+}
+
 /** 打开邮件时把服务端旗标置为已读。 */
 export function mailMarkSeen(account: MailAccount, mailbox: string, uid: number): Promise<void> {
   return call('标记已读', 'mail_mark_seen', { account, mailbox, uid, password: null })
