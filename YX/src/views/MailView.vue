@@ -226,7 +226,7 @@
           v-if="pageFailed && messages.length < total"
           class="more"
           :disabled="loading"
-          @click="loadMore"
+          @click="loadMore()"
         >
           重试加载
         </button>
@@ -341,6 +341,11 @@
           ></textarea>
         </label>
         <p class="hint">签名保存在本机，自动加在邮件正文末尾；回复/转发时加在引用内容之前。</p>
+        <label>
+          「已删除」保留天数
+          <input v-model.number="setup.trashRetentionDays" type="number" min="1" max="36500" step="1" required />
+        </label>
+        <p class="hint">从本机首次同步到邮件已在「已删除」时起算，到期后在同步时永久删除。</p>
         <details class="advanced">
           <summary>服务器设置</summary>
           <div class="grid-2">
@@ -438,9 +443,11 @@ import {
   mailThread,
   mailVerify,
   loadSignature,
+  loadTrashRetentionDays,
   pickInbox,
   saveAccount,
   saveSignature,
+  saveTrashRetentionDays,
   type MailAccount,
   type MailAttachment,
   type MailBody,
@@ -543,6 +550,7 @@ const setup = reactive({
   imapPort: account.value?.imapPort ?? MAIL_DEFAULTS.imapPort,
   smtpPort: account.value?.smtpPort ?? MAIL_DEFAULTS.smtpPort,
   signature: signature.value,
+  trashRetentionDays: loadTrashRetentionDays(account.value?.email ?? ''),
 })
 
 const PAGE_SIZE = 50
@@ -1022,6 +1030,7 @@ function openSetup() {
   setup.imapPort = account.value?.imapPort ?? setup.imapPort
   setup.smtpPort = account.value?.smtpPort ?? setup.smtpPort
   setup.signature = signature.value
+  setup.trashRetentionDays = loadTrashRetentionDays(setup.email)
 }
 
 async function submitSetup() {
@@ -1040,6 +1049,7 @@ async function submitSetup() {
     const result = await mailVerify(next)
     account.value = next
     saveAccount(next)
+    saveTrashRetentionDays(email, setup.trashRetentionDays)
     folders.value = result.folders
     saveFolderCache(result.folders)
     signature.value = loadSignature(email)
@@ -1217,20 +1227,21 @@ function maybeLoadMore() {
 
 watch([loading, operating, total, () => messages.value.length], maybeLoadMore, { flush: 'post' })
 
-async function loadMore() {
-  if (!account.value || !mailbox.value || loading.value || operating.value || messages.value.length >= total.value) return
+async function loadMore(afterDelete = false) {
+  if (!account.value || !mailbox.value || operating.value) return
+  if (!afterDelete && (loading.value || messages.value.length >= total.value)) return
   const current = account.value
   const mailboxName = mailbox.value
   const offset = messages.value.length
   pageFailed.value = false
   if (isArchiveView.value) {
-    await loadArchive(offset, false)
+    await loadArchive(offset, false, afterDelete)
     return
   }
-  const seq = refreshSeq
+  const seq = afterDelete ? ++refreshSeq : refreshSeq
   const isCurrent = () => seq === refreshSeq && mailbox.value === mailboxName && account.value?.email === current.email
   loading.value = true
-  clearTips()
+  if (!afterDelete) clearTips()
   try {
     try {
       const page = await mailList(current, mailboxName, offset, PAGE_SIZE)
@@ -1287,13 +1298,13 @@ async function refreshArchiveBadge() {
 }
 
 /** 读一页本地归档（`offset = 0` 时重置列表）。 */
-async function loadArchive(offset: number, reset: boolean) {
+async function loadArchive(offset: number, reset: boolean, silent = false) {
   if (!account.value) return
   const email = account.value.email
   const seq = ++refreshSeq
   const isCurrent = () => seq === refreshSeq && isArchiveView.value && account.value?.email === email
   loading.value = true
-  clearTips()
+  if (!silent) clearTips()
   try {
     const page = await mailArchivePage(email, offset, PAGE_SIZE)
     // 读库期间已经切到别的文件夹：归档结果不能落到普通文件夹的列表里。
@@ -1454,7 +1465,11 @@ function requestDelete(keys: string[]) {
     folder.attributes.some((attribute) => attribute.toLowerCase() === '\\inbox'),
   )?.name ?? 'INBOX'
   const localDraftKeys = new Set(drafts.value.map((draft) => draftKey(draft.id)))
-  if (keys.every((key) => localDraftKeys.has(key) || key.slice(0, key.lastIndexOf(':')) === inbox)) {
+  const trash = new Set(folders.value.filter(isTrashFolder).map((folder) => folder.name))
+  if (keys.every((key) => {
+    const box = key.slice(0, key.lastIndexOf(':'))
+    return localDraftKeys.has(key) || box === inbox || trash.has(box)
+  })) {
     void deleteMailKeys(keys)
     return
   }
@@ -1487,11 +1502,13 @@ async function deleteMailKeys(keys: string[]) {
   const current = account.value
   if (!current || operating.value) return
   const source = mailbox.value
+  const hadMessages = messages.value.length > 0
   const byMailbox = new Map<string, number[]>()
   const draftsByKey = new Map(drafts.value.map((draft) => [draftKey(draft.id), draft.id]))
   operating.value = true
   clearTips()
   let deleted = 0
+  let refill = false
   try {
     for (const key of keys) {
       const id = draftsByKey.get(key)
@@ -1518,6 +1535,7 @@ async function deleteMailKeys(keys: string[]) {
     }
     if (account.value?.email === current.email && mailbox.value === source) {
       notice.value = `已删除 ${deleted} 封`
+      refill = hadMessages && !messages.value.length
     }
     await refreshMailUnread()
   } catch (e) {
@@ -1534,6 +1552,9 @@ async function deleteMailKeys(keys: string[]) {
       }
     }
     operating.value = false
+  }
+  if (refill && account.value?.email === current.email && mailbox.value === source && !messages.value.length) {
+    await loadMore(true)
   }
 }
 

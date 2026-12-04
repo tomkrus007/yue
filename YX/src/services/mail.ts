@@ -292,9 +292,20 @@ export function mailBody(account: MailAccount, mailbox: string, uid: number): Pr
   return call('读取正文', 'mail_body', { account, mailbox, uid, password: null })
 }
 
+export function loadTrashRetentionDays(email: string): number {
+  const days = Number(localStorage.getItem(`mail.trashRetentionDays:${email.toLowerCase()}`))
+  return Number.isInteger(days) && days >= 1 && days <= 36500 ? days : 7
+}
+
+export function saveTrashRetentionDays(email: string, days: number): void {
+  localStorage.setItem(`mail.trashRetentionDays:${email.toLowerCase()}`, String(days))
+}
+
 /** 增量同步到本地缓存（只拉列表头）。 */
 export function mailSync(account: MailAccount, mailbox: string, limit = 100): Promise<SyncResult> {
-  return call('同步邮件', 'mail_sync', { account, mailbox, limit, password: null })
+  return call('同步邮件', 'mail_sync', {
+    account, mailbox, limit, trashRetentionDays: loadTrashRetentionDays(account.email), password: null,
+  })
 }
 
 /** 对收件箱中已有的邮件补跑指定规则。 */
