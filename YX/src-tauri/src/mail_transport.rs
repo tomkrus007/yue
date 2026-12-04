@@ -118,6 +118,15 @@ pub struct PooledSession<'a> {
     session: Option<ImapSession>,
 }
 
+impl PooledSession<'_> {
+    /// 放弃这条连接，让下一次读取重新建立服务端视图。
+    pub fn discard(mut self) {
+        if let Some(mut session) = self.session.take() {
+            let _ = session.logout();
+        }
+    }
+}
+
 impl Deref for PooledSession<'_> {
     type Target = ImapSession;
 

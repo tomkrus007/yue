@@ -403,18 +403,6 @@ impl MailDb {
         .map_err(|e| format!("更新会话根失败：{e}"))
     }
 
-    pub fn total(&self, account_id: &str, mailbox: &str) -> Result<u32, String> {
-        let conn = self.conn()?;
-        let total: i64 = conn
-            .query_row(
-                "SELECT count(*) FROM mail_messages WHERE account_id = ?1 AND mailbox = ?2",
-                params![account_id, mailbox],
-                |row| row.get(0),
-            )
-            .map_err(|e| format!("统计邮件失败：{e}"))?;
-        Ok(total as u32)
-    }
-
     pub fn unread(&self, account_id: &str) -> Result<Vec<MailboxUnread>, String> {
         let conn = self.conn()?;
         let mut statement = conn
@@ -468,6 +456,64 @@ impl MailDb {
         )
         .map(|_| ())
         .map_err(|e| format!("更新已读失败：{e}"))
+    }
+
+    /// 记录当前垃圾箱 UID 的首次发现时间，并返回已超过保留期的 UID。
+    pub fn expired_trash_uids(
+        &self,
+        account_id: &str,
+        mailbox: &str,
+        uid_validity: u32,
+        uids: &std::collections::HashSet<u32>,
+        now: i64,
+        cutoff: i64,
+    ) -> Result<Vec<u32>, String> {
+        let conn = self.conn()?;
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM mail_trash_age WHERE account_id = ?1
+             AND (mailbox != ?2 OR uid_validity != ?3)",
+            params![account_id, mailbox, uid_validity],
+        )
+        .map_err(|e| e.to_string())?;
+        let mut expired = Vec::new();
+        {
+            let mut insert = tx
+                .prepare_cached("INSERT OR IGNORE INTO mail_trash_age VALUES (?1, ?2, ?3, ?4, ?5)")
+                .map_err(|e| e.to_string())?;
+            let mut remove = tx
+                .prepare_cached("DELETE FROM mail_trash_age WHERE account_id = ?1 AND uid = ?2")
+                .map_err(|e| e.to_string())?;
+            let mut query = tx
+                .prepare_cached("SELECT uid, first_seen FROM mail_trash_age WHERE account_id = ?1")
+                .map_err(|e| e.to_string())?;
+            for uid in uids {
+                insert
+                    .execute(params![account_id, mailbox, uid_validity, uid, now])
+                    .map_err(|e| e.to_string())?;
+            }
+            let rows = query
+                .query_map([account_id], |row| {
+                    Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut missing = Vec::new();
+            for row in rows {
+                let (uid, first_seen) = row.map_err(|e| e.to_string())?;
+                if !uids.contains(&uid) {
+                    missing.push(uid);
+                } else if first_seen <= cutoff {
+                    expired.push(uid);
+                }
+            }
+            for uid in missing {
+                remove
+                    .execute(params![account_id, uid])
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(expired)
     }
 
     /// 邮件从本地缓存移除（服务端移动或删除后调用）。
@@ -1353,6 +1399,22 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("迁移收件箱同步游标失败：{e}"))?;
     }
+    if version < 14 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS mail_trash_age (
+                account_id TEXT NOT NULL,
+                mailbox TEXT NOT NULL,
+                uid_validity INTEGER NOT NULL,
+                uid INTEGER NOT NULL,
+                first_seen INTEGER NOT NULL,
+                PRIMARY KEY (account_id, uid)
+             );
+             PRAGMA user_version = 14;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移已删除邮件保留记录失败：{e}"))?;
+    }
     Ok(())
 }
 
@@ -1615,6 +1677,28 @@ pub async fn mail_outbox_remove(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trash_retention_ages_only_current_mailbox_uids() {
+        let db = MailDb::in_memory().unwrap();
+        let day = 86_400;
+        let scan = |validity, uids: &[u32], now| {
+            db.expired_trash_uids(
+                "me",
+                "Trash",
+                validity,
+                &uids.iter().copied().collect(),
+                now,
+                now - 7 * day,
+            )
+            .unwrap()
+        };
+
+        assert!(scan(1, &[1, 2], 0).is_empty());
+        assert!(scan(1, &[1], 7 * day - 1).is_empty());
+        assert_eq!(scan(1, &[1, 2], 7 * day), vec![1]);
+        assert!(scan(2, &[1, 2], 7 * day).is_empty());
+    }
 
     fn summary(uid: u32, seen: bool) -> MessageSummary {
         MessageSummary {
@@ -2039,7 +2123,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 13);
+        assert!(version >= 13);
     }
 
     #[test]

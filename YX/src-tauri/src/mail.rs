@@ -787,6 +787,7 @@ pub async fn mail_sync(
     password: Option<String>,
     mailbox: String,
     limit: u32,
+    trash_retention_days: Option<u32>,
 ) -> Result<SyncResult, String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
@@ -795,6 +796,19 @@ pub async fn mail_sync(
     spawn_blocking(move || {
         let _sync = db.lock_sync()?;
         let mut session = pool.session(&account, &password)?;
+        match purge_expired_trash(
+            &mut session,
+            &db,
+            &account.email,
+            trash_retention_days.unwrap_or(7).max(1),
+        ) {
+            Ok(true) => {
+                session.discard();
+                session = pool.session(&account, &password)?;
+            }
+            Ok(false) => {}
+            Err(error) => eprintln!("自动清理已删除邮件失败：{error}"),
+        }
         let selected = session
             .select(&mailbox)
             .map_err(|e| format!("打开文件夹失败：{e}"))?;
@@ -976,11 +990,11 @@ pub async fn mail_sync(
         let retry = if truncated { None } else { retry_from };
         let max_uid = next_cursor(max_fetched, earliest_pending(pending_from, retry));
         db.set_sync_state(&account.email, &mailbox, uidvalidity, max_uid)?;
-        let total = db.total(&account.email, &mailbox)?;
         Ok(SyncResult {
             added,
             uid_validity: uidvalidity,
-            total,
+            // 历史页按服务端序列号加载，本地缓存条数不能用来判断是否还有下一页。
+            total: exists,
             filed,
         })
     })
@@ -1491,6 +1505,8 @@ pub async fn mail_delete_many(
             Some(trash) => move_remote_set(&mut session, &set, &trash)?,
             None => remove_uid_set(&mut session, &set)?,
         }
+        // Coremail 在原连接上可能仍返回刚 EXPUNGE 的邮件，补页需要新的服务端视图。
+        session.discard();
         db.remove_messages(&account.email, &mailbox, &unique)?;
         Ok(unique.len() as u32)
     })
@@ -1540,6 +1556,51 @@ pub async fn mail_clear_trash(
     .map_err(|e| format!("清空「已删除」失败：{e}"))?
 }
 
+/// IMAP 复制会保留原始收件时间，按首次在垃圾箱见到该 UID 的时间计龄。
+fn purge_expired_trash(
+    session: &mut ImapSession,
+    db: &MailDb,
+    account_id: &str,
+    days: u32,
+) -> Result<bool, String> {
+    let Some(trash) = trash_mailbox(session) else {
+        return Ok(false);
+    };
+    let selected = session.select(&trash).map_err(|e| e.to_string())?;
+    let Some(uid_validity) = selected.uid_validity else {
+        return Ok(false);
+    };
+    let uids = session.uid_search("ALL").map_err(|e| e.to_string())?;
+    let now = chrono::Utc::now().timestamp();
+    let expired = db.expired_trash_uids(
+        account_id,
+        &trash,
+        uid_validity,
+        &uids,
+        now,
+        now - i64::from(days) * 86_400,
+    )?;
+    if expired.is_empty() {
+        return Ok(false);
+    }
+    if !session
+        .capabilities()
+        .map_err(|e| e.to_string())?
+        .has_str("UIDPLUS")
+    {
+        return Err("服务器不支持按 UID 清理过期邮件".into());
+    }
+    for batch in expired.chunks(200) {
+        let set = uid_set(batch);
+        session
+            .uid_store(&set, "+FLAGS (\\Deleted)")
+            .map_err(|e| e.to_string())?;
+        session.uid_expunge(&set).map_err(|e| e.to_string())?;
+        db.remove_messages(account_id, &trash, batch)?;
+    }
+    Ok(true)
+}
+
 /// 原地删除一批：打 `\Deleted` 后只清理这批 UID，不整文件夹 `EXPUNGE`。
 fn remove_uid_set(session: &mut ImapSession, set: &str) -> Result<(), String> {
     session
@@ -1578,7 +1639,7 @@ fn trash_mailbox(session: &mut ImapSession) -> Option<String> {
             let display = decode_utf7_imap(name.name().to_string()).to_lowercase();
             matches!(
                 display.as_str(),
-                "trash" | "deleted messages" | "deleted items" | "已删除" | "已删除邮件"
+                "trash" | "deleted messages" | "deleted items" | "已删除" | "已删除邮件" | "垃圾箱"
             )
         })
         .map(|name| name.name().to_string())
