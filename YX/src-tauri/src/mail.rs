@@ -9,6 +9,13 @@
 //! - IMAP 连接由 `mail_transport::ImapPool` 按账号复用，命令都在
 //!   `spawn_blocking` 里跑，不阻塞 Tauri 主线程。
 
+use std::collections::{HashMap, HashSet};
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+use dom_query::Document;
+use mail_parser::PartId;
+use percent_encoding::percent_decode_str;
+
 use imap_proto::types::{BodyStructure, SectionPath};
 use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::{Message, Transport};
@@ -1666,6 +1673,13 @@ fn body_from_parsed(uid: u32, parsed: &mail_parser::Message) -> MailBody {
                 .join(", ")
         })
         .unwrap_or_default();
+    let (html, rendered) = match parsed.body_html(0) {
+        Some(html) => {
+            let (html, rendered) = embed_mail_images(&wrapped_html(&html), parsed);
+            (Some(html), rendered)
+        }
+        None => (None, HashSet::new()),
+    };
     MailBody {
         uid,
         subject: ok_or_empty(parsed.subject()),
@@ -1675,8 +1689,8 @@ fn body_from_parsed(uid: u32, parsed: &mail_parser::Message) -> MailBody {
         cc,
         date: parsed.date().map(|d| format_date(&d)),
         text: parsed.body_text(0).map(|s| s.to_string()),
-        html: parsed.body_html(0).map(|s| wrapped_html(&s)),
-        attachments: attachments_of(parsed),
+        html,
+        attachments: attachments_of(parsed, &rendered),
         message_id: parsed.message_id().map(str::to_string),
         references: parsed
             .references()
@@ -1684,6 +1698,74 @@ fn body_from_parsed(uid: u32, parsed: &mail_parser::Message) -> MailBody {
             .unwrap_or_default(),
         calendar: None,
     }
+}
+
+/// 仅内嵌正文实际引用的 MIME 图片，未引用的图片继续作为附件。
+fn embed_mail_images(html: &str, parsed: &mail_parser::Message) -> (String, HashSet<PartId>) {
+    let mut ids = HashMap::new();
+    let mut locations = HashMap::new();
+    for part in parsed.parts() {
+        let Some(content_type) = part.content_type() else { continue };
+        if !content_type.ctype().eq_ignore_ascii_case("image") {
+            continue;
+        }
+        let subtype = content_type.subtype().unwrap_or_default().to_ascii_lowercase();
+        let mime = match subtype.as_str() {
+            "jpeg" | "jpg" => "image/jpeg",
+            "png" => "image/png",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "bmp" => "image/bmp",
+            "avif" => "image/avif",
+            _ => continue,
+        };
+        if let Some(id) = part.content_id() {
+            ids.entry(normalize_message_id(id)).or_insert((part.id(), mime));
+        }
+        if let Some(location) = part.content_location() {
+            locations.entry(location.trim()).or_insert((part.id(), mime));
+        }
+    }
+
+    let mut rendered = HashSet::new();
+    if ids.is_empty() && locations.is_empty() {
+        return (html.to_string(), rendered);
+    }
+    let document = Document::from(html);
+    // 同一张图片可被多次引用，限制展开后的大小，避免重复引用撑爆 WebView。
+    let mut remaining = MAX_BODY_BYTES * 2;
+    for image in document.select("img[src]").nodes() {
+        let Some(src) = image.attr("src") else { continue };
+        let src = src.trim();
+        let resource = match src.split_once(':') {
+            Some((scheme, id)) if scheme.eq_ignore_ascii_case("cid") => {
+                let id = percent_decode_str(id).decode_utf8_lossy();
+                ids.get(&normalize_message_id(&id))
+            }
+            _ => locations.get(src),
+        };
+        let Some(&(id, mime)) = resource else { continue };
+        let Some(part) = parsed.part(id) else { continue };
+        let size = part.decoded_len().div_ceil(3) * 4 + mime.len() + 13;
+        if size > remaining {
+            continue;
+        }
+        let bytes = part.decoded();
+        if bytes.is_empty() {
+            continue;
+        }
+        remaining -= size;
+        let data = STANDARD.encode(bytes);
+        image.set_attr("src", &format!("data:{mime};base64,{data}"));
+        image.remove_attr("srcset");
+        rendered.insert(id);
+    }
+    let html = if rendered.is_empty() {
+        html.to_string()
+    } else {
+        document.html().to_string()
+    };
+    (html, rendered)
 }
 
 /// 保存附件到指定路径。索引与 `MailBody.attachments[].index` 一致。
@@ -2067,10 +2149,15 @@ fn decode_param(raw: &str) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
-fn attachments_of(parsed: &mail_parser::Message) -> Vec<MailAttachment> {
+fn attachments_of(
+    parsed: &mail_parser::Message,
+    rendered: &HashSet<PartId>,
+) -> Vec<MailAttachment> {
     parsed
         .attachments()
         .enumerate()
+        // 保留原始 MIME 附件索引，避免过滤内嵌图片后下载错位。
+        .filter(|(_, part)| !rendered.contains(&part.id()))
         .map(|(index, part)| {
             let mime = part
                 .content_type()
@@ -2671,6 +2758,40 @@ mod tests {
         assert!(html.contains("default-src 'none'"));
         assert!(html.contains("img-src data:"));
         assert!(html.contains("<p>hi</p>"));
+    }
+
+    #[test]
+    fn renders_referenced_mime_images_and_preserves_attachment_indices() {
+        let raw = concat!(
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/related; boundary=test\r\n\r\n",
+            "--test\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+            "<p>正文<img SRC='CID:logo%40example.com' alt='标志'>",
+            "<img src=\"banner.png\"><img src=\"https://example.com/tracker.png\"></p>\r\n",
+            "--test\r\nContent-Type: image/png\r\n",
+            "Content-Disposition: inline; filename=logo.png\r\n",
+            "Content-ID: <logo@example.com>\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+            "aGVsbG8=\r\n",
+            "--test\r\nContent-Type: image/gif\r\n",
+            "Content-Location: banner.png\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+            "d29ybGQ=\r\n",
+            "--test\r\nContent-Type: image/png\r\n",
+            "Content-Disposition: attachment; filename=extra.png\r\n",
+            "Content-ID: <unused@example.com>\r\nContent-Transfer-Encoding: base64\r\n\r\n",
+            "aGVsbG8=\r\n--test--\r\n",
+        );
+        let parsed = mail_parser::MessageParser::default().parse(raw.as_bytes()).unwrap();
+        let original_index = parsed.attachments().position(|part| {
+            part.attachment_name() == Some("extra.png")
+        }).unwrap();
+        let body = body_from_parsed(1, &parsed);
+        let html = body.html.unwrap();
+        assert!(html.contains("data:image/png;base64,aGVsbG8="), "{html}");
+        assert!(html.contains("data:image/gif;base64,d29ybGQ="), "{html}");
+        assert!(html.contains("img-src data:"));
+        assert_eq!(body.attachments.len(), 1);
+        assert_eq!(body.attachments[0].name, "extra.png");
+        assert_eq!(body.attachments[0].index, original_index);
     }
 
     #[test]
