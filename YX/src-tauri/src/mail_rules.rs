@@ -59,6 +59,7 @@ fn default_mode() -> String {
 #[derive(Debug, Default, Clone)]
 pub struct MailHeaders {
     pub from: String,
+    pub from_address: String,
     pub to: String,
     pub cc: String,
     pub subject: String,
@@ -106,6 +107,9 @@ impl MailRuleCondition {
             return false;
         }
         let fields: &[&str] = match self.field.to_ascii_lowercase().as_str() {
+            "from" if self.op.eq_ignore_ascii_case("equals") => {
+                &[headers.from_address.as_str(), headers.from.as_str()]
+            }
             "from" => &[headers.from.as_str()],
             "to" => &[headers.to.as_str()],
             "cc" => &[headers.cc.as_str()],
@@ -183,6 +187,7 @@ mod tests {
     fn headers(from: &str, to: &str, cc: &str, subject: &str) -> MailHeaders {
         MailHeaders {
             from: from.into(),
+            from_address: String::new(),
             to: to.into(),
             cc: cc.into(),
             subject: subject.into(),

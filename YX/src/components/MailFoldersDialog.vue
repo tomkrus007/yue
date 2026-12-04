@@ -10,21 +10,21 @@
 
       <form class="create" @submit.prevent="create">
         <input v-model.trim="newName" placeholder="新文件夹名称（可用 / 分层）" :disabled="busy" />
-        <button type="submit" class="primary" :disabled="busy || !newName">新建</button>
+        <button type="submit" class="primary" :disabled="busy || !newName" title="新建" aria-label="新建"><AppIcon name="plus" /></button>
       </form>
 
       <ul class="folder-list">
         <li v-for="folder in customFolders" :key="folder.name">
           <template v-if="editing.name === folder.name">
             <input v-model.trim="editing.value" :disabled="busy" @keyup.enter="submitRename" />
-            <button class="ghost" :disabled="busy" @click="submitRename">保存</button>
-            <button class="ghost" :disabled="busy" @click="editing.name = ''">取消</button>
+            <button class="ghost" :disabled="busy" @click="submitRename" title="保存" aria-label="保存"><AppIcon name="save" /></button>
+            <button class="ghost" :disabled="busy" @click="editing.name = ''" title="取消"><AppIcon name="close" /> 取消</button>
           </template>
           <template v-else>
             <span class="folder-name">{{ folder.display }}</span>
-            <button class="ghost" :disabled="busy" @click="startRename(folder)">改名</button>
-            <button class="ghost danger" :disabled="busy" @click="askRemove(folder)">
-              {{ removing === folder.name ? '确认删除' : '删除' }}
+            <button class="ghost" :disabled="busy" @click="startRename(folder)" title="改名" aria-label="改名"><AppIcon name="edit" /></button>
+            <button class="ghost danger" :disabled="busy" @click="askRemove(folder)" :title="removing === folder.name ? '确认删除' : '删除'" :aria-label="removing === folder.name ? '确认删除' : '删除'">
+              <AppIcon name="trash" /><template v-if="removing === folder.name"> 确认删除</template>
             </button>
           </template>
         </li>
@@ -32,7 +32,7 @@
       </ul>
 
       <div class="actions">
-        <button type="button" class="ghost" @click="close">关闭</button>
+        <button type="button" class="ghost" @click="close" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
       </div>
     </div>
   </div>

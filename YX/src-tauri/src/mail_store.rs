@@ -19,6 +19,7 @@ use crate::mail_rules::{MailRule, MailRuleCondition};
 #[derive(Clone)]
 pub struct MailDb {
     conn: Arc<Mutex<Connection>>,
+    sync_lock: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -175,6 +176,7 @@ impl MailDb {
         migrate(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            sync_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -184,6 +186,7 @@ impl MailDb {
         migrate(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            sync_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -196,7 +199,13 @@ impl MailDb {
         migrate(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            sync_lock: Arc::new(Mutex::new(())),
         })
+    }
+
+    /// 串行执行邮件同步，避免后台轮询和手动补跑同时对同一封邮件执行规则。
+    pub(crate) fn lock_sync(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
+        self.sync_lock.lock().map_err(|_| "邮件同步不可用".to_string())
     }
 
     fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {

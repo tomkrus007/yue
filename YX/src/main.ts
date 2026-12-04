@@ -1,4 +1,5 @@
 import { createApp } from 'vue'
+import AppIcon from './components/AppIcon.vue'
 import { createPinia } from 'pinia'
 import { createRouter, createWebHashHistory } from 'vue-router'
 import App from './App.vue'
@@ -56,4 +57,4 @@ router.afterEach((to) => {
   }
 })
 
-createApp(App).use(createPinia()).use(router).mount('#app')
+createApp(App).component('AppIcon', AppIcon).use(createPinia()).use(router).mount('#app')

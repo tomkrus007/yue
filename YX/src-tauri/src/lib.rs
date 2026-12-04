@@ -329,6 +329,7 @@ pub fn run() {
             mail::mail_folder_rename,
             mail::mail_list,
             mail::mail_sync,
+            mail::mail_rule_replay,
             mail::mail_mark_seen,
             mail::mail_set_seen,
             mail::mail_mark_all_seen,
