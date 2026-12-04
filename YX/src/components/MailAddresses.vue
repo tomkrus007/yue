@@ -221,9 +221,11 @@ watch(emailShown, () => void nextTick(recompute))
   top: 0;
   display: flex;
   gap: 8px;
-  width: max-content;
+  width: 0;
+  overflow: hidden;
   white-space: nowrap;
   visibility: hidden;
   pointer-events: none;
 }
+.measure > button { flex-shrink: 0; }
 </style>

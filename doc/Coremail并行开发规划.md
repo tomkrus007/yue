@@ -23,13 +23,13 @@ cd YX/src-tauri && cargo test --lib && cargo check
 已具备、可直接复用：
 
 - IMAP/SMTP 传输、MIME 拼装、附件收发、本地 `mail.db`、未读统计、会话折叠；
-- 钥匙串密码（服务名 `com.tom.YX.mail`）与登录后自动同步；
+- 本地邮箱凭据（`yx.db` 的 `mail_credentials`，库文件权限 0600）与登录后自动同步；
 - 路由 `lastRoute` / 邮件文件夹记忆；
 - Stage 0 探测脚本：`scripts/coremail-probe/`（IMAP/SMTP、CalDAV、OAB）。
 
 硬约束：
 
-- 账号密码只从环境变量或系统钥匙串取，**不得**写入仓库、前端存储或日志；
+- 账号密码只从环境变量或本地凭据库取，**不得**写入仓库、前端存储或日志；
 - 当前只有一个可用账号 `peng.zhiqiang@yuexiu-finance.com`，涉及“第二账号”的验收只能用自动化隔离断言替代；
 - 文档一律中文；提交前必须过上面的门禁。
 

@@ -2,7 +2,7 @@
  * 企业通讯录（Coremail `oab:*` 私有 RPC）。
  *
  * 这里只是 `oab_*` 命令的壳：会话（sid + Cookie）在 Rust 侧内存里，前端拿不到也
- * 不需要；默认用系统钥匙串里的邮箱密码自动登录（隐藏窗口），失败再引导用户手动
+ * 不需要；默认用本地数据库中的邮箱密码自动登录（隐藏窗口），失败再引导用户手动
  * 登录一次，然后按会话状态显隐入口。
  *
  * 状态机（`OabSessionStatus.state`）：
@@ -150,10 +150,10 @@ export function oabOpenWindow(host?: string): Promise<void> {
 }
 
 /**
- * 自动登录：用系统钥匙串里的邮箱密码在**隐藏**窗口里替用户填表。
+ * 自动登录：用本地数据库中的邮箱密码在**隐藏**窗口里替用户填表。
  *
  * 返回 `ready`（已登录，窗口隐藏）、`pending`（需要二次验证，窗口已亮出）或抛
- * `not_logged_in`（钥匙串里没有密码，调用方应回退到手动窗口）。
+ * `not_logged_in`（本地数据库中没有密码，调用方应回退到手动窗口）。
  */
 export function oabAutoLogin(
   options: { accountEmail?: string; host?: string; timeoutMs?: number } = {},

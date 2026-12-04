@@ -1,7 +1,7 @@
 /**
  * 日程（CalDAV + iMIP）。
  *
- * 账号与密码复用邮件：`mail.account` 里的邮箱/服务器 + 系统钥匙串里的客户端专用
+ * 账号与密码复用邮件：`mail.account` 里的邮箱/服务器 + 本地数据库中的邮箱
  * 密码。前端只拿结构化事件，所有网络与 ICS 解析都在 Rust 侧。
  */
 import { invoke } from '@tauri-apps/api/core'

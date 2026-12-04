@@ -27,7 +27,7 @@ pnpm tauri build   # 打包；需要关窗不退出的常驻版用 pnpm tauri bu
 
 - 入口 `src/main.ts`：hash 路由；受保护路由只检查 localStorage 的 `AccessToken`。
 - `src/services/` 放协议与 API（auth/im/disk/contact、config、http、app/task/pan/zt），`src/stores/` 放 Pinia 状态，`src/views/` 放页面，`src/components/` 放聊天消息/历史/抽屉。
-- Rust 侧 (`src-tauri/src/`)：`lib.rs` 只做插件与命令注册，`zt_sdk.rs` 驱动本机官方零信任客户端的 JSON-RPC（登录/注销/状态）；IM 业务仍全在前端；`mail.rs` 走 IMAP/SMTP 裸 TCP/TLS（前端不碰），密码存系统钥匙串；`oab.rs` 管企业通讯录的 `oab:*` RPC 与内嵌登录窗口，`contacts_store.rs` 是它的独立缓存库 `contacts.db`；`greet` 是脚手架残留。
+- Rust 侧 (`src-tauri/src/`)：`lib.rs` 只做插件与命令注册，`zt_sdk.rs` 驱动本机官方零信任客户端的 JSON-RPC（登录/注销/状态）；IM 业务仍全在前端；`mail.rs` 走 IMAP/SMTP 裸 TCP/TLS（前端不碰），邮箱密码由 Rust 明文存 `yx.db` 的 `mail_credentials`（库文件 0600）；`oab.rs` 管企业通讯录的 `oab:*` RPC 与内嵌登录窗口，`contacts_store.rs` 是它的独立缓存库 `contacts.db`；`greet` 是脚手架残留。
 
 ## 参考实现与移植约定
 

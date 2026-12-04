@@ -25,7 +25,9 @@ pub const APP_OPEN_IN_BROWSER: &str = "ui.app_open_in_browser";
 /// 启动时自动检查更新：缺省（`1`）= 检查；`0` = 关闭。
 pub const AUTO_CHECK_UPDATES: &str = "ui.auto_check_updates";
 
-const KNOWN_KEYS: [&str; 9] = [
+pub const UPDATE_ACTION: &str = "ui.update_action";
+
+const KNOWN_KEYS: [&str; 10] = [
     COMPONENT_URL,
     COMPONENT_CACHE_DIR,
     DOWNLOAD_DIR,
@@ -35,6 +37,7 @@ const KNOWN_KEYS: [&str; 9] = [
     MENTION_CENTER,
     APP_OPEN_IN_BROWSER,
     AUTO_CHECK_UPDATES,
+    UPDATE_ACTION,
 ];
 
 /// 数据库位置：系统应用数据目录，不在 `.app` 包内。
@@ -91,6 +94,19 @@ impl Db {
 
     pub fn open(app: &AppHandle) -> Result<Self, String> {
         let path = database_path(app)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| format!("打开配置库失败：{e}"))?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("限制配置库访问权限失败：{e}"))?;
+        }
         let conn = Connection::open(&path).map_err(|e| format!("打开配置库失败：{e}"))?;
         // WAL：读写不互相阻塞；库文件旁会多出 -wal/-shm，备份时一起拷。
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -378,6 +394,18 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("迁移配置库失败：{e}"))?;
     }
+    if version < 5 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS mail_credentials (
+                email    TEXT PRIMARY KEY,
+                password TEXT NOT NULL
+             );
+             PRAGMA user_version = 5;
+             COMMIT;",
+        )
+        .map_err(|e| format!("创建邮箱凭据表失败：{e}"))?;
+    }
     Ok(())
 }
 
@@ -432,6 +460,7 @@ fn platform_default(app: &AppHandle, key: &str) -> Option<String> {
         MENTION_CENTER => "1".to_string(),
         APP_OPEN_IN_BROWSER => "0".to_string(),
         AUTO_CHECK_UPDATES => "1".to_string(),
+        UPDATE_ACTION => "badge".to_string(),
         COMPONENT_URL => default_component_url()?,
         _ => return None,
     })
@@ -522,7 +551,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 4);
+        assert_eq!(version, 5);
 
         // trigram 分词在 bundled SQLite 里可用，且触发器同步写入索引。
         conn.execute(

@@ -38,7 +38,7 @@
 ### 邮件（IMAP/SMTP）
 - 直连 `mail.yuexiu-finance.com`：IMAP 993 隐式 TLS + SMTP 465 隐式 TLS，客户端专用密码
 - Rust 侧 `src-tauri/src/mail.rs`：`mail_verify` / `mail_list` / `mail_body` / `mail_send`，全部在 `spawn_blocking` 里跑，WebView 不碰裸 TCP
-- 密码存系统钥匙串（`keyring`，服务名 `com.tom.YX.mail`），前端只存账号元信息；`mail_clear_password` 可清除
+- 邮箱密码由 Rust 按邮箱写入应用数据目录下的 `yx.db`，以明文保存在数据库中。旧版用户重新登录云上越秀后会写入本地库，`mail_clear_password` 可清除本地凭据
 - 读取统一用 `BODY.PEEK[...]`，看信不会误标已读；列表按序列号倒序分页
 - 正文：`mail-parser` 解析 MIME，优先 HTML；HTML 在 `sandbox` iframe 里渲染，并注入 CSP 默认阻断远程图片与脚本
 - 三列布局：文件夹 / 邮件列表 / 正文详情同时可见，两条分隔条可拖动调整第一、二列宽度（默认都取可调的最小值 150px / 240px，把空间留给正文列；拖动时给正文列留最小宽度）；正文列常驻，点列表即打开，「关闭」收起详情
@@ -70,7 +70,7 @@
 - 待办（Stage 4 硬化）：邮件到达弹系统通知、附件拖拽/图片内联预览；连接池、IMAP 分段取附件、服务端草稿 `APPEND`、离线发件箱已完成，详见 `doc/Coremail并行开发规划.md` W3
 
 ### 日程（CalDAV / iMIP）
-- 账号与密码复用邮件：`mail.account` 的邮箱/服务器 + 系统钥匙串，不新增密码存储
+- 账号与密码复用邮件：`mail.account` 的邮箱/服务器 + 本地邮箱凭据，不新增密码存储
 - 发现走 `PROPFIND /.well-known/caldav` → principal → `calendar-home-set` → 日历集合；Coremail 的 `cas/default` 实测可读
 - 增量同步：集合级 `ctag` 相同直接复用缓存；变化时 `PROPFIND Depth:1` 取每事件 `etag`，只对变化项发 `calendar-multiget`
 - 本地库独立 `calendar.db`（`calendar_store.rs`，v1），与 `mail.db` / `yx.db` 分开，便于并行开发

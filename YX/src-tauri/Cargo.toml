@@ -45,7 +45,6 @@ imap-proto = "0.10"
 native-tls = "0.2"
 lettre = "0.11"
 utf7-imap = "0.3"
-keyring = "4"
 mail-parser = { version = "1", features = ["full_encoding"] }
 # 日程：CalDAV 时间解析与本地时区
 chrono = "0.4"

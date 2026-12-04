@@ -5,7 +5,7 @@
 //! Coremail 已实测支持 `calendar-multiget`（Stage 2 探测，见
 //! `doc/Coremail接入路线决策.md` §6.5）。
 //!
-//! 认证与邮件共用同一把钥匙串密码（`mail::resolve_password`），不新增密码存储。
+//! 认证复用邮件保存在本地数据库的密码（`mail::resolve_password`），不新增密码存储。
 //! 首期展开 `FREQ=DAILY/WEEKLY/MONTHLY` 的 `RRULE`（含 `INTERVAL` / `COUNT` /
 //! `UNTIL` / `BYDAY` / `BYMONTHDAY`）；`RECURRENCE-ID` 覆盖与取消按 UID 对齐。
 
@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use url::Url;
 
+use crate::db::Db;
 use crate::calendar_store::{
     CalendarAttendee, CalendarCollectionRow, CalendarDb, CalendarDraft, CalendarEvent,
     CalendarSyncResult,
@@ -578,10 +579,11 @@ async fn sync_collection(
 
 #[tauri::command]
 pub async fn calendar_verify(
+    credentials: State<'_, Db>,
     account: MailAccount,
     password: Option<String>,
 ) -> Result<CalendarVerify, String> {
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     let client = CaldavClient::new(&account.username, &password)?;
     let discovery = discover(&client, &account.host).await?;
     let mut collections = discovery.collections.clone();
@@ -602,6 +604,7 @@ pub async fn calendar_verify(
 
 #[tauri::command]
 pub async fn calendar_sync(
+    credentials: State<'_, Db>,
     db: State<'_, CalendarDb>,
     account: MailAccount,
     password: Option<String>,
@@ -609,7 +612,7 @@ pub async fn calendar_sync(
     force: Option<bool>,
 ) -> Result<CalendarSyncResult, String> {
     let db = db.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     sync_collection(&db, &account, &password, collection, force.unwrap_or(false)).await
 }
 
@@ -640,6 +643,7 @@ pub async fn calendar_events(
 
 #[tauri::command]
 pub async fn calendar_create(
+    credentials: State<'_, Db>,
     db: State<'_, CalendarDb>,
     account: MailAccount,
     password: Option<String>,
@@ -649,7 +653,7 @@ pub async fn calendar_create(
     if draft.summary.trim().is_empty() {
         return Err("主题不能为空".into());
     }
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     let client = CaldavClient::new(&account.username, &password)?;
     let collection = if collection.ends_with('/') {
         collection
@@ -695,6 +699,7 @@ pub async fn calendar_create(
 
 #[tauri::command]
 pub async fn calendar_update(
+    credentials: State<'_, Db>,
     db: State<'_, CalendarDb>,
     account: MailAccount,
     password: Option<String>,
@@ -704,7 +709,7 @@ pub async fn calendar_update(
     if draft.summary.trim().is_empty() {
         return Err("主题不能为空".into());
     }
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     let existing = db
         .event_by_href(&account.email, &href)?
         .ok_or_else(|| "本地找不到该日程，请先同步".to_string())?;
@@ -745,12 +750,13 @@ pub async fn calendar_update(
 
 #[tauri::command]
 pub async fn calendar_delete(
+    credentials: State<'_, Db>,
     db: State<'_, CalendarDb>,
     account: MailAccount,
     password: Option<String>,
     href: String,
 ) -> Result<(), String> {
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     let existing = db.event_by_href(&account.email, &href)?;
     if href.starts_with("imip:") {
         db.remove_event(&account.email, &href)?;
@@ -774,6 +780,7 @@ pub async fn calendar_delete(
 /// 发送会议邀请（iMIP `METHOD:REQUEST`）。复用邮件 SMTP 传输层。
 #[tauri::command]
 pub async fn calendar_send_invite(
+    credentials: State<'_, Db>,
     db: State<'_, CalendarDb>,
     account: MailAccount,
     password: Option<String>,
@@ -784,7 +791,7 @@ pub async fn calendar_send_invite(
     if to.is_empty() {
         return Err("邀请收件人不能为空".into());
     }
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     let event = db
         .event_by_href(&account.email, &href)?
         .ok_or_else(|| "本地找不到该日程，请先同步".to_string())?;
@@ -828,13 +835,14 @@ pub async fn calendar_send_invite(
 /// 单次改期的撤销（`EXDATE` / 覆盖实例）没有实现。
 #[tauri::command]
 pub async fn calendar_cancel(
+    credentials: State<'_, Db>,
     db: State<'_, CalendarDb>,
     account: MailAccount,
     password: Option<String>,
     href: String,
     message: Option<String>,
 ) -> Result<CalendarCancel, String> {
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     let existing = db
         .event_by_href(&account.email, &href)?
         .ok_or_else(|| "本地找不到该日程，请先同步".to_string())?;
@@ -906,6 +914,7 @@ pub async fn calendar_cancel(
 /// 也允许转发；ORGANIZER 保留原组织者，避免把别人的会议算到自己名下。
 #[tauri::command]
 pub async fn calendar_forward(
+    credentials: State<'_, Db>,
     db: State<'_, CalendarDb>,
     account: MailAccount,
     password: Option<String>,
@@ -921,7 +930,7 @@ pub async fn calendar_forward(
     if invitees.is_empty() {
         return Err("转发收件人不能为空".into());
     }
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     let event = db
         .event_by_href(&account.email, &href)?
         .ok_or_else(|| "本地找不到该日程，请先同步".to_string())?;

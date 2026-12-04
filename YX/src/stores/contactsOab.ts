@@ -260,8 +260,8 @@ export const useContactsOabStore = defineStore('contactsOab', () => {
 
   async function openLogin() {
     sessionError.value = ''
-    // 先尝试用系统钥匙串里的邮箱密码自动登录（隐藏窗口，用户无感）。
-    // 钥匙串里没密码 / 登录失败时回退到手动窗口。
+    // 先尝试用本地库里的邮箱密码自动登录（隐藏窗口，用户无感）。
+    // 没有保存密码 / 登录失败时回退到手动窗口。
     const email = loadAccount()?.email
     if (email) {
       sessionLoading.value = true
@@ -287,7 +287,7 @@ export const useContactsOabStore = defineStore('contactsOab', () => {
         startPolling()
         return
       } catch {
-        // 没有保存密码 / 读钥匙串失败：回退手动窗口
+        // 没有保存密码 / 读取本地凭据失败：回退手动窗口
       } finally {
         sessionLoading.value = false
       }

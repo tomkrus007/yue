@@ -961,7 +961,7 @@ async function submitSetup() {
   }
 }
 
-/** 已保存账号的静默连接（密码从钥匙串取）。 */
+/** 已保存账号的静默连接（密码由 Rust 从本地数据库读取）。 */
 async function connectSaved() {
   if (!account.value) return
   loading.value = true
@@ -2126,9 +2126,9 @@ onUnmounted(() => {
 .attach-chip:hover { background: var(--hover); }
 .attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attach-size { color: var(--text-muted); font-size: 11px; flex-shrink: 0; }
-.mail-html { flex: 1; width: 100%; border: 0; background: #fff; }
+.mail-html { flex: 1; min-height: 0; width: 100%; border: 0; background: #fff; }
 .mail-text {
-  flex: 1; margin: 0; padding: 16px; overflow: auto;
+  flex: 1; min-height: 0; margin: 0; padding: 16px; overflow: auto;
   font: 13px/1.7 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif;
   white-space: pre-wrap; word-break: break-word;
 }

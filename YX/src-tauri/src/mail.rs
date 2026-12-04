@@ -5,7 +5,7 @@
 //!
 //! 约定：
 //! - 只读操作统一用 `BODY.PEEK[...]`，避免看一封邮件就把它标记成已读；
-//! - 密码只进系统钥匙串（`keyring`），前端不落盘、不打印；
+//! - 邮箱密码由 Rust 写入本地 SQLite，不进入日志；
 //! - IMAP 连接由 `mail_transport::ImapPool` 按账号复用，命令都在
 //!   `spawn_blocking` 里跑，不阻塞 Tauri 主线程。
 
@@ -13,6 +13,7 @@ use imap_proto::types::{BodyStructure, SectionPath};
 use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart};
 use lettre::{Message, Transport};
 use mail_parser::DateTime;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::async_runtime::spawn_blocking;
 use tauri::State;
@@ -20,12 +21,11 @@ use utf7_imap::{decode_utf7_imap, encode_utf7_imap};
 
 use crate::calendar::MailCalendar;
 use crate::calendar_store::CalendarDb;
+use crate::db::Db;
 use crate::mail_rules::{self, MailHeaders, RuleAction};
 use crate::mail_store::{ArchiveEntry, MailDb};
 use crate::mail_transport::{smtp_transport, ImapPool, ImapSession};
 
-/// 钥匙串里的服务名；账号名用邮箱（小写）。
-const KEYRING_SERVICE: &str = "com.tom.YX.mail";
 /// 单封正文上限，避免超大邮件把 WebView 顶爆。
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// 取附件时允许整封原始邮件的大小（附件包含在原始邮件里）。
@@ -157,56 +157,62 @@ pub struct SendRequest {
 
 // ---------------------------------------------------------------- 密码
 
-fn keyring_entry(email: &str) -> Result<keyring::Entry, String> {
-    keyring::Entry::new(KEYRING_SERVICE, &email.to_lowercase())
-        .map_err(|e| format!("打开系统钥匙串失败：{e}"))
+fn stored_password(db: &Db, email: &str) -> Result<Option<String>, String> {
+    db.lock()?
+        .query_row(
+            "SELECT password FROM mail_credentials WHERE email = ?1",
+            params![email.to_lowercase()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("读取邮箱凭据失败：{e}"))
 }
 
-/// 入参密码优先；否则从钥匙串取。返回的字符串只活在本次命令里。
-pub(crate) fn resolve_password(email: &str, password: Option<String>) -> Result<String, String> {
+/// 入参密码优先；否则读本地凭据。
+pub(crate) fn resolve_password(
+    db: &Db,
+    email: &str,
+    password: Option<String>,
+) -> Result<String, String> {
     if let Some(value) = password.filter(|p| !p.is_empty()) {
         return Ok(value);
     }
-    match keyring_entry(email)?.get_password() {
-        Ok(value) => Ok(value),
-        Err(keyring::Error::NoEntry) => Err("没有已保存的密码，请重新输入".into()),
-        Err(e) => Err(format!("读取系统钥匙串失败：{e}")),
+    stored_password(db, email)?.ok_or_else(|| "没有已保存的邮箱密码，请重新登录云上越秀".into())
+}
+
+#[tauri::command]
+pub async fn mail_save_password(
+    credentials: State<'_, Db>,
+    email: String,
+    password: String,
+) -> Result<(), String> {
+    if password.is_empty() {
+        return Err("密码不能为空".into());
     }
+    credentials.lock()?
+        .execute(
+            "INSERT INTO mail_credentials (email, password) VALUES (?1, ?2)
+             ON CONFLICT(email) DO UPDATE SET password = excluded.password",
+            params![email.to_lowercase(), password],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("保存邮箱凭据失败：{e}"))
 }
 
 #[tauri::command]
-pub async fn mail_save_password(email: String, password: String) -> Result<(), String> {
-    spawn_blocking(move || {
-        if password.is_empty() {
-            return Err("密码不能为空".to_string());
-        }
-        keyring_entry(&email)?
-            .set_password(&password)
-            .map_err(|e| format!("写入系统钥匙串失败：{e}"))
-    })
-    .await
-    .map_err(|e| format!("保存密码失败：{e}"))?
+pub async fn mail_password_saved(credentials: State<'_, Db>, email: String) -> Result<bool, String> {
+    Ok(stored_password(&credentials, &email)?.is_some())
 }
 
 #[tauri::command]
-pub async fn mail_password_saved(email: String) -> Result<bool, String> {
-    spawn_blocking(move || match keyring_entry(&email)?.get_password() {
-        Ok(_) => Ok(true),
-        Err(keyring::Error::NoEntry) => Ok(false),
-        Err(e) => Err(format!("读取系统钥匙串失败：{e}")),
-    })
-    .await
-    .map_err(|e| format!("检查密码失败：{e}"))?
-}
-
-#[tauri::command]
-pub async fn mail_clear_password(email: String) -> Result<(), String> {
-    spawn_blocking(move || match keyring_entry(&email)?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("清除系统钥匙串失败：{e}")),
-    })
-    .await
-    .map_err(|e| format!("清除密码失败：{e}"))?
+pub async fn mail_clear_password(credentials: State<'_, Db>, email: String) -> Result<(), String> {
+    credentials.lock()?
+        .execute(
+            "DELETE FROM mail_credentials WHERE email = ?1",
+            params![email.to_lowercase()],
+        )
+        .map(|_| ())
+        .map_err(|e| format!("清除邮箱凭据失败：{e}"))
 }
 
 // ---------------------------------------------------------------- IMAP
@@ -485,12 +491,13 @@ content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline';\">\
 
 #[tauri::command]
 pub async fn mail_verify(
+    credentials: State<'_, Db>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
     password: Option<String>,
 ) -> Result<VerifyResult, String> {
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         let mut session = pool.session(&account, &password)?;
         let (folders, delimiter) = list_folders(&mut session)?;
@@ -512,12 +519,13 @@ pub async fn mail_verify(
 /// 只列文件夹（设置页新建/删除/重命名后刷新用），不重复测 SMTP。
 #[tauri::command]
 pub async fn mail_folders(
+    credentials: State<'_, Db>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
     password: Option<String>,
 ) -> Result<VerifyResult, String> {
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         let mut session = pool.session(&account, &password)?;
         let (folders, delimiter) = list_folders(&mut session)?;
@@ -544,6 +552,7 @@ fn encode_folder_path(name: &str) -> String {
 /// 新建文件夹；返回刷新后的可见文件夹列表。
 #[tauri::command]
 pub async fn mail_folder_create(
+    credentials: State<'_, Db>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
     password: Option<String>,
@@ -551,7 +560,7 @@ pub async fn mail_folder_create(
     parent: Option<String>,
 ) -> Result<VerifyResult, String> {
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         let path = encode_folder_path(&name);
         if path.is_empty() {
@@ -579,6 +588,7 @@ pub async fn mail_folder_create(
 /// 删除自定义文件夹。系统文件夹（收件箱/已发送/草稿/已删除/垃圾/归档）一律拒绝。
 #[tauri::command]
 pub async fn mail_folder_delete(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -587,7 +597,7 @@ pub async fn mail_folder_delete(
 ) -> Result<VerifyResult, String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         let mut session = pool.session(&account, &password)?;
         let names = session
@@ -619,6 +629,7 @@ pub async fn mail_folder_delete(
 /// 重命名文件夹；`name` 是当前 IMAP 原始名，`new_name` 是界面上填的新名称。
 #[tauri::command]
 pub async fn mail_folder_rename(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -628,7 +639,7 @@ pub async fn mail_folder_rename(
 ) -> Result<VerifyResult, String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         let mut session = pool.session(&account, &password)?;
         let names = session
@@ -726,6 +737,7 @@ fn fetch_page(
 
 #[tauri::command]
 pub async fn mail_list(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -736,7 +748,7 @@ pub async fn mail_list(
 ) -> Result<MessagePage, String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     let limit = limit.clamp(1, 200);
     spawn_blocking(move || {
         let mut session = pool.session(&account, &password)?;
@@ -761,6 +773,7 @@ pub async fn mail_list(
 /// 增量同步：只拉 `last_uid` 之后的新邮件并写缓存，不返回正文。
 #[tauri::command]
 pub async fn mail_sync(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -770,7 +783,7 @@ pub async fn mail_sync(
 ) -> Result<SyncResult, String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     let limit = limit.clamp(1, 500);
     spawn_blocking(move || {
         let _sync = db.lock_sync()?;
@@ -978,6 +991,7 @@ pub struct RuleReplayResult {
 /// 对当前收件箱补跑一条规则，沿用原有规则优先级和邮件同步游标。
 #[tauri::command]
 pub async fn mail_rule_replay(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -986,7 +1000,7 @@ pub async fn mail_rule_replay(
     const INBOX: &str = "INBOX";
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, None)?;
+    let password = resolve_password(&credentials, &account.email, None)?;
     spawn_blocking(move || {
         let _sync = db.lock_sync()?;
         let rules = db.rules(&account.email)?;
@@ -1049,6 +1063,7 @@ pub async fn mail_rule_replay(
 /// 打开邮件时把服务端旗标置为已读（本地缓存同步更新）。
 #[tauri::command]
 pub async fn mail_mark_seen(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -1058,7 +1073,7 @@ pub async fn mail_mark_seen(
 ) -> Result<(), String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         apply_seen(&pool, &account, &password, &mailbox, uid, true)?;
         db.mark_seen(&account.email, &mailbox, uid, true)
@@ -1070,6 +1085,7 @@ pub async fn mail_mark_seen(
 /// 标记已读 / 未读。
 #[tauri::command]
 pub async fn mail_set_seen(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -1080,7 +1096,7 @@ pub async fn mail_set_seen(
 ) -> Result<(), String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         apply_seen(&pool, &account, &password, &mailbox, uid, seen)?;
         db.mark_seen(&account.email, &mailbox, uid, seen)
@@ -1114,6 +1130,7 @@ fn apply_seen(
 /// 服务端改完再回写缓存，返回缓存里被翻成已读的行数。
 #[tauri::command]
 pub async fn mail_mark_all_seen(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -1122,7 +1139,7 @@ pub async fn mail_mark_all_seen(
 ) -> Result<u32, String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         let mut session = pool.session(&account, &password)?;
         session
@@ -1301,6 +1318,7 @@ fn apply_rule(
 /// `NO` 或网络错误不重试，避免结果未知时复制出第二封。
 #[tauri::command]
 pub async fn mail_move(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -1311,7 +1329,7 @@ pub async fn mail_move(
 ) -> Result<(), String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         if mailbox == target {
             return Ok(());
@@ -1398,6 +1416,7 @@ fn copy_then_delete_set(session: &mut ImapSession, set: &str, target: &str) -> R
 /// 删除邮件：有「已删除」文件夹就移进去，否则原地打 `\Deleted` 并清理。
 #[tauri::command]
 pub async fn mail_delete(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -1407,7 +1426,7 @@ pub async fn mail_delete(
 ) -> Result<(), String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         let mut session = pool.session(&account, &password)?;
         session
@@ -1438,6 +1457,7 @@ pub async fn mail_delete(
 /// 失败时不动本地缓存，由前端重新同步回真实状态；不重放动作，避免「结果未知」时重复复制。
 #[tauri::command]
 pub async fn mail_delete_many(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -1447,7 +1467,7 @@ pub async fn mail_delete_many(
 ) -> Result<u32, String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         let mut unique: Vec<u32> = uids;
         unique.sort_unstable();
@@ -1474,6 +1494,7 @@ pub async fn mail_delete_many(
 /// 清空「已删除」文件夹：只清这个文件夹里的邮件，不动别的文件夹。
 #[tauri::command]
 pub async fn mail_clear_trash(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -1481,7 +1502,7 @@ pub async fn mail_clear_trash(
 ) -> Result<u32, String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         let mut session = pool.session(&account, &password)?;
         let trash = trash_mailbox(&mut session).ok_or_else(|| "找不到「已删除」文件夹".to_string())?;
@@ -1558,6 +1579,7 @@ fn trash_mailbox(session: &mut ImapSession) -> Option<String> {
 
 #[tauri::command]
 pub async fn mail_body(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     calendar_db: State<'_, CalendarDb>,
     pool: State<'_, ImapPool>,
@@ -1569,7 +1591,7 @@ pub async fn mail_body(
     let db = db.inner().clone();
     let calendar_db = calendar_db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         let mut session = pool.session(&account, &password)?;
         session
@@ -1670,6 +1692,7 @@ fn body_from_parsed(uid: u32, parsed: &mail_parser::Message) -> MailBody {
 /// 这样整封很大时也能取附件；定位或下载失败再回落到整封下载。
 #[tauri::command]
 pub async fn mail_attachment_save(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -1681,7 +1704,7 @@ pub async fn mail_attachment_save(
 ) -> Result<u64, String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         let mut session = pool.session(&account, &password)?;
         session
@@ -1739,6 +1762,7 @@ pub async fn mail_attachment_save(
 /// 不会多出第二份。
 #[tauri::command]
 pub async fn mail_archive(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -1748,7 +1772,7 @@ pub async fn mail_archive(
 ) -> Result<u32, String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         if uids.is_empty() {
             return Ok(0);
@@ -2090,11 +2114,11 @@ fn calendar_invite(parsed: &mail_parser::Message) -> Option<String> {
 }
 
 #[tauri::command]
-pub async fn mail_send(request: SendRequest) -> Result<(), String> {
+pub async fn mail_send(credentials: State<'_, Db>, request: SendRequest) -> Result<(), String> {
     if request.to.is_empty() {
         return Err("收件人不能为空".into());
     }
-    let password = resolve_password(&request.account.email, request.password.clone())?;
+    let password = resolve_password(&credentials, &request.account.email, request.password.clone())?;
     spawn_blocking(move || {
         let email = build_message(&request)?;
         let transport = smtp_transport(&request.account, &password)?;
@@ -2121,13 +2145,14 @@ fn send_error(error: lettre::transport::smtp::Error) -> String {
 /// 重试发件箱里的一封：成功就移出发件箱，失败保留并记下原因。
 #[tauri::command]
 pub async fn mail_outbox_send(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     account: MailAccount,
     password: Option<String>,
     id: String,
 ) -> Result<(), String> {
     let db = db.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         let item = db
             .outbox_item(&account.email, &id)?
@@ -2240,6 +2265,7 @@ fn remove_uid(session: &mut ImapSession, uid: u32) -> Result<(), String> {
 /// 同一份草稿重复推送会用固定 `Message-ID` 覆盖旧副本，不会越推越多。
 #[tauri::command]
 pub async fn mail_draft_push(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -2248,7 +2274,7 @@ pub async fn mail_draft_push(
 ) -> Result<DraftSync, String> {
     let db = db.inner().clone();
     let pool = pool.inner().clone();
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         let draft = db
             .draft(&account.email, &id)?
@@ -2310,6 +2336,7 @@ pub async fn mail_draft_push(
 /// 没推过就直接返回，不为此特意连一次 IMAP。
 #[tauri::command]
 pub async fn mail_draft_discard(
+    credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
@@ -2324,7 +2351,7 @@ pub async fn mail_draft_discard(
     if !pushed {
         return Ok(());
     }
-    let password = resolve_password(&account.email, password)?;
+    let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         let message_id = draft_message_id(&account.email, &id);
         let mut session = pool.session(&account, &password)?;
