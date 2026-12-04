@@ -17,7 +17,10 @@ use mail_parser::PartId;
 use percent_encoding::percent_decode_str;
 
 use imap_proto::types::{BodyStructure, MessageSection, SectionPath};
-use lettre::message::{header::ContentType, Attachment, Mailbox, MultiPart, SinglePart};
+use lettre::message::{
+    header::{ContentDisposition, ContentId, ContentType},
+    Attachment, Mailbox, MultiPart, SinglePart,
+};
 use lettre::{Message, Transport};
 use mail_parser::DateTime;
 use rusqlite::{params, OptionalExtension};
@@ -2821,11 +2824,18 @@ fn build_message_with_id(
         // References 是空格分隔的 `<id>` 列表，一次写进同一个头。
         builder = builder.references(request.references.join(" "));
     }
+    // HTML 正文里的 `data:` 图片（签名 logo、粘贴的截图）转成 inline 部件，
+    // 否则多数客户端会直接屏蔽。
+    let (body, inline) = if request.html {
+        extract_inline_images(&request.body)?
+    } else {
+        (request.body.clone(), Vec::new())
+    };
     if request.attachments.is_empty() {
         if request.html {
             // HTML 邮件带一份 text/plain 备选：不支持 HTML 的客户端也能读。
             return builder
-                .multipart(html_body(request))
+                .multipart(html_body(&body, &inline))
                 .map_err(|e| format!("构造邮件失败：{e}"));
         }
         // 必须显式给 text/plain; charset=utf-8：`builder.body(String)` 只写
@@ -2835,7 +2845,7 @@ fn build_message_with_id(
             .map_err(|e| format!("构造邮件失败：{e}"));
     }
     let mut multipart = MultiPart::mixed().multipart(if request.html {
-        html_body(request)
+        html_body(&body, &inline)
     } else {
         MultiPart::mixed().singlepart(SinglePart::plain(request.body.clone()))
     });
@@ -2856,11 +2866,112 @@ fn build_message_with_id(
         .map_err(|e| format!("构造邮件失败：{e}"))
 }
 
+/// 正文内嵌图片：发送时从 `data:` URL 里解出来，改成 `cid:` 引用。
+struct InlineImage {
+    cid: String,
+    mime: &'static str,
+    bytes: Vec<u8>,
+}
+
+/// 正文内嵌图片总字节上限：签名/截图不该把邮件撑爆。
+const MAX_OUTGOING_INLINE_BYTES: usize = 20 * 1024 * 1024;
+
 /// `multipart/alternative`：纯文本备选在前，HTML 在后（客户端取最后一份认识的）。
-fn html_body(request: &SendRequest) -> MultiPart {
-    MultiPart::alternative()
-        .singlepart(SinglePart::plain(html_to_text(&request.body)))
-        .singlepart(SinglePart::html(request.body.clone()))
+///
+/// 有内嵌图片时外面再包一层 `multipart/related`，图片按 `Content-ID` 与正文
+/// 里的 `cid:` 对应。
+fn html_body(body: &str, inline: &[InlineImage]) -> MultiPart {
+    let alternative = MultiPart::alternative()
+        .singlepart(SinglePart::plain(html_to_text(body)))
+        .singlepart(SinglePart::html(body.to_string()));
+    if inline.is_empty() {
+        return alternative;
+    }
+    let mut related = MultiPart::related().multipart(alternative);
+    for image in inline {
+        let content_type = ContentType::parse(image.mime)
+            .unwrap_or_else(|_| ContentType::parse("application/octet-stream").expect("常量 MIME"));
+        related = related.singlepart(
+            SinglePart::builder()
+                .header(content_type)
+                .header(ContentId::from(format!("<{}>", image.cid)))
+                .header(ContentDisposition::inline())
+                .body(image.bytes.clone()),
+        );
+    }
+    related
+}
+
+/// 把 HTML 里的 `data:image/...;base64,...` 抽出来，`src` 换成 `cid:`。
+///
+/// 只认属性值以 `data:image/` 开头、且是 base64 的位图；SVG 等可执行内容一律
+/// 原样保留（前端也不会生成）。
+fn extract_inline_images(html: &str) -> Result<(String, Vec<InlineImage>), String> {
+    const MARKER: &str = "data:image/";
+    let mut out = String::with_capacity(html.len());
+    let mut images: Vec<InlineImage> = Vec::new();
+    let mut cursor = 0usize;
+    let mut total = 0usize;
+    while let Some(rel) = html[cursor..].find(MARKER) {
+        let start = cursor + rel;
+        // 必须是属性值开头（前面紧跟引号）；`url(data:...)` 之类不动。
+        let quote = match html[..start].chars().next_back() {
+            Some(quote @ ('"' | '\'')) => quote,
+            _ => {
+                out.push_str(&html[cursor..start + MARKER.len()]);
+                cursor = start + MARKER.len();
+                continue;
+            }
+        };
+        let Some(end_rel) = html[start..].find(quote) else {
+            break;
+        };
+        let end = start + end_rel;
+        let Some((mime, bytes)) = decode_data_image(&html[start..end]) else {
+            out.push_str(&html[cursor..end]);
+            cursor = end;
+            continue;
+        };
+        total += bytes.len();
+        if total > MAX_OUTGOING_INLINE_BYTES {
+            return Err("正文内嵌图片过大（超过 20 MB），请压缩后再发送".into());
+        }
+        let index = images.len() + 1;
+        let cid = format!("yx-inline-{index}-{}@localhost", inline_cid_stamp());
+        out.push_str(&html[cursor..start]);
+        out.push_str("cid:");
+        out.push_str(&cid);
+        images.push(InlineImage { cid, mime, bytes });
+        cursor = end;
+    }
+    out.push_str(&html[cursor..]);
+    Ok((out, images))
+}
+
+/// `data:image/png;base64,...` → MIME + 字节；不认识的格式返回 `None`。
+fn decode_data_image(url: &str) -> Option<(&'static str, Vec<u8>)> {
+    let (meta, payload) = url.strip_prefix("data:")?.split_once(',')?;
+    let declared = meta.strip_suffix(";base64")?.to_ascii_lowercase();
+    let mime = match declared.as_str() {
+        "image/png" => "image/png",
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/gif" => "image/gif",
+        "image/webp" => "image/webp",
+        "image/bmp" => "image/bmp",
+        _ => return None,
+    };
+    // 有些编辑器会把 base64 折行，去掉空白再解。
+    let cleaned: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    let bytes = STANDARD.decode(cleaned).ok()?;
+    Some((mime, bytes))
+}
+
+/// `Content-ID` 只要求同一封邮件内唯一，用时间戳避免草稿重复推送时冲突。
+fn inline_cid_stamp() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
 }
 
 /// HTML → 纯文本，只求可读：去掉脚本/样式，块级标签换行，反转义常见实体。
@@ -3378,6 +3489,38 @@ mod tests {
         assert!(lower.contains("multipart/alternative"), "{raw}");
         assert!(lower.contains("content-type: text/html; charset=utf-8"), "{raw}");
         assert!(lower.contains("content-type: text/plain; charset=utf-8"), "{raw}");
+    }
+
+    #[test]
+    fn data_url_images_become_inline_parts() {
+        // 1x1 透明 PNG
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let request = SendRequest {
+            account: MailAccount {
+                email: "me@example.com".into(),
+                username: "me@example.com".into(),
+                host: "mail.example.com".into(),
+                imap_port: 993,
+                smtp_port: 465,
+            },
+            password: None,
+            to: vec!["you@example.com".into()],
+            cc: vec![],
+            subject: "签名".into(),
+            body: format!(r#"<p>张三</p><img src="data:image/png;base64,{png}" alt="logo">"#),
+            html: true,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+        };
+        let raw = String::from_utf8_lossy(&build_message(&request).unwrap().formatted()).to_string();
+        assert!(raw.contains("multipart/related"), "{raw}");
+        assert!(raw.contains("Content-ID: <yx-inline-1-"), "{raw}");
+        assert!(raw.contains("cid:yx-inline-1-"), "{raw}");
+        assert!(raw.contains("Content-Disposition: inline"), "{raw}");
+        assert!(!raw.contains("data:image/png"), "{raw}");
+        // 纯文本备选里不该漏出 base64
+        assert!(!raw.contains(png), "{raw}");
     }
 
     #[test]

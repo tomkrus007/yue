@@ -125,7 +125,7 @@
  * `mail:compose-result` 事件刷新草稿与待发送列表。
  * 预填内容由主窗口经 Rust 暂存后按窗口标签取回（见 `services/composeWindow.ts`）。
  */
-import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { open } from '@tauri-apps/plugin-dialog'
 import RecipientField from '../components/RecipientField.vue'
@@ -150,7 +150,7 @@ import { escapeHtml, htmlToText, sanitizeMailHtml, textToHtml } from '../service
 const appWindow = getCurrentWindow()
 const title = ref('写信')
 const account = ref<MailAccount | null>(null)
-/** 当前账号签名：判断「正文只剩签名」时要从正文里剔除。 */
+/** 当前账号签名（HTML，可带图片）：判断「正文只剩签名」时要从正文里剔除。 */
 const signature = ref('')
 
 const draftId = ref('')
@@ -202,12 +202,34 @@ function splitAddresses(value: string): string[] {
     .filter(Boolean)
 }
 
+/** 签名的可见文字：纯文本模式判空时用。 */
+const signatureText = computed(() => htmlToText(signature.value))
+
 function bodyWithoutSignature(text: string): string {
-  const sig = signature.value.trim()
+  const sig = signatureText.value.trim()
   if (!sig) return text
   const index = text.indexOf(sig)
   if (index < 0) return text
   return `${text.slice(0, index)}${text.slice(index + sig.length)}`
+}
+
+/** 去掉开头连续的空白段落（新建邮件在签名前留出的空行）。 */
+function trimLeadingBlankBlocks(markup: string): string {
+  let rest = markup.trimStart()
+  for (;;) {
+    const next = rest.replace(/^<p\b[^>]*>\s*(?:<br\s*\/?>)?\s*<\/p>\s*/i, '')
+    if (next === rest) return rest
+    rest = next
+  }
+}
+
+/** 去掉正文开头的签名 HTML（写信/回复时签名固定插在最前面，写信前面还留有空白行）。 */
+function stripSignatureHtml(markup: string): string {
+  const sig = signature.value.trim()
+  if (!sig) return markup
+  const body = trimLeadingBlankBlocks(markup)
+  if (!body.startsWith(sig)) return markup
+  return body.slice(sig.length).replace(/^(?:<br\s*\/?>|\s)+/i, '')
 }
 
 /** 编辑器 HTML 的可见文字；图片等无文字内容也算有正文。 */
@@ -215,20 +237,19 @@ function htmlText(): string {
   return htmlToText(html.value)
 }
 
-/** 当前模式下的可见文字。 */
-function currentText(): string {
-  return htmlMode.value ? htmlText() : plain.value
-}
-
 const EMPTY_HTML = /^(?:<br\s*\/?>)*\s*$/i
 
 function hasContent(): boolean {
+  // 签名里有图片时纯文本判空会失效，所以先按 HTML 前缀把签名整段剔掉。
+  const rest = htmlMode.value ? stripSignatureHtml(html.value) : ''
+  const restText = htmlMode.value ? bodyWithoutSignature(htmlToText(rest)) : ''
   return Boolean(
     to.value ||
       cc.value ||
       subject.value ||
-      bodyWithoutSignature(currentText()).trim() ||
-      (htmlMode.value && !EMPTY_HTML.test(html.value) && /<img\b/i.test(html.value)) ||
+      (htmlMode.value
+        ? restText.trim() || (!EMPTY_HTML.test(rest) && /<img\b/i.test(rest))
+        : bodyWithoutSignature(plain.value).trim()) ||
       attachments.value.length,
   )
 }
@@ -585,7 +606,7 @@ onMounted(async () => {
     }
     title.value = seed.title
     account.value = seed.account
-    signature.value = seed.signature
+    signature.value = seed.signatureHtml
     draftId.value = seed.draftId
     to.value = seed.to
     cc.value = seed.cc

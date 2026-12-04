@@ -35,6 +35,12 @@ const paths: Record<string, string> = {
   ordered: 'M9 5h11M9 12h11M9 19h11M3 4l1-1v5m-1 4h2v2l-2 2h2',
   quote: 'M3 6h7v7l-4 5M14 6h7v7l-4 5M3 6v7h7m4-7v7h7',
   link: 'M10 13l4-4m-6 7-2 2a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0m4 0 2-2a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0',
+  image: 'M3 5h18v14H3zM3 16l5-5 4 4 3-3 6 6M8 9h.01',
+  floatLeft: 'M4 5h8v8H4zM14 7h6M14 11h6M4 17h16M4 21h10',
+  floatRight: 'M12 5h8v8h-8zM4 7h6M4 11h6M4 17h16M10 21h10',
+  alignLeft: 'M4 6h16M4 12h10M4 18h16',
+  alignCenter: 'M4 6h16M7 12h10M4 18h16',
+  alignRight: 'M4 6h16M10 12h10M4 18h16',
 }
 </script>
 
