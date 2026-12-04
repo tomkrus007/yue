@@ -13,8 +13,8 @@ export interface ComposeSeed {
   /** 窗口标题：写信 / 编辑草稿 / 回复 / 转发。 */
   title: string
   account: MailAccount
-  /** 当前账号签名，写信窗口判断「正文只剩签名」时要用。 */
-  signature: string
+  /** 当前账号签名（HTML，可带内嵌图片），写信窗口判断「正文只剩签名」时要用。 */
+  signatureHtml: string
   draftId: string
   to: string
   cc: string

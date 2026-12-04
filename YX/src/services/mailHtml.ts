@@ -199,6 +199,79 @@ function filterStyle(style: string): string {
 }
 
 /**
+ * 净化签名 HTML。
+ *
+ * 签名由用户自己编辑，允许保留图片（粘贴/拖入的 `data:` 图片和 http(s) 图片），
+ * 但脚本、表单、iframe、事件属性仍然挡掉。图片只认位图，SVG 等可执行内容丢弃。
+ */
+export function sanitizeSignatureHtml(html: string): string {
+  let doc: Document
+  try {
+    doc = new DOMParser().parseFromString(String(html), 'text/html')
+  } catch {
+    return textToHtml(String(html))
+  }
+  const out = document.createElement('div')
+  const allowed = new Set([...ALLOWED_TAGS, 'IMG'])
+
+  const walk = (node: Node, parent: HTMLElement) => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        parent.appendChild(document.createTextNode(child.nodeValue ?? ''))
+        continue
+      }
+      if (!(child instanceof HTMLElement)) continue
+      const tag = child.tagName
+      if (DROP_TAGS.has(tag)) continue
+      if (!allowed.has(tag)) {
+        walk(child, parent)
+        continue
+      }
+      if (tag === 'IMG') {
+        const src = (child.getAttribute('src') ?? '').trim()
+        if (!/^(?:data:image\/(?:png|jpe?g|gif|webp|bmp);base64,|https?:\/\/)/i.test(src)) continue
+        const img = document.createElement('img')
+        img.setAttribute('src', src)
+        const alt = (child.getAttribute('alt') ?? '').trim()
+        if (alt) img.setAttribute('alt', alt)
+        const width = (child.getAttribute('width') ?? '').trim()
+        if (/^\d+$/.test(width)) img.setAttribute('width', width)
+        const height = (child.getAttribute('height') ?? '').trim()
+        if (/^\d+$/.test(height)) img.setAttribute('height', height)
+        const style = filterStyle(child.getAttribute('style') ?? '')
+        if (style) img.setAttribute('style', style)
+        parent.appendChild(img)
+        continue
+      }
+      const safe = document.createElement(tag.toLowerCase())
+      for (const attr of Array.from(child.attributes)) {
+        const name = attr.name.toLowerCase()
+        if (!ALLOWED_ATTRS.has(name)) continue
+        if (name === 'style') {
+          const style = filterStyle(attr.value)
+          if (style) safe.setAttribute('style', style)
+          continue
+        }
+        if (name === 'href') {
+          const href = attr.value.trim()
+          if (!/^(https?:|mailto:)/i.test(href)) continue
+          safe.setAttribute('href', href)
+          safe.setAttribute('target', '_blank')
+          safe.setAttribute('rel', 'noopener noreferrer')
+          continue
+        }
+        safe.setAttribute(name, attr.value)
+      }
+      walk(child, safe)
+      parent.appendChild(safe)
+    }
+  }
+
+  walk(doc.body, out)
+  return out.innerHTML
+}
+
+/**
  * 净化引用邮件的 HTML。
  *
  * 只保留排版标签和安全的行内样式；链接限定 http/https/mailto。脚本、表单、

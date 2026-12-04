@@ -23,8 +23,8 @@ pub struct ComposeSeed {
     /// 窗口标题：写信 / 编辑草稿 / 回复 / 转发。
     pub title: String,
     pub account: MailAccount,
-    /// 当前账号签名；写信窗口用它判断正文是不是「只剩签名」。
-    pub signature: String,
+    /// 当前账号签名（HTML，可带内嵌图片）；写信窗口用它判断正文是不是「只剩签名」。
+    pub signature_html: String,
     pub draft_id: String,
     pub to: String,
     pub cc: String,

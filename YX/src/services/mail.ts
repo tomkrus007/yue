@@ -5,6 +5,7 @@
  * 后续邮件命令由 Rust 直接读取凭据。邮箱本地部分与登录名相同，域名不同（`@yuexiu-finance.com`）。
  */
 import { invoke } from '@tauri-apps/api/core'
+import { htmlToText, textToHtml } from './mailHtml'
 
 export interface MailAccount {
   email: string
@@ -205,19 +206,32 @@ export function clearAccount(): void {
 }
 
 const SIGNATURE_PREFIX = 'mail.signature.'
+const SIGNATURE_HTML_PREFIX = 'mail.signatureHtml.'
 
-/** 自定义签名（按邮箱隔离，纯文本）；没设置过返回空串。 */
-export function loadSignature(accountId: string): string {
+/** 自定义签名（HTML，可带内嵌图片）；没设置过时把旧的纯文本签名转成 HTML。 */
+export function loadSignatureHtml(accountId: string): string {
   if (!accountId) return ''
-  return localStorage.getItem(`${SIGNATURE_PREFIX}${accountId.toLowerCase()}`) ?? ''
+  const id = accountId.toLowerCase()
+  const stored = localStorage.getItem(`${SIGNATURE_HTML_PREFIX}${id}`)
+  if (stored !== null) return stored
+  const legacy = localStorage.getItem(`${SIGNATURE_PREFIX}${id}`)
+  return legacy ? textToHtml(legacy) : ''
 }
 
-/** 保存自定义签名；空串等同不启用。 */
-export function saveSignature(accountId: string, text: string): void {
+/** 保存自定义签名；只有空白/换行等同不启用，只有图片也算有内容。 */
+export function saveSignatureHtml(accountId: string, html: string): void {
   if (!accountId) return
-  const key = `${SIGNATURE_PREFIX}${accountId.toLowerCase()}`
-  if (text.trim()) localStorage.setItem(key, text)
-  else localStorage.removeItem(key)
+  const id = accountId.toLowerCase()
+  const htmlKey = `${SIGNATURE_HTML_PREFIX}${id}`
+  const meaningful = html.trim() && (htmlToText(html).trim() || /<img\b/i.test(html))
+  if (meaningful) {
+    localStorage.setItem(htmlKey, html)
+    // 旧纯文本签名已被 HTML 版取代，删掉避免两处内容不一致。
+    localStorage.removeItem(`${SIGNATURE_PREFIX}${id}`)
+  } else {
+    localStorage.removeItem(htmlKey)
+    localStorage.removeItem(`${SIGNATURE_PREFIX}${id}`)
+  }
 }
 
 function call<T>(action: string, command: string, args?: Record<string, unknown>): Promise<T> {

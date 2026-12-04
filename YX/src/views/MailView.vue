@@ -159,7 +159,7 @@
               class="msg-row"
               :class="{ unread: groupHasUnread(group), active: isCurrentGroup(group), chosen: groupChosen(group), threaded: group.items.length > 1 }"
               :data-mail-keys="JSON.stringify(groupKeys(group))"
-              @click="group.items.length > 1 ? toggleThread(group.key) : openMessage(group.items[0])"
+              @click="openGroup(group)"
             >
               <span class="dot" aria-hidden="true"></span>
               <div class="msg-main">
@@ -321,7 +321,7 @@
 
     <!-- 账号设置 -->
     <div v-if="setup.open" class="modal-backdrop" @click.self="setup.open = false">
-      <form class="modal" @submit.prevent="submitSetup">
+      <form class="modal mail-setup" @submit.prevent="submitSetup">
         <h3>邮箱账号</h3>
         <p class="hint">
           邮箱与云上越秀共用同一套账号密码，登录云上越秀后自动同步，无需单独填写密码。
@@ -330,16 +330,18 @@
           邮箱
           <input v-model.trim="setup.email" type="email" required placeholder="you@yuexiu-finance.com" />
         </label>
-        <label>
-          邮件签名
-          <textarea
-            :value="setup.signature"
-            rows="4"
+        <div class="signature-field">
+          <span class="signature-label">邮件签名</span>
+          <SignatureEditor
+            :model-value="setup.signature"
             placeholder="例如：&#10;张三&#10;投资部 · 020-12345678"
-            @input="onSignatureInput"
-          ></textarea>
-        </label>
-        <p class="hint">签名保存在本机，自动加在邮件正文末尾；回复/转发时加在引用内容之前。</p>
+            @update:model-value="onSignatureChange"
+          />
+          <p v-if="signatureError" class="hint signature-error">{{ signatureError }}</p>
+        </div>
+        <p class="hint">
+          所见即所得：可直接排版文字、插入图片。图片支持粘贴或拖进来，保存在本机，自动加在邮件正文末尾；回复/转发时加在引用内容之前。
+        </p>
         <label>
           「已删除」保留天数
           <input v-model.number="setup.trashRetentionDays" type="number" min="1" max="36500" step="1" required />
@@ -407,6 +409,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { save } from '@tauri-apps/plugin-dialog'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import SideNav from '../components/SideNav.vue'
+import SignatureEditor from '../components/SignatureEditor.vue'
 import MailAddresses from '../components/MailAddresses.vue'
 import MailFoldersDialog from '../components/MailFoldersDialog.vue'
 import MailRulesDialog from '../components/MailRulesDialog.vue'
@@ -441,11 +444,11 @@ import {
   mailSync,
   mailThread,
   mailVerify,
-  loadSignature,
+  loadSignatureHtml,
   loadTrashRetentionDays,
   pickInbox,
   saveAccount,
-  saveSignature,
+  saveSignatureHtml,
   saveTrashRetentionDays,
   type MailAccount,
   type MailAttachment,
@@ -482,8 +485,10 @@ const listWidth = ref(240)
 /** 拖动分隔条期间禁用正文 iframe 的指针事件，否则指针进入 iframe 后收不到移动事件。 */
 const resizing = ref(false)
 const account = ref<MailAccount | null>(loadAccount())
-/** 当前账号的自定义签名（纯文本），写信/回复时拼进正文。 */
-const signature = ref(loadSignature(account.value?.email ?? ''))
+/** 当前账号的自定义签名（HTML，可带图片），写信/回复时拼进正文。 */
+const signature = ref(loadSignatureHtml(account.value?.email ?? ''))
+/** 签名保存失败提示（localStorage 配额满等）。 */
+const signatureError = ref('')
 const folders = ref<MailFolder[]>([])
 const mailbox = ref('')
 const messages = ref<MailSummary[]>([])
@@ -872,6 +877,22 @@ function toggleThread(key: string) {
 }
 
 /**
+ * 点击会话行：单封直接打开；折叠的会话展开并顺带打开最新一封，
+ * 免得用户还要在展开后的列表里再点一次。已展开的会话只负责收起。
+ */
+function openGroup(group: MailThread) {
+  if (group.items.length === 1) {
+    void openMessage(group.items[0])
+    return
+  }
+  const expanded = isExpanded(group.key)
+  toggleThread(group.key)
+  if (expanded) return
+  const latest = latestOf(group)
+  if (!isCurrentItem(latest)) void openMessage(latest)
+}
+
+/**
  * 用当前页的会话键回查本地缓存：同一会话在更早的页、或「已发送」等其它文件夹的邮件。
  * 只查本地库；没同步过的文件夹自然查不到，下一次翻页/刷新会再查一遍。
  */
@@ -1013,16 +1034,40 @@ function savedMailbox(): string {
   return localStorage.getItem(`yx.mail.mailbox.${email.toLowerCase()}`) || ''
 }
 
-/** 签名边输入边存本机，不必重新连接邮箱。 */
-function onSignatureInput(event: Event) {
-  const text = (event.target as HTMLTextAreaElement).value
-  setup.signature = text
-  signature.value = text
-  saveSignature(setup.email.trim() || account.value?.email || '', text)
+/** 签名边输入边存本机；大图签名写入较慢，先防抖 300ms。 */
+let signatureSaveTimer: ReturnType<typeof setTimeout> | undefined
+
+function persistSignature(html: string) {
+  signatureError.value = ''
+  try {
+    saveSignatureHtml(setup.email.trim() || account.value?.email || '', html)
+  } catch {
+    signatureError.value = '签名保存失败：图片可能太大，换一张更小的图片再试。'
+  }
+}
+
+function onSignatureChange(html: string) {
+  setup.signature = html
+  signature.value = html
+  if (signatureSaveTimer) clearTimeout(signatureSaveTimer)
+  signatureSaveTimer = setTimeout(() => {
+    signatureSaveTimer = undefined
+    persistSignature(html)
+  }, 300)
+}
+
+/** 提交/切账号前把还没落盘的签名写完，避免 loadSignatureHtml 读到旧值。 */
+function flushSignatureSave() {
+  if (!signatureSaveTimer) return
+  clearTimeout(signatureSaveTimer)
+  signatureSaveTimer = undefined
+  persistSignature(setup.signature)
 }
 
 function openSetup() {
+  flushSignatureSave()
   setup.open = true
+  signatureError.value = ''
   setup.email = account.value?.email ?? setup.email
   setup.username = account.value?.username ?? setup.username
   setup.host = account.value?.host ?? setup.host
@@ -1034,6 +1079,7 @@ function openSetup() {
 
 async function submitSetup() {
   clearTips()
+  flushSignatureSave()
   const email = setup.email.trim()
   if (!email) return
   busy.value = true
@@ -1051,7 +1097,7 @@ async function submitSetup() {
     saveTrashRetentionDays(email, setup.trashRetentionDays)
     folders.value = result.folders
     saveFolderCache(result.folders)
-    signature.value = loadSignature(email)
+    signature.value = loadSignatureHtml(email)
     setup.signature = signature.value
     setup.open = false
     // 账号变更后重启全局角标轮询，立刻按新账号统计未读。
@@ -1709,7 +1755,7 @@ function openComposeWindowWith(input: {
   const seed: ComposeSeed = {
     title: input.title,
     account: current,
-    signature: signature.value,
+    signatureHtml: signature.value,
     draftId: input.draftId ?? '',
     to: input.to ?? '',
     cc: input.cc ?? '',
@@ -1728,7 +1774,7 @@ function openComposeWindowWith(input: {
 
 function openCompose() {
   clearTips()
-  openComposeWindowWith({ title: '写信', body: signatureHtml(), html: true })
+  openComposeWindowWith({ title: '写信', body: newMailBody(), html: true })
 }
 
 /** 打开本地草稿继续写（同一封草稿重复点击只会聚焦已开的窗口）。 */
@@ -1767,10 +1813,19 @@ function replyAllTo(body: MailBody) {
   fillReply(body, body.cc, to.join(', '))
 }
 
-/** 签名转 HTML（纯文本签名要转义），放在引用内容之前。 */
+/** 签名 HTML 后面空两行，和正文隔开；纯文本签名在保存时已经转成 HTML。 */
 function signatureHtml(): string {
-  const text = signature.value.trim()
-  return text ? `${textToHtml(text)}<br><br>` : ''
+  const html = signature.value.trim()
+  return html ? `${html}<br><br>` : ''
+}
+
+/** 新建邮件时签名前面留出的空行数：让用户从第一行开始写正文。 */
+const NEW_MAIL_BLANK_LINES = 3
+
+/** 新建邮件正文：签名不顶第一行，前面空几行给用户写正文；没有签名就不留空行。 */
+function newMailBody(): string {
+  const sig = signatureHtml()
+  return sig ? `${'<p><br></p>'.repeat(NEW_MAIL_BLANK_LINES)}${sig}` : ''
 }
 
 /** 回复 / 回复所有共用：签名在引用原文之前；原邮件是 HTML 时保留排版。 */
@@ -1973,7 +2028,7 @@ onMounted(async () => {
       account.value = derived
       saveAccount(derived)
       // 账号刚推导出来时同步一次签名（切换账号后不应沿用上一个人的）。
-      signature.value = loadSignature(derived.email)
+      signature.value = loadSignatureHtml(derived.email)
       setup.signature = signature.value
     } else {
       openSetup()
@@ -1997,12 +2052,13 @@ onMounted(async () => {
   // 通讯录里的「写邮件」：带邮箱跳过来，直接开写信窗口把收件人填好
   const target = typeof route.query.to === 'string' ? route.query.to.trim() : ''
   if (target) {
-    openComposeWindowWith({ title: '写信', to: target, body: signatureHtml(), html: true })
+    openComposeWindowWith({ title: '写信', to: target, body: newMailBody(), html: true })
     void router.replace({ path: '/mail' })
   }
 })
 
 onUnmounted(() => {
+  flushSignatureSave()
   setMailPageActive(false)
   if (pollTimer) clearInterval(pollTimer)
   pollTimer = undefined
@@ -2260,6 +2316,10 @@ onUnmounted(() => {
   display: flex; flex-direction: column; gap: 10px;
 }
 .modal h3 { font-size: 15px; font-weight: 600; }
+.modal.mail-setup { width: 520px; }
+.signature-field { display: flex; flex-direction: column; gap: 5px; }
+.signature-label { font-size: 12px; color: var(--text-muted); }
+.signature-error { color: var(--danger); }
 .modal label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-muted); }
 .modal input, .modal textarea {
   border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px;
