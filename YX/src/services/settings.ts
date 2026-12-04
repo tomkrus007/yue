@@ -22,6 +22,7 @@ export const SETTING_KEYS = {
   appOpenInBrowser: 'ui.app_open_in_browser',
   /** '0' = 启动时不自动检查更新；缺省 = 自动检查。 */
   autoCheckUpdates: 'ui.auto_check_updates',
+  updateAction: 'ui.update_action',
 } as const
 
 export async function settingsGetAll(): Promise<SettingView[]> {

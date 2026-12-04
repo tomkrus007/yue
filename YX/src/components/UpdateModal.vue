@@ -20,7 +20,7 @@
         <label class="row">
           <span class="row-text">
             <strong>自动检查更新</strong>
-            <small>启动后自动检查 GitHub Release 上的新版本，只提示、不自动安装。</small>
+            <small>应用启动后自动检查新版本。</small>
           </span>
           <input
             type="checkbox"
@@ -31,30 +31,43 @@
           />
         </label>
 
+        <label v-if="prefs.autoCheckUpdates" class="row">
+          <strong>发现新版本时</strong>
+          <select class="update-action" :value="prefs.updateAction" @change="changeUpdateAction">
+            <option value="silent">后台静默更新</option>
+            <option value="prompt">弹出窗口确认更新</option>
+            <option value="badge">仅红点提醒</option>
+          </select>
+        </label>
+
         <div class="row column">
           <div class="row-actions">
             <button
               class="primary"
-              :disabled="busy"
+              :disabled="updates.busy || updates.state === 'restart-required'"
               @click="checkUpdates"
             >检查更新</button>
           </div>
 
           <p v-if="updates.state === 'checking'" class="muted">正在检查更新…</p>
           <p v-else-if="updates.state === 'up-to-date'" class="muted">已是最新版本。</p>
-          <div v-else-if="updates.state === 'available'" class="update-available">
+          <div v-else-if="updates.canInstall" class="update-available">
             <p>
               发现新版本 <strong>{{ updates.info?.version }}</strong>
               <template v-if="updates.info?.date">（{{ updates.info?.date?.slice(0, 10) }}）</template>
             </p>
             <p v-if="updates.info?.body" class="update-notes">{{ updates.info.body }}</p>
-            <button class="primary" @click="installUpdate">下载并安装</button>
+            <button class="primary" @click="installUpdate">{{ updates.state === 'error' ? '重试下载并安装' : '下载并安装' }}</button>
           </div>
           <div v-else-if="updates.state === 'downloading'" class="muted">
             正在下载… {{ formatBytes(updates.downloaded) }}<template v-if="updates.total"> / {{ formatBytes(updates.total) }}</template>
           </div>
           <p v-else-if="updates.state === 'installing'" class="muted">正在安装，完成后将重启应用…</p>
-          <p v-else-if="updates.state === 'error'" class="status error">{{ updates.error }}</p>
+          <div v-else-if="updates.state === 'restart-required'" class="update-available">
+            <p>更新已安装，请重启应用。</p>
+            <button class="primary" @click="updates.restart()">重启应用</button>
+          </div>
+          <p v-if="updates.error" class="status error">{{ updates.error }}</p>
         </div>
       </div>
 
@@ -69,9 +82,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 import { getVersion } from '@tauri-apps/api/app'
-import { usePreferencesStore } from '../stores/preferences'
+import { usePreferencesStore, type UpdateAction } from '../stores/preferences'
 import { useUiStore } from '../stores/ui'
 import { useUpdatesStore } from '../stores/updates'
 
@@ -82,8 +95,6 @@ const panel = ref<HTMLElement | null>(null)
 const appVersion = ref('')
 const note = ref('')
 const noteKind = ref<'ok' | 'error'>('ok')
-
-const busy = computed(() => ['checking', 'downloading', 'installing'].includes(updates.state))
 
 onMounted(async () => {
   await prefs.load()
@@ -105,6 +116,22 @@ async function toggleAutoCheck(event: Event) {
     input.checked = prefs.autoCheckUpdates
     note.value = `保存失败：${errorText(error)}`
     noteKind.value = 'error'
+  }
+}
+
+async function changeUpdateAction(event: Event) {
+  const select = event.target as HTMLSelectElement
+  select.disabled = true
+  try {
+    await prefs.setUpdateAction(select.value as UpdateAction)
+    note.value = '已保存更新方式'
+    noteKind.value = 'ok'
+  } catch (error) {
+    select.value = prefs.updateAction
+    note.value = `保存失败：${errorText(error)}`
+    noteKind.value = 'error'
+  } finally {
+    select.disabled = false
   }
 }
 
@@ -172,6 +199,7 @@ h3 { font-size: 16px; }
 .row.column { flex-direction: column; align-items: stretch; gap: 10px; }
 .row-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .row-text small { color: var(--text-muted); font-size: 12px; line-height: 1.5; }
+.update-action { width: auto; }
 .row-actions { display: flex; gap: 8px; }
 .update-available { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .update-notes {
