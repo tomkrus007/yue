@@ -157,7 +157,7 @@
           <li v-for="group in displayConversations" :key="group.key" class="thread">
             <div
               class="msg-row"
-              :class="{ unread: groupHasUnread(group), active: isCurrentGroup(group), chosen: groupChosen(group) }"
+              :class="{ unread: groupHasUnread(group), active: isCurrentGroup(group), chosen: groupChosen(group), threaded: group.items.length > 1 }"
               :data-mail-keys="JSON.stringify(groupKeys(group))"
               @click="group.items.length > 1 ? toggleThread(group.key) : openMessage(group.items[0])"
             >
@@ -2154,7 +2154,8 @@ onUnmounted(() => {
 .msg-list { list-style: none; user-select: none; }
 .local-drafts { user-select: none; }
 .msg-row, .thread-items li {
-  display: flex; gap: 10px; padding: 10px 16px;
+  position: relative;
+  display: flex; gap: 8px; padding: 10px;
   border-bottom: 1px solid var(--divider); cursor: pointer;
 }
 .msg-row:hover, .thread-items li:hover { background: var(--hover); }
@@ -2168,15 +2169,26 @@ onUnmounted(() => {
   padding: 0; background: transparent; color: var(--text-muted);
   opacity: 0; pointer-events: none;
 }
+/* 邮件列表里的删除按钮脱离文档流，悬停时浮在日期上，宽度全让给文字 */
+.msg-row > .row-delete, .thread-items li > .row-delete {
+  position: absolute; top: 6px; right: 4px; flex: none;
+  display: flex; align-items: center; justify-content: center;
+}
+.msg-row.threaded > .row-delete { right: 26px; }
 .msg-row:hover > .row-delete, .thread-items li:hover > .row-delete,
 .draft-list li:hover > .row-delete, .row-delete:focus-visible {
   opacity: 1; pointer-events: auto;
 }
+/* 删除进行中时列表里的按钮是浮在日期上的，别让 disabled 的半透明图标压住日期 */
+.msg-row > .row-delete:disabled,
+.thread-items li > .row-delete:disabled { opacity: 0; }
+/* 按钮浮在日期位置，悬停时把日期让出来，避免图标压在文字上 */
+.msg-row:hover .date, .thread-items li:hover .date { opacity: 0; }
 .row-delete:hover { color: var(--danger); background: var(--danger-soft); }
 .msg-row.unread .subject, .thread-items li.unread .subject { font-weight: 600; }
 .msg-row.unread .from, .thread-items li.unread .from { color: var(--text); }
 .thread-items { list-style: none; background: var(--panel); }
-.thread-items li { padding-left: 38px; border-bottom-color: transparent; }
+.thread-items li { padding-left: 32px; border-bottom-color: transparent; }
 .thread-count {
   display: inline-block; margin-left: 6px; padding: 0 5px;
   min-width: 16px; height: 15px; line-height: 15px; border-radius: 8px;
