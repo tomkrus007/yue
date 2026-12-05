@@ -5,6 +5,7 @@ import { defineStore } from 'pinia'
 export const useUiStore = defineStore('ui', () => {
   const settingsOpen = ref(false)
   const updateOpen = ref(false)
+  const globalSearchOpen = ref(false)
 
   function openSettings() {
     settingsOpen.value = true
@@ -22,5 +23,23 @@ export const useUiStore = defineStore('ui', () => {
     updateOpen.value = false
   }
 
-  return { settingsOpen, updateOpen, openSettings, closeSettings, openUpdate, closeUpdate }
+  function openGlobalSearch() {
+    globalSearchOpen.value = true
+  }
+
+  function closeGlobalSearch() {
+    globalSearchOpen.value = false
+  }
+
+  return {
+    settingsOpen,
+    updateOpen,
+    globalSearchOpen,
+    openSettings,
+    closeSettings,
+    openUpdate,
+    closeUpdate,
+    openGlobalSearch,
+    closeGlobalSearch,
+  }
 })

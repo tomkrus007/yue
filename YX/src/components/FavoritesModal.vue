@@ -29,13 +29,16 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import MessageContent from './MessageContent.vue'
 import { fmtMsgTime } from '../services/im/content'
 import { favoriteContent, favoriteMessageType, favoriteMessageLocations, type Favorite, type FavoriteMessageLocation } from '../services/im/favorites'
 import { useFavoritesStore } from '../stores/favorites'
 
-const props = withDefaults(defineProps<{ messages?: FavoriteMessageLocation[] }>(), { messages: () => [] })
+const props = withDefaults(
+  defineProps<{ messages?: FavoriteMessageLocation[]; initialKeyword?: string }>(),
+  { messages: () => [], initialKeyword: '' },
+)
 const emit = defineEmits<{
   close: []
   preview: [payload: { url: string; name: string }]
@@ -72,7 +75,18 @@ function locate(item: Favorite) {
     ? `找到 ${candidates.value.length} 条相同内容，请选择原消息，不会自动打开第一条。`
     : '当前已加载消息中未找到对应原消息。可先加载目标会话历史，再回到收藏重试定位。'
 }
-onMounted(() => { searchInput.value?.focus(); void refresh() })
+onMounted(() => {
+  if (props.initialKeyword) keyword.value = props.initialKeyword
+  searchInput.value?.focus()
+  void refresh()
+})
+
+watch(
+  () => props.initialKeyword,
+  (value) => {
+    if (value) keyword.value = value
+  },
+)
 </script>
 
 <style scoped>

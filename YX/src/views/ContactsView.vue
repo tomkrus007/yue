@@ -21,7 +21,7 @@
         </div>
       </header>
 
-      <EnterpriseContacts v-if="tab === 'org'" @compose="composeTo" />
+      <EnterpriseContacts v-if="tab === 'org'" :focus-email="focusEmail" @compose="composeTo" />
 
       <div v-else class="contacts-body" :style="bodyStyle">
         <!-- 左栏：列表 -->
@@ -148,8 +148,8 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, computed, onMounted, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import SideNav from '../components/SideNav.vue'
 import CreateGroupModal from '../components/CreateGroupModal.vue'
 import ContactDetailPanel from '../components/ContactDetailPanel.vue'
@@ -166,7 +166,10 @@ const im = useImStore()
 const createOpen = ref(false)
 /** 顶部两栏：IM 联系人与企业通讯录（后者是 Coremail 组织树） */
 const tab = ref<'mine' | 'org'>('mine')
+const route = useRoute()
 const router = useRouter()
+/** 全局搜索深链：/contacts?oab=<email> 直接打开企业通讯录成员。 */
+const focusEmail = ref('')
 const keyword = ref('')
 let timer: ReturnType<typeof setTimeout> | null = null
 /** 联系人分栏宽度（可拖动 PaneResizer 调整） */
@@ -181,13 +184,26 @@ const groupsOnly = computed(() => im.contacts.filter((c) => c.kind === 'group'))
 /** 当前选中（右栏展示）的联系人/群组 */
 const selected = ref<ContactEntry | null>(null)
 
+function applyOabDeepLink(): void {
+  const email = String(route.query.oab || '').trim()
+  if (!email) return
+  tab.value = 'org'
+  focusEmail.value = email
+}
+
 onMounted(() => {
   if (!auth.isLoggedIn) {
     router.replace('/login')
     return
   }
+  applyOabDeepLink()
   if (im.contacts.length === 0 && !im.contactsLoading) im.loadContacts()
 })
+
+watch(
+  () => route.query.oab,
+  () => applyOabDeepLink(),
+)
 
 function onInput() {
   if (timer) clearTimeout(timer)

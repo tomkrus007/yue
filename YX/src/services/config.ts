@@ -26,6 +26,8 @@ export interface AppConfig {
   diskDriveUrl: string
   /** ★ 网盘 OpenAPI */
   diskOpenApiUrl: string
+  /** ★ 云盘搜索索引服务（pan-index） */
+  panIndexServerUri: string
   /** ★ 用户中心 API（联系人/好友/群组），结尾无斜杠 */
   uamApiUrl: string
   /** IM HTTP API */
@@ -74,6 +76,8 @@ export const DEFAULT_CONFIG: AppConfig = {
   diskDriveUrl: 'https://pan.bingolink.biz/drive',
   /** ★ 网盘 OpenAPI */
   diskOpenApiUrl: 'https://streamapi.bingolink.biz/openapi',
+  /** ★ 云盘搜索索引服务（pan-index） */
+  panIndexServerUri: 'https://pan.bingolink.biz/pan-index',
   /** ★ 用户中心 API——联系人/好友/群组 */
   uamApiUrl: 'https://yxgroup.bingolink.biz/uamapi',
   /** IM HTTP（消息历史等） */
@@ -112,6 +116,7 @@ export interface ServerPaths {
   storeUri?: string
   panServerUri?: string
   panDocUri?: string
+  panIndexServerUri?: string
   taskUri?: string
   appApiUri?: string
   serviceNoUri?: string
@@ -131,6 +136,7 @@ export function getServerPaths(): Required<
     | 'embQueryUri'
     | 'uamApiUri'
     | 'storeUri'
+    | 'panIndexServerUri'
   >
 > &
   ServerPaths {
@@ -140,6 +146,10 @@ export function getServerPaths(): Required<
   } catch {
     saved = {}
   }
+  const panServerUri = String(saved.panServerUri || '').replace(/\/+$/, '')
+  const derivedPanIndex = /\/pan\/?$/.test(panServerUri)
+    ? panServerUri.replace(/\/pan\/?$/, '/pan-index')
+    : ''
   return {
     ...saved,
     ssoUri:
@@ -151,6 +161,10 @@ export function getServerPaths(): Required<
     embQueryUri: saved.embQueryUri || DEFAULT_CONFIG.embQueryUrl,
     uamApiUri: saved.uamApiUri || DEFAULT_CONFIG.uamApiUrl,
     storeUri: saved.storeUri || DEFAULT_CONFIG.storeUrlBase,
+    panIndexServerUri:
+      saved.panIndexServerUri ||
+      derivedPanIndex ||
+      DEFAULT_CONFIG.panIndexServerUri,
     toDoUri: saved.toDoUri || 'https://gw.yuexiu.com/todosrvapi',
   }
 }

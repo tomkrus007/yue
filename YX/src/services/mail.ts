@@ -48,6 +48,20 @@ export interface MessagePage {
   items: MailSummary[]
 }
 
+/** 全局搜索命中的邮件条目；`mail` / `archive` 用 uid 打开，草稿与待发送用 id。 */
+export interface MailSearchHit {
+  kind: 'mail' | 'archive' | 'draft' | 'outbox'
+  mailbox: string
+  uid: number
+  id: string
+  subject: string
+  from: string
+  fromName: string
+  date: string | null
+  snippet: string
+  seen: boolean
+}
+
 export interface MailAttachment {
   index: number
   name: string
@@ -405,6 +419,15 @@ export function mailCachedBody(
   uid: number,
 ): Promise<MailBody | null> {
   return call('读取缓存正文', 'mail_cached_body', { accountId, mailbox, uid })
+}
+
+/** 全局搜索的邮件源：本地邮件头 / 正文 / 归档 / 草稿 / 待发送。 */
+export function mailSearch(
+  accountId: string,
+  keyword: string,
+  limit = 20,
+): Promise<MailSearchHit[]> {
+  return call('搜索邮件', 'mail_search', { accountId, keyword, limit })
 }
 
 export function mailUnread(accountId: string): Promise<MailboxUnread[]> {

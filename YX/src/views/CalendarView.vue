@@ -200,7 +200,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import SideNav from '../components/SideNav.vue'
 import RecipientField from '../components/RecipientField.vue'
 import { loadAccount, type MailAccount } from '../services/mail'
@@ -220,6 +221,8 @@ import {
 } from '../services/calendar'
 
 const weekLabels = ['一', '二', '三', '四', '五', '六', '日']
+const route = useRoute()
+const router = useRouter()
 const account = ref<MailAccount | null>(loadAccount())
 const collections = ref<CalendarCollection[]>([])
 const collection = ref('')
@@ -471,14 +474,14 @@ async function doSync(force: boolean): Promise<void> {
   }
 }
 
-async function bootstrap(): Promise<void> {
+async function bootstrap(preferredCollection?: string): Promise<void> {
   if (!account.value) return
   syncing.value = true
   error.value = ''
   try {
     const verify = await calendarVerify(account.value)
     collections.value = verify.collections
-    const saved = localStorage.getItem(collectionKey())
+    const saved = preferredCollection || localStorage.getItem(collectionKey())
     collection.value =
       verify.collections.find((item) => item.href === saved)?.href || verify.defaultCollection
   } catch (e) {
@@ -790,9 +793,54 @@ function removeSelected(): void {
   })()
 }
 
-onMounted(() => {
-  if (account.value) void bootstrap()
+/** 全局搜索深链：/calendar?event=<href>&start=<ts>&collection=<href> */
+function applyEventDeepLink(): boolean {
+  const href = String(route.query.event || '')
+  if (!href) return false
+  const start = Number(route.query.start || 0)
+  const found =
+    events.value.find((item) => item.href === href && (!start || item.startAt === start)) ||
+    events.value.find((item) => item.href === href)
+  if (!found) return false
+  select(found)
+  void router.replace({ path: '/calendar' })
+  return true
+}
+
+function goToDeepLinkMonth(): void {
+  const start = Number(route.query.start || 0)
+  if (!Number.isFinite(start) || start <= 0) return
+  const date = new Date(start)
+  if (Number.isNaN(date.getTime())) return
+  viewYear.value = date.getFullYear()
+  viewMonth.value = date.getMonth()
+  weekAnchor.value = date
+}
+
+onMounted(async () => {
+  const href = String(route.query.event || '')
+  const wantedCollection = String(route.query.collection || '')
+  goToDeepLinkMonth()
+  if (account.value) await bootstrap(wantedCollection || undefined)
+  if (href && !applyEventDeepLink()) {
+    error.value = '本地日程里没有找到该事件，可能还没同步到本机'
+  }
 })
+
+watch(
+  () => route.query.event,
+  async (href) => {
+    if (!href || !account.value) return
+    const wantedCollection = String(route.query.collection || '')
+    if (wantedCollection && wantedCollection !== collection.value) {
+      collection.value = wantedCollection
+      localStorage.setItem(collectionKey(), wantedCollection)
+    }
+    goToDeepLinkMonth()
+    await load()
+    if (!applyEventDeepLink()) error.value = '本地日程里没有找到该事件，可能还没同步到本机'
+  },
+)
 </script>
 
 <style scoped>

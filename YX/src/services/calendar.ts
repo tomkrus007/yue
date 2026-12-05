@@ -106,6 +106,19 @@ export function calendarEvents(
   })
 }
 
+/** 全局搜索的日程源：只读本地缓存，不联网。 */
+export function calendarSearch(
+  email: string,
+  keyword: string,
+  limit = 20,
+): Promise<CalendarEvent[]> {
+  return call('搜索日程', 'calendar_search', {
+    accountId: email,
+    keyword,
+    limit,
+  })
+}
+
 export function calendarCreate(
   account: MailAccount,
   collection: string,

@@ -11,7 +11,7 @@
             ref="inputEl"
             v-model="keyword"
             type="search"
-            placeholder="搜索消息、文件名、会话、联系人"
+            placeholder="搜索消息、邮件、日程、云盘、联系人"
             aria-label="搜索"
           />
           <span v-if="loading" class="gs-loading">搜索中…</span>
@@ -20,67 +20,47 @@
 
         <div class="gs-body">
           <p v-if="!kw" class="gs-empty">
-            输入关键词搜索本地聊天记录（含附件文件名）、会话和联系人
-            <span>⌘K 打开 · ↑↓ 选择 · Enter 打开</span>
+            输入关键词搜索聊天记录、会话、联系人、企业通讯录、邮件、日程、云盘、共享、待办、应用和收藏
+            <span>本地数据不出本机 · ⌘K 或左侧搜索按钮打开 · ↑↓ 选择 · Enter 打开</span>
           </p>
           <template v-else>
-            <section v-if="sessionItems.length" class="gs-group">
-              <h4>会话</h4>
+            <section v-for="group in groups" :key="group.id" class="gs-group">
+              <h4>{{ group.label }}</h4>
               <button
-                v-for="(item, index) in sessionItems"
+                v-for="(item, index) in group.items"
                 :key="item.key"
-                :class="['gs-item', { on: activeIndex === index }]"
+                :class="['gs-item', { on: activeIndex === group.start + index }]"
                 @click="choose(item)"
-                @mousemove="activeIndex = index"
+                @mousemove="activeIndex = group.start + index"
               >
-                <ContactAvatar class="gs-avatar" :id="item.avatarId || ''" :type="item.avatarType" :name="item.title" />
-                <span class="gs-main">
-                  <span class="gs-title">{{ item.title }}</span>
-                  <span v-if="item.sub" class="gs-sub">{{ item.sub }}</span>
-                </span>
-              </button>
-            </section>
-
-            <section v-if="messageItems.length" class="gs-group">
-              <h4>聊天记录</h4>
-              <button
-                v-for="(item, index) in messageItems"
-                :key="item.key"
-                :class="['gs-item', { on: activeIndex === messageStart + index }]"
-                @click="choose(item)"
-                @mousemove="activeIndex = messageStart + index"
-              >
-                <ContactAvatar class="gs-avatar" :id="item.avatarId || ''" :type="item.avatarType" :name="item.title" />
+                <ContactAvatar
+                  v-if="item.avatarId"
+                  class="gs-avatar"
+                  :id="item.avatarId"
+                  :type="item.avatarType"
+                  :name="item.title"
+                />
+                <span v-else class="gs-source-icon">{{ item.icon || fallbackIcon(group.id) }}</span>
                 <span class="gs-main">
                   <span class="gs-title-row">
                     <span class="gs-title">{{ item.title }}</span>
                     <span v-if="item.sub" class="gs-sub">{{ item.sub }}</span>
-                    <span class="gs-time">{{ item.time }}</span>
+                    <span v-if="item.time" class="gs-time">{{ formatTime(item.time) }}</span>
                   </span>
-                  <span class="gs-snippet">
-                    <template v-if="item.snippet?.hit">{{ item.snippet.before }}<mark>{{ item.snippet.hit }}</mark>{{ item.snippet.after }}</template>
-                    <template v-else>{{ item.snippet?.before }}</template>
+                  <span v-if="item.snippet" class="gs-snippet">
+                    <template v-if="highlight(item.snippet).hit">
+                      {{ highlight(item.snippet).before }}<mark>{{ highlight(item.snippet).hit }}</mark>{{ highlight(item.snippet).after }}
+                    </template>
+                    <template v-else>{{ highlight(item.snippet).before }}</template>
                   </span>
                 </span>
               </button>
             </section>
 
-            <section v-if="contactItems.length" class="gs-group">
-              <h4>联系人</h4>
-              <button
-                v-for="(item, index) in contactItems"
-                :key="item.key"
-                :class="['gs-item', { on: activeIndex === contactStart + index }]"
-                @click="choose(item)"
-                @mousemove="activeIndex = contactStart + index"
-              >
-                <ContactAvatar class="gs-avatar" :id="item.avatarId || ''" :type="item.avatarType" :name="item.title" />
-                <span class="gs-main">
-                  <span class="gs-title">{{ item.title }}</span>
-                  <span v-if="item.sub" class="gs-sub">{{ item.sub }}</span>
-                </span>
-              </button>
-            </section>
+            <p v-if="!groups.length && !loading" class="gs-empty">
+              没有找到匹配内容
+              <span>换个关键词试试；离线时只能搜到本地已缓存的数据</span>
+            </p>
           </template>
 
           <div class="gs-history">
@@ -107,9 +87,9 @@
               <p class="gs-history-title">
                 {{ im.historyBackfill.cancelled
                   ? '已取消拉取，已拉到的部分已参与搜索'
-                  : (kw && messageHits.length ? '已拉取全部历史' : '已拉取全部历史，仍未找到匹配') }}
+                  : (kw && messageCount ? '已拉取全部历史' : '已拉取全部历史，仍未找到匹配') }}
               </p>
-              <p v-if="im.historyBackfill.failed || (!im.historyBackfill.cancelled && !(kw && messageHits.length))" class="gs-history-note">
+              <p v-if="im.historyBackfill.failed || (!im.historyBackfill.cancelled && !(kw && messageCount))" class="gs-history-note">
                 <template v-if="im.historyBackfill.failed">
                   有 {{ im.historyBackfill.failed }} 个会话拉取失败，可以再试一次。
                 </template>
@@ -123,7 +103,7 @@
             </template>
             <template v-else>
               <p class="gs-history-title">
-                {{ kw && !messageHits.length ? '本地已加载的记录里没有匹配' : '拉取全部历史' }}
+                {{ kw && !messageCount ? '本地已加载的记录里没有匹配' : '拉取全部历史' }}
               </p>
               <p class="gs-history-note">可以拉取服务端全部历史后再搜索。只补未完成的会话，已拉取的部分不会重复。</p>
               <div class="gs-history-actions">
@@ -139,10 +119,12 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
-import { useImStore, type ChatSession } from '../stores/im'
-import type { ContactEntry } from '../services/contact-client'
-import type { PersistedMessage } from '../services/im/store'
-import { messageText } from '../services/im/content'
+import { useImStore } from '../stores/im'
+import { useFavoritesStore } from '../stores/favorites'
+import {
+  createSearchSources,
+  type SearchItem,
+} from '../services/global-search'
 import ContactAvatar from './ContactAvatar.vue'
 
 interface Snippet {
@@ -151,32 +133,25 @@ interface Snippet {
   after: string
 }
 
-interface SearchItem {
-  key: string
-  kind: 'session' | 'message' | 'contact'
-  session?: ChatSession
-  message?: PersistedMessage
-  contact?: ContactEntry
-  title: string
-  sub?: string
-  time?: string
-  snippet?: Snippet
-  avatarId?: string
-  avatarType?: number
+interface Group {
+  id: string
+  label: string
+  start: number
+  items: SearchItem[]
 }
 
 const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{
   'update:open': [value: boolean]
-  locate: [message: PersistedMessage]
-  'open-session': [session: ChatSession]
-  'open-contact': [contact: ContactEntry]
+  open: [item: SearchItem]
 }>()
 
 const im = useImStore()
+const favorites = useFavoritesStore()
+const sources = createSearchSources({ im, favorites })
 const keyword = ref('')
-const messageHits = ref<PersistedMessage[]>([])
-const contactHits = ref<ContactEntry[]>([])
+const results = ref<Record<string, SearchItem[]>>({})
+const pending = ref(0)
 const loading = ref(false)
 const activeIndex = ref(0)
 const confirmOpen = ref(false)
@@ -187,64 +162,24 @@ const panelEl = ref<HTMLElement | null>(null)
 
 let timer: ReturnType<typeof setTimeout> | null = null
 let seq = 0
+let controller: AbortController | null = null
 
 const kw = computed(() => keyword.value.trim().toLowerCase())
 
-const sessionHits = computed(() => {
-  if (!kw.value) return []
-  return im.sessions.filter(session => session.name.toLowerCase().includes(kw.value)).slice(0, 6)
-})
-
-const messageStart = computed(() => sessionHits.value.length)
-const contactStart = computed(() => messageStart.value + messageHits.value.length)
-
-const items = computed<SearchItem[]>(() => {
-  const list: SearchItem[] = []
-  for (const session of sessionHits.value) {
-    list.push({
-      key: 's:' + session.id,
-      kind: 'session',
-      session,
-      title: session.name,
-      sub: im.sessionTypeLabel(session.type),
-      avatarId: session.id,
-      avatarType: session.type,
-    })
-  }
-  for (const message of messageHits.value) {
-    const session = im.sessions.find(item => item.id === message.sessionId)
-    const name = session?.name || message.to_name || message.from_name || '会话'
-    list.push({
-      key: 'm:' + message.msg_id,
-      kind: 'message',
-      message,
-      title: name,
-      sub: message.from_name || '',
-      time: formatTime(Number(message.send_time)),
-      snippet: highlight(messageText(Number(message.msg_type), message.content) || '[无文本内容]'),
-      avatarId: message.sessionId,
-      avatarType: message.sessionType,
-    })
-  }
-  for (const contact of contactHits.value) {
-    list.push({
-      key: 'c:' + contact.kind + ':' + contact.id,
-      kind: 'contact',
-      contact,
-      title: contact.name,
-      sub: [kindLabel(contact.kind), contact.dept].filter(Boolean).join(' · '),
-      avatarId: contact.id,
-      avatarType: contact.fromType,
-    })
+const groups = computed<Group[]>(() => {
+  let start = 0
+  const list: Group[] = []
+  for (const source of sources) {
+    const items = results.value[source.id] || []
+    if (!items.length) continue
+    list.push({ id: source.id, label: source.label, start, items })
+    start += items.length
   }
   return list
 })
 
-const sessionItems = computed(() => items.value.slice(0, sessionHits.value.length))
-const messageItems = computed(() =>
-  items.value.slice(messageStart.value, messageStart.value + messageHits.value.length),
-)
-const contactItems = computed(() => items.value.slice(contactStart.value))
+const items = computed(() => groups.value.flatMap((group) => group.items))
+const messageCount = computed(() => (results.value.message || []).length)
 
 /** 当前正在扫描的会话进度（historyProgress 是单会话粒度）。 */
 const scanned = computed(() => {
@@ -258,22 +193,28 @@ watch(
     if (!open) {
       window.removeEventListener('keydown', onKeydown)
       if (timer) clearTimeout(timer)
+      controller?.abort()
       return
     }
     window.addEventListener('keydown', onKeydown)
     keyword.value = ''
-    messageHits.value = []
-    contactHits.value = []
+    results.value = {}
+    pending.value = 0
+    loading.value = false
     activeIndex.value = 0
     confirmOpen.value = false
     backfilled.value = false
+    if (!favorites.complete && !favorites.loading) void favorites.sync().catch(() => {})
     await nextTick()
     inputEl.value?.focus()
   },
   { immediate: true },
 )
 
-onUnmounted(() => window.removeEventListener('keydown', onKeydown))
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown)
+  controller?.abort()
+})
 
 watch(keyword, () => {
   if (timer) clearTimeout(timer)
@@ -282,8 +223,9 @@ watch(keyword, () => {
   const text = keyword.value.trim()
   if (!text) {
     seq++
-    messageHits.value = []
-    contactHits.value = []
+    controller?.abort()
+    results.value = {}
+    pending.value = 0
     loading.value = false
     return
   }
@@ -291,18 +233,47 @@ watch(keyword, () => {
   timer = setTimeout(() => void runSearch(text), 180)
 })
 
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('搜索超时')), ms)
+    promise.then(
+      (value) => { clearTimeout(timer); resolve(value) },
+      (error) => { clearTimeout(timer); reject(error) },
+    )
+  })
+}
+
+/**
+ * 并行跑所有数据源：先到先显示，单源失败或超时只清空该分组；
+ * 换关键词时旧请求通过序号作废，不会覆盖新结果。
+ */
 async function runSearch(text: string): Promise<void> {
   const run = ++seq
+  controller?.abort()
+  const current = new AbortController()
+  controller = current
+  results.value = {}
+  pending.value = sources.length
   loading.value = true
-  const [messages, contacts] = await Promise.all([
-    im.searchMessages(text),
-    im.searchContacts(text),
-  ])
-  if (run !== seq) return
-  messageHits.value = messages
-  contactHits.value = contacts
   activeIndex.value = 0
-  loading.value = false
+
+  const jobs = sources.map(async (source) => {
+    try {
+      const found = await withTimeout(source.search(text), source.timeout ?? 1200)
+      if (current.signal.aborted || run !== seq) return
+      results.value = { ...results.value, [source.id]: found.slice(0, source.limit) }
+    } catch {
+      if (current.signal.aborted || run !== seq) return
+      results.value = { ...results.value, [source.id]: [] }
+    } finally {
+      if (run === seq) {
+        pending.value = Math.max(0, pending.value - 1)
+        if (!pending.value) loading.value = false
+      }
+    }
+  })
+  await Promise.allSettled(jobs)
+  if (run === seq) loading.value = false
 }
 
 function startBackfill(): void {
@@ -349,13 +320,23 @@ function move(step: number): void {
 function choose(item: SearchItem | undefined): void {
   if (!item) return
   close()
-  if (item.kind === 'session' && item.session) emit('open-session', item.session)
-  else if (item.kind === 'message' && item.message) emit('locate', item.message)
-  else if (item.kind === 'contact' && item.contact) emit('open-contact', item.contact)
+  emit('open', item)
 }
 
 function close(): void {
   emit('update:open', false)
+}
+
+function fallbackIcon(source: string): string {
+  switch (source) {
+    case 'mail': return '✉'
+    case 'calendar': return '📅'
+    case 'share': return '🔗'
+    case 'todo': return '✓'
+    case 'app': return '🧩'
+    case 'favorite': return '★'
+    default: return '•'
+  }
 }
 
 function highlight(text: string): Snippet {
@@ -378,22 +359,12 @@ function highlight(text: string): Snippet {
 function formatTime(timestamp: number): string {
   if (!timestamp) return ''
   const date = new Date(timestamp)
+  if (Number.isNaN(date.getTime())) return ''
   const now = new Date()
   const sameDay = date.toDateString() === now.toDateString()
   return sameDay
     ? date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
     : date.toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit' })
-}
-
-function kindLabel(kind: ContactEntry['kind']): string {
-  switch (kind) {
-    case 'user': return '联系人'
-    case 'group': return '群组'
-    case 'org': return '部门'
-    case 'serviceno': return '服务号'
-    case 'robot': return '机器人'
-    default: return ''
-  }
 }
 </script>
 
@@ -481,6 +452,18 @@ function kindLabel(kind: ContactEntry['kind']): string {
 .gs-item:hover { background: var(--hover); }
 .gs-item.on:hover { background: var(--selected); }
 .gs-avatar { width: 32px; height: 32px; flex-shrink: 0; font-size: 13px; }
+.gs-source-icon {
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  background: var(--surface-2);
+  font-size: 17px;
+  line-height: 1;
+}
 .gs-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
 .gs-title-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .gs-title {
@@ -489,6 +472,8 @@ function kindLabel(kind: ContactEntry['kind']): string {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 70%;
 }
 .gs-sub {
   color: var(--text-muted);

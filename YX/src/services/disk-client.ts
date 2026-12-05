@@ -25,6 +25,8 @@ export interface DiskFile {
   }
   previewable?: boolean
   permissions?: Record<string, boolean>
+  /** 全文搜索命中的正文片段（仅搜索结果） */
+  content?: string
 }
 
 export interface DiskListResult {

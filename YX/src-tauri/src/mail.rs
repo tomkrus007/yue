@@ -2975,7 +2975,7 @@ fn inline_cid_stamp() -> u128 {
 }
 
 /// HTML → 纯文本，只求可读：去掉脚本/样式，块级标签换行，反转义常见实体。
-fn html_to_text(html: &str) -> String {
+pub(crate) fn html_to_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut chars = html.chars().peekable();
     // 正在跳过的标签内容（script/style/head/title）。

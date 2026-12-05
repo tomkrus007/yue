@@ -9,11 +9,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
-use crate::mail::{is_hidden_mailbox, MailBody, MessagePage, MessageSummary};
+use crate::mail::{html_to_text, is_hidden_mailbox, MailBody, MessagePage, MessageSummary};
 use crate::mail_rules::{MailRule, MailRuleCondition};
 
 #[derive(Clone)]
@@ -95,6 +96,26 @@ pub struct OutboxItem {
     pub error: String,
     pub attempts: i64,
     pub created_at: i64,
+}
+
+/// 全局搜索命中的一封邮件（邮件头 / 已缓存正文 / 归档 / 草稿 / 待发送）。
+///
+/// `kind`：`mail` 普通邮件，`archive` 本地归档，`draft` 草稿，`outbox` 待发送。
+/// 归档的 `uid` 是归档表自增 id，与普通 IMAP UID 不混用。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MailSearchHit {
+    pub kind: String,
+    pub mailbox: String,
+    pub uid: u32,
+    /// 草稿 / 待发送条目的本地 id；普通邮件为空串。
+    pub id: String,
+    pub subject: String,
+    pub from: String,
+    pub from_name: String,
+    pub date: Option<String>,
+    pub snippet: String,
+    pub seen: bool,
 }
 
 /// 规则的写入参数：没带 `id` 时由 Rust 生成。
@@ -620,6 +641,233 @@ impl MailDb {
         .map_err(|e| format!("缓存正文失败：{e}"))
     }
 
+    /// 本地邮件搜索：邮件头、已缓存正文、附件名、归档、草稿与待发送。
+    ///
+    /// 只查本地库，不联网；覆盖范围取决于同步与打开过的邮件。结果按日期倒序，
+    /// 邮件头与正文命中会按 `mailbox + uid` 合并，正文命中补上片段。
+    pub fn search(
+        &self,
+        account_id: &str,
+        keyword: &str,
+        limit: u32,
+    ) -> Result<Vec<MailSearchHit>, String> {
+        let keyword = keyword.trim();
+        if keyword.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, 50) as usize;
+        let query_limit = (limit * 2) as i64;
+        let conn = self.conn()?;
+        let mut hits: Vec<MailSearchHit> = Vec::new();
+
+        // 已缓存邮件头（所有文件夹）。
+        {
+            let mut statement = conn
+                .prepare(
+                    "SELECT mailbox, uid, subject, from_addr, from_name, date, seen
+                       FROM mail_messages
+                      WHERE account_id = ?1
+                        AND (instr(lower(subject), lower(?2)) > 0
+                          OR instr(lower(from_addr), lower(?2)) > 0
+                          OR instr(lower(from_name), lower(?2)) > 0)
+                      ORDER BY COALESCE(date, '') DESC, uid DESC
+                      LIMIT ?3",
+                )
+                .map_err(|e| format!("准备邮件搜索失败：{e}"))?;
+            let rows = statement
+                .query_map(params![account_id, keyword, query_limit], |row| {
+                    Ok(MailSearchHit {
+                        kind: "mail".into(),
+                        mailbox: row.get(0)?,
+                        uid: row.get(1)?,
+                        id: String::new(),
+                        subject: row.get(2)?,
+                        from: row.get(3)?,
+                        from_name: row.get(4)?,
+                        date: row.get(5)?,
+                        snippet: String::new(),
+                        seen: row.get::<_, i64>(6)? != 0,
+                    })
+                })
+                .map_err(|e| format!("搜索邮件失败：{e}"))?;
+            for row in rows {
+                hits.push(row.map_err(|e| format!("读取搜索结果失败：{e}"))?);
+            }
+        }
+
+        // 已打开过的正文与附件名。正文行可能比邮件头更新，命中后补片段。
+        {
+            let mut statement = conn
+                .prepare(
+                    "SELECT mailbox, uid, subject, from_addr, from_name, date, text, html,
+                            attachments
+                       FROM mail_bodies
+                      WHERE account_id = ?1
+                        AND (instr(lower(subject), lower(?2)) > 0
+                          OR instr(lower(from_addr), lower(?2)) > 0
+                          OR instr(lower(from_name), lower(?2)) > 0
+                          OR instr(lower(to_addr), lower(?2)) > 0
+                          OR instr(lower(cc_addr), lower(?2)) > 0
+                          OR instr(lower(COALESCE(text, '')), lower(?2)) > 0
+                          OR instr(lower(COALESCE(html, '')), lower(?2)) > 0
+                          OR instr(lower(attachments), lower(?2)) > 0)
+                      ORDER BY COALESCE(date, '') DESC, uid DESC
+                      LIMIT ?3",
+                )
+                .map_err(|e| format!("准备正文搜索失败：{e}"))?;
+            let rows = statement
+                .query_map(params![account_id, keyword, query_limit], |row| {
+                    let text: Option<String> = row.get(6)?;
+                    let html: Option<String> = row.get(7)?;
+                    let mailbox: String = row.get(0)?;
+                    let uid: u32 = row.get(1)?;
+                    Ok(MailSearchHit {
+                        kind: "mail".into(),
+                        mailbox,
+                        uid,
+                        id: String::new(),
+                        subject: row.get(2)?,
+                        from: row.get(3)?,
+                        from_name: row.get(4)?,
+                        date: row.get(5)?,
+                        snippet: body_snippet(&text, &html, keyword),
+                        seen: false,
+                    })
+                })
+                .map_err(|e| format!("搜索邮件正文失败：{e}"))?;
+            for row in rows {
+                let hit = row.map_err(|e| format!("读取正文搜索结果失败：{e}"))?;
+                if let Some(existing) = hits
+                    .iter_mut()
+                    .find(|item| item.mailbox == hit.mailbox && item.uid == hit.uid)
+                {
+                    if existing.snippet.is_empty() {
+                        existing.snippet = hit.snippet;
+                    }
+                } else {
+                    hits.push(hit);
+                }
+            }
+        }
+
+        // 本地归档：`uid` 列存的是归档表自增 id，打开时走归档正文接口。
+        {
+            let mut statement = conn
+                .prepare(
+                    "SELECT id, subject, from_addr, from_name, date, seen
+                       FROM mail_archive
+                      WHERE account_id = ?1
+                        AND (instr(lower(subject), lower(?2)) > 0
+                          OR instr(lower(from_addr), lower(?2)) > 0
+                          OR instr(lower(from_name), lower(?2)) > 0)
+                      ORDER BY COALESCE(date, '') DESC, id DESC
+                      LIMIT ?3",
+                )
+                .map_err(|e| format!("准备归档搜索失败：{e}"))?;
+            let rows = statement
+                .query_map(params![account_id, keyword, query_limit], |row| {
+                    Ok(MailSearchHit {
+                        kind: "archive".into(),
+                        mailbox: "__local_archive__".into(),
+                        uid: row.get(0)?,
+                        id: String::new(),
+                        subject: row.get(1)?,
+                        from: row.get(2)?,
+                        from_name: row.get(3)?,
+                        date: row.get(4)?,
+                        snippet: String::new(),
+                        seen: row.get::<_, i64>(5)? != 0,
+                    })
+                })
+                .map_err(|e| format!("搜索归档失败：{e}"))?;
+            for row in rows {
+                hits.push(row.map_err(|e| format!("读取归档搜索结果失败：{e}"))?);
+            }
+        }
+
+        // 草稿。
+        {
+            let mut statement = conn
+                .prepare(
+                    "SELECT id, to_addr, subject, body, html, updated_at
+                       FROM mail_drafts
+                      WHERE account_id = ?1
+                        AND (instr(lower(subject), lower(?2)) > 0
+                          OR instr(lower(to_addr), lower(?2)) > 0
+                          OR instr(lower(cc_addr), lower(?2)) > 0
+                          OR instr(lower(body), lower(?2)) > 0)
+                      ORDER BY updated_at DESC
+                      LIMIT ?3",
+                )
+                .map_err(|e| format!("准备草稿搜索失败：{e}"))?;
+            let rows = statement
+                .query_map(params![account_id, keyword, query_limit], |row| {
+                    let body: String = row.get(3)?;
+                    let html: i64 = row.get(4)?;
+                    let updated_at: i64 = row.get(5)?;
+                    Ok(MailSearchHit {
+                        kind: "draft".into(),
+                        mailbox: String::new(),
+                        uid: 0,
+                        id: row.get(0)?,
+                        subject: row.get(2)?,
+                        from: row.get(1)?,
+                        from_name: "草稿".into(),
+                        date: millis_date(updated_at),
+                        snippet: draft_snippet(&body, html != 0, keyword),
+                        seen: true,
+                    })
+                })
+                .map_err(|e| format!("搜索草稿失败：{e}"))?;
+            for row in rows {
+                hits.push(row.map_err(|e| format!("读取草稿搜索结果失败：{e}"))?);
+            }
+        }
+
+        // 离线发件队列。
+        {
+            let mut statement = conn
+                .prepare(
+                    "SELECT id, to_addr, subject, body, html, created_at
+                       FROM mail_outbox
+                      WHERE account_id = ?1
+                        AND (instr(lower(subject), lower(?2)) > 0
+                          OR instr(lower(to_addr), lower(?2)) > 0
+                          OR instr(lower(cc_addr), lower(?2)) > 0
+                          OR instr(lower(body), lower(?2)) > 0)
+                      ORDER BY created_at DESC
+                      LIMIT ?3",
+                )
+                .map_err(|e| format!("准备待发送搜索失败：{e}"))?;
+            let rows = statement
+                .query_map(params![account_id, keyword, query_limit], |row| {
+                    let body: String = row.get(3)?;
+                    let html: i64 = row.get(4)?;
+                    let created_at: i64 = row.get(5)?;
+                    Ok(MailSearchHit {
+                        kind: "outbox".into(),
+                        mailbox: String::new(),
+                        uid: 0,
+                        id: row.get(0)?,
+                        subject: row.get(2)?,
+                        from: row.get(1)?,
+                        from_name: "待发送".into(),
+                        date: millis_date(created_at),
+                        snippet: draft_snippet(&body, html != 0, keyword),
+                        seen: true,
+                    })
+                })
+                .map_err(|e| format!("搜索待发送失败：{e}"))?;
+            for row in rows {
+                hits.push(row.map_err(|e| format!("读取待发送搜索结果失败：{e}"))?);
+            }
+        }
+
+        hits.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.uid.cmp(&a.uid)));
+        hits.truncate(limit);
+        Ok(hits)
+    }
+
     /* ---------------- 邮件规则 ---------------- */
 
     pub fn rules(&self, account_id: &str) -> Result<Vec<MailRule>, String> {
@@ -1113,6 +1361,62 @@ impl MailDb {
     }
 }
 
+/// 把命中位置前后的正文压成一行片段，供全局搜索展示。
+fn snippet_from_text(text: &str, keyword: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = flat.chars().collect();
+    let lower: Vec<char> = flat.to_lowercase().chars().collect();
+    let needle: Vec<char> = keyword.to_lowercase().chars().collect();
+    let found = if needle.is_empty() {
+        None
+    } else {
+        lower
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+    };
+    let (start, end) = match found {
+        Some(index) => (
+            index.saturating_sub(32),
+            (index + needle.len() + 96).min(chars.len()),
+        ),
+        None => (0, 140.min(chars.len())),
+    };
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(chars[start..end].iter());
+    if end < chars.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn body_snippet(text: &Option<String>, html: &Option<String>, keyword: &str) -> String {
+    if let Some(text) = text.as_deref().filter(|value| !value.trim().is_empty()) {
+        return snippet_from_text(text, keyword);
+    }
+    if let Some(html) = html.as_deref().filter(|value| !value.trim().is_empty()) {
+        return snippet_from_text(&html_to_text(html), keyword);
+    }
+    String::new()
+}
+
+fn draft_snippet(body: &str, html: bool, keyword: &str) -> String {
+    if html {
+        snippet_from_text(&html_to_text(body), keyword)
+    } else {
+        snippet_from_text(body, keyword)
+    }
+}
+
+fn millis_date(millis: i64) -> Option<String> {
+    DateTime::<Utc>::from_timestamp_millis(millis).map(|value| value.to_rfc3339())
+}
+
 fn now_millis() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1507,6 +1811,22 @@ pub async fn mail_cached_page(
         .map_err(|e| e.to_string())?
 }
 
+/// 全局搜索的邮件源：本地邮件头 / 正文 / 归档 / 草稿 / 待发送。
+#[tauri::command]
+pub async fn mail_search(
+    db: State<'_, MailDb>,
+    account_id: String,
+    keyword: String,
+    limit: Option<u32>,
+) -> Result<Vec<MailSearchHit>, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        db.search(&account_id, &keyword, limit.unwrap_or(20))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn mail_thread(
     db: State<'_, MailDb>,
@@ -1757,6 +2077,64 @@ mod tests {
         // 其它账号同名文件夹不受影响。
         db.upsert_summaries("other", "INBOX", 7, &[summary(2, false)]).unwrap();
         assert_eq!(db.page("other", "INBOX", 0, 10).unwrap().total, 1);
+    }
+
+    #[test]
+    fn search_matches_headers_cached_bodies_and_drafts() {
+        let db = MailDb::in_memory().unwrap();
+        let mut inbox = summary(1, false);
+        inbox.subject = "季度经营会纪要".into();
+        let mut other = summary(2, true);
+        other.subject = "无关邮件".into();
+        db.upsert_summaries("me", "INBOX", 7, &[inbox, other])
+            .unwrap();
+        let body = MailBody {
+            uid: 2,
+            subject: "无关邮件".into(),
+            from: "b@c.d".into(),
+            from_name: "B".into(),
+            to: "me@example.com".into(),
+            cc: String::new(),
+            date: None,
+            text: Some("正文里提到越秀大厦的停车安排".into()),
+            html: None,
+            attachments: vec![],
+            message_id: None,
+            references: vec![],
+            calendar: None,
+        };
+        db.save_body("me", "INBOX", &body).unwrap();
+        db.save_draft(
+            "me",
+            &DraftInput {
+                id: None,
+                to: "team@example.com".into(),
+                cc: String::new(),
+                subject: "草稿：越秀项目".into(),
+                body: "下周开会".into(),
+                html: false,
+                attachments: vec![],
+                in_reply_to: None,
+                references: vec![],
+            },
+        )
+        .unwrap();
+
+        let by_header = db.search("me", "经营", 10).unwrap();
+        assert_eq!(by_header.len(), 1);
+        assert_eq!(by_header[0].mailbox, "INBOX");
+        assert_eq!(by_header[0].uid, 1);
+        // 正文命中，但邮件头没有关键词：合并成一条并带片段。
+        let by_body = db.search("me", "停车", 10).unwrap();
+        assert_eq!(by_body.len(), 1);
+        assert_eq!(by_body[0].uid, 2);
+        assert!(by_body[0].snippet.contains("停车"));
+        // 草稿单独返回，id 可用。
+        let drafts = db.search("me", "越秀项目", 10).unwrap();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].kind, "draft");
+        assert!(!drafts[0].id.is_empty());
+        assert!(db.search("other@example.com", "经营", 10).unwrap().is_empty());
     }
 
     #[test]

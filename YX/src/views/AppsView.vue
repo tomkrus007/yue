@@ -165,7 +165,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import SideNav from '../components/SideNav.vue'
 import {
@@ -192,6 +193,8 @@ import { usePreferencesStore } from '../stores/preferences'
 type NoticeKind = 'info' | 'error'
 
 const prefs = usePreferencesStore()
+const route = useRoute()
+const router = useRouter()
 
 const mode = ref<'desk' | 'fallback'>('desk')
 const desks = ref<Desk[]>([])
@@ -572,11 +575,43 @@ function onKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape' && showAll.value) showAll.value = false
 }
 
+/** 全局搜索深链：/apps?app=<id> 直接按授权列表里的 id 打开应用。 */
+async function applyAppDeepLink(): Promise<void> {
+  const id = String(route.query.app || '')
+  if (!id) return
+  void router.replace({ path: '/apps' })
+  const known = [
+    ...desktopFolders.value.flatMap((folder) => folder.apps),
+    ...authorizedApps.value,
+    ...pcApps.value,
+    ...mobileFavorites.value,
+  ].find((app) => app.id === id)
+  if (known) {
+    await openApp(known)
+    return
+  }
+  const fallbackApp =
+    fallback.value.find((app) => app.id === id) ||
+    (await loadApps().catch(() => [] as AppEntry[])).find((app) => app.id === id)
+  if (fallbackApp) {
+    await openFallbackApp(fallbackApp)
+    return
+  }
+  warn('没有找到这个应用，可能未授权或已下线')
+}
+
 onMounted(() => {
   void prefs.load()
   window.addEventListener('keydown', onKeydown)
-  void reload()
+  void reload().then(() => applyAppDeepLink())
 })
+
+watch(
+  () => route.query.app,
+  (id) => {
+    if (id) void applyAppDeepLink()
+  },
+)
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
