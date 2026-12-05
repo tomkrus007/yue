@@ -22,12 +22,14 @@ pub const MESSAGE_SOUND: &str = "ui.message_sound";
 pub const MENTION_CENTER: &str = "ui.mention_center";
 /// 应用打开方式：`1` = 系统浏览器；缺省（`0`）= 内嵌窗口。
 pub const APP_OPEN_IN_BROWSER: &str = "ui.app_open_in_browser";
-/// 启动时自动检查更新：缺省（`1`）= 检查；`0` = 关闭。
+/// 自动检查更新：缺省（`1`）= 启动时检查一次，之后按间隔定时检查；`0` = 关闭。
 pub const AUTO_CHECK_UPDATES: &str = "ui.auto_check_updates";
 
 pub const UPDATE_ACTION: &str = "ui.update_action";
+/// 自动检查更新的间隔（小时）：缺省 `1`，支持小数（0.25 = 15 分钟），范围 0.1–24。
+pub const UPDATE_CHECK_INTERVAL: &str = "ui.update_check_interval";
 
-const KNOWN_KEYS: [&str; 10] = [
+const KNOWN_KEYS: [&str; 11] = [
     COMPONENT_URL,
     COMPONENT_CACHE_DIR,
     DOWNLOAD_DIR,
@@ -38,6 +40,7 @@ const KNOWN_KEYS: [&str; 10] = [
     APP_OPEN_IN_BROWSER,
     AUTO_CHECK_UPDATES,
     UPDATE_ACTION,
+    UPDATE_CHECK_INTERVAL,
 ];
 
 /// 数据库位置：系统应用数据目录，不在 `.app` 包内。
@@ -460,7 +463,8 @@ fn platform_default(app: &AppHandle, key: &str) -> Option<String> {
         MENTION_CENTER => "1".to_string(),
         APP_OPEN_IN_BROWSER => "0".to_string(),
         AUTO_CHECK_UPDATES => "1".to_string(),
-        UPDATE_ACTION => "badge".to_string(),
+        UPDATE_ACTION => "prompt".to_string(),
+        UPDATE_CHECK_INTERVAL => "1".to_string(),
         COMPONENT_URL => default_component_url()?,
         _ => return None,
     })

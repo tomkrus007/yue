@@ -20,7 +20,7 @@
         <label class="row">
           <span class="row-text">
             <strong>自动检查更新</strong>
-            <small>应用启动后自动检查新版本。</small>
+            <small>启动后自动检查一次，之后按间隔定时检查。</small>
           </span>
           <input
             type="checkbox"
@@ -32,10 +32,26 @@
         </label>
 
         <label v-if="prefs.autoCheckUpdates" class="row">
+          <span class="row-text">
+            <strong>检查间隔（小时）</strong>
+            <small>支持小数，如 0.25 = 15 分钟、0.5 = 半小时；范围 0.1–24。</small>
+          </span>
+          <input
+            type="number"
+            class="update-interval"
+            min="0.1"
+            max="24"
+            step="0.05"
+            :value="prefs.updateCheckIntervalHours"
+            @change="changeUpdateInterval"
+          />
+        </label>
+
+        <label v-if="prefs.autoCheckUpdates" class="row">
           <strong>发现新版本时</strong>
           <select class="update-action" :value="prefs.updateAction" @change="changeUpdateAction">
-            <option value="silent">后台静默更新</option>
             <option value="prompt">弹出窗口确认更新</option>
+            <option value="silent">后台静默更新</option>
             <option value="badge">仅红点提醒</option>
           </select>
         </label>
@@ -135,6 +151,35 @@ async function changeUpdateAction(event: Event) {
   }
 }
 
+async function changeUpdateInterval(event: Event) {
+  const input = event.target as HTMLInputElement
+  const hours = Number(input.value)
+  input.disabled = true
+  try {
+    if (!Number.isFinite(hours) || hours <= 0) {
+      input.value = String(prefs.updateCheckIntervalHours)
+      note.value = '请输入 0.1–24 之间的数字（单位：小时）'
+      noteKind.value = 'error'
+      return
+    }
+    await prefs.setUpdateCheckInterval(hours)
+    input.value = String(prefs.updateCheckIntervalHours)
+    note.value = `已改为每 ${formatInterval(prefs.updateCheckIntervalHours)} 检查一次`
+    noteKind.value = 'ok'
+  } catch (error) {
+    input.value = String(prefs.updateCheckIntervalHours)
+    note.value = `保存失败：${errorText(error)}`
+    noteKind.value = 'error'
+  } finally {
+    input.disabled = false
+  }
+}
+
+/** 小时数转成人话：不足 1 小时显示分钟。 */
+function formatInterval(hours: number): string {
+  return hours < 1 ? `${Math.round(hours * 60)} 分钟` : `${hours} 小时`
+}
+
 function checkUpdates() {
   void updates.check()
 }
@@ -200,6 +245,7 @@ h3 { font-size: 16px; }
 .row-text { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .row-text small { color: var(--text-muted); font-size: 12px; line-height: 1.5; }
 .update-action { width: auto; }
+.update-interval { width: 92px; flex-shrink: 0; text-align: right; }
 .row-actions { display: flex; gap: 8px; }
 .update-available { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .update-notes {
