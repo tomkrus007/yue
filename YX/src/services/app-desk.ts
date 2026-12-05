@@ -22,7 +22,7 @@ import { fetch } from '@tauri-apps/plugin-http'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { authService } from './auth'
 import { getServerPaths } from './config'
-import { httpJson } from './http'
+import { httpJson, postForm } from './http'
 import { actionUrl, instructionParams } from './im/card-actions'
 
 /** 桌面 / 分类里的应用条目（字段与官方接口一致，只列用到的）。 */
@@ -245,6 +245,33 @@ export async function loadAuthorizedCategories(): Promise<AppCategory[]> {
       name: String(item.name),
       count: Number(item.serviceCount) || 0,
     }))
+}
+
+/** 移动端「我的应用」的收藏列表（`/v2/es/favorited?terminalType=1`）。 */
+export async function loadFavoriteApps(terminalType: 1 | 4 = 1): Promise<DeskApp[]> {
+  const base = appBase()
+  if (!base) return []
+  const data = dataOf<any[]>(
+    await httpJson<any>(base + '/v2/es/favorited?terminalType=' + terminalType),
+  )
+  return (Array.isArray(data) ? data : [])
+    .filter((item) => item && item.isHidden !== true)
+    .map(normalizeAuthorizedApp)
+    .filter((app) => app.id && app.name)
+}
+
+/** 移动端把应用加入「我的应用」（原版 plus 按钮）。 */
+export async function addFavoriteApp(esId: string): Promise<void> {
+  const base = appBase()
+  if (!base) throw new Error('缺少应用服务地址')
+  await postForm(base + '/esfavorite/add', { esId })
+}
+
+/** 移动端把应用从「我的应用」移除。 */
+export async function removeFavoriteApp(esId: string): Promise<void> {
+  const base = appBase()
+  if (!base) throw new Error('缺少应用服务地址')
+  await postForm(base + '/esfavorite/cancel', { esId })
 }
 
 async function mutateDeskApp(body: Record<string, unknown>): Promise<void> {

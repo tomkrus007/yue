@@ -105,7 +105,7 @@
 - 「用系统浏览器打开应用」：默认在应用窗口内打开；个别只兼容浏览器的应用可打开此开关（原版标记 `openMode=1` 的应用始终走系统浏览器）
 
 ### 扩展面板
-- 我的应用：按原版应用桌面渲染（`appApiUri/v2/desk/list` + `/v2/desk/{deskId}/details`，多桌面切换、文件夹分组），「全部应用」抽屉按原版授权列表（`/v2/es/authorized?terminalType=1`，过滤 `isHidden`）与 `/v2/escategory/with/escount?terminalType=1` 分类展示（含越秀资本OA，不显示 Word/Excel/PPT 这类桌面端专属条目），点击打开应用；有 PC 版本的应用才显示「+ / 已添加」并可增删桌面。应用地址按官方 `getFormatHref` 从 `deployTemplateDescription` / `params` 解析（`href` 多为空）。免二次登录：`authType=1` 的应用先调 `oauth2/authorize?response_type=create_session` 拿应用会话 Cookie（`www.bingolink.biz` / `linksso.yuexiu.com`），由 Rust 写进 WebView 再加载应用；E-HR、主数据这类集团 CAS 应用另走一条：用桌面端 `loginTicket` 静默完成 CAS 扫码登录换 TGT，再以 `CASTGC` Cookie 写入窗口（见 `casTgt`）；系统浏览器设置不了 Cookie，退回官方 `login_token` 桥
+- 我的应用：按原版应用桌面渲染（`appApiUri/v2/desk/list` + `/v2/desk/{deskId}/details`，多桌面切换、文件夹分组），「全部应用」抽屉按原版授权列表（`/v2/es/authorized?terminalType=1`，过滤 `isHidden`）与 `/v2/escategory/with/escount?terminalType=1` 分类展示（含越秀资本OA，不显示 Word/Excel/PPT 这类桌面端专属条目），点击打开应用；每个应用都可「+」添加到桌面：有 PC 版本的走 `v2/desk/app`，移动端专属的走 `esfavorite/add|cancel`（`/v2/es/favorited?terminalType=1`），并合并显示在桌面上。应用地址按官方 `getFormatHref` 从 `deployTemplateDescription` / `params` 解析（`href` 多为空）。免二次登录：`authType=1` 的应用先调 `oauth2/authorize?response_type=create_session` 拿应用会话 Cookie（`www.bingolink.biz` / `linksso.yuexiu.com`），由 Rust 写进 WebView 再加载应用；E-HR、主数据这类集团 CAS 应用另走一条：用桌面端 `loginTicket` 静默完成 CAS 扫码登录换 TGT，再以 `CASTGC` Cookie 写入窗口（见 `casTgt`）；系统浏览器设置不了 Cookie，退回官方 `login_token` 桥
 - 团队任务（`taskUri`，团队群 → 分组 → 任务树）
 - 团队文档（品高云盘目录、上传、下载、预览、在线编辑、删除）
 - 仅 `templateCode = workGroupDefault` 的团队群显示任务/文档抽屉

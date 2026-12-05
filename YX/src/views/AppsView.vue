@@ -150,7 +150,7 @@
                   @click.stop="toggleDeskApp(a)"
                 >已添加</span>
                 <button
-                  v-else-if="pcAppOf(a)"
+                  v-else
                   class="app-add"
                   title="添加到桌面"
                   @click.stop="toggleDeskApp(a)"
@@ -170,13 +170,16 @@ import { openUrl } from '@tauri-apps/plugin-opener'
 import SideNav from '../components/SideNav.vue'
 import {
   addDeskApp,
+  addFavoriteApp,
   DEFAULT_FOLDER,
   loadAuthorizedApps,
   loadAuthorizedCategories,
   loadDeskDetails,
   loadDesks,
+  loadFavoriteApps,
   openDeskApp,
   removeDeskApp,
+  removeFavoriteApp,
   type AppCategory,
   type Desk,
   type DeskApp,
@@ -209,9 +212,12 @@ const activeCategory = ref('')
 const authorizedApps = ref<DeskApp[]>([])
 /** 同一应用的 PC 版本（terminalType=4），用于添加到桌面和桌面端打开。 */
 const pcApps = ref<DeskApp[]>([])
+/** 移动端「我的应用」收藏，用于没有 PC 版本的应用。 */
+const mobileFavorites = ref<DeskApp[]>([])
 const allLoading = ref(false)
 const allKeyword = ref('')
 const adding = ref('')
+let favoritesLoaded = false
 
 function errorText(value: unknown): string {
   return value instanceof Error ? value.message : String(value)
@@ -225,7 +231,26 @@ function warn(text: string) {
   notice.value = { text, kind: 'error' }
 }
 
-const deskApps = computed(() => folders.value.flatMap((f) => f.apps))
+/** 桌面上的 PC 应用 + 没有 PC 版本的移动端收藏（按名称去重后并入默认文件夹）。 */
+const desktopFolders = computed(() => {
+  const list = folders.value.map((f) => ({ ...f, apps: [...f.apps] }))
+  const seen = new Set(list.flatMap((f) => f.apps.map((a) => a.name.trim())))
+  const pcNames = new Set(pcApps.value.map((a) => a.name.trim()))
+  const extra: DeskApp[] = []
+  for (const app of mobileFavorites.value) {
+    const name = app.name.trim()
+    if (pcNames.has(name) || seen.has(name)) continue
+    seen.add(name)
+    extra.push(app)
+  }
+  if (!extra.length) return list
+  const target = list.find((f) => f.id === DEFAULT_FOLDER) ?? list[0]
+  if (target) target.apps.push(...extra)
+  else list.push({ id: DEFAULT_FOLDER, name: '常用应用', position: '', apps: extra })
+  return list
+})
+
+const deskApps = computed(() => desktopFolders.value.flatMap((f) => f.apps))
 const addedIds = computed(() => new Set(deskApps.value.map((a) => a.id)))
 
 /** PC 版本按名称索引：同一应用在移动端和桌面端的 id 不同，只能靠名称对应。 */
@@ -239,14 +264,23 @@ function pcAppOf(app: DeskApp): DeskApp | undefined {
   return pcByName.value.get(app.name.trim())
 }
 
+function favoriteOf(app: DeskApp): DeskApp | undefined {
+  return mobileFavorites.value.find((f) => f.id === app.id)
+}
+
+function isMobileFavorite(app: DeskApp): boolean {
+  return !!favoriteOf(app)
+}
+
 function appIsAdded(app: DeskApp): boolean {
   const pc = pcAppOf(app)
-  return !!pc && addedIds.value.has(pc.id)
+  if (pc) return addedIds.value.has(pc.id)
+  return !!favoriteOf(app)
 }
 
 function appBusy(app: DeskApp): boolean {
   const pc = pcAppOf(app)
-  return !!pc && adding.value === pc.id
+  return adding.value === (pc?.id || app.id)
 }
 
 /** 未搜索时只显示当前分类；搜索时跨分类匹配（与原版「全部应用」一致）。 */
@@ -268,7 +302,7 @@ function matches(name: string, code = ''): boolean {
 }
 
 const visibleFolders = computed(() =>
-  folders.value
+  desktopFolders.value
     .map((f) => ({ ...f, apps: f.apps.filter((a) => matches(a.name)) }))
     .filter((f) => f.apps.length > 0),
 )
@@ -318,6 +352,21 @@ async function loadIcons(keys: string[]) {
   await Promise.all(Array.from({ length: 4 }, worker))
 }
 
+async function loadFavorites() {
+  try {
+    const [favorites, pc] = await Promise.all([
+      loadFavoriteApps(1),
+      loadAuthorizedApps(4).catch(() => [] as DeskApp[]),
+    ])
+    if (pc.length) pcApps.value = pc
+    mobileFavorites.value = favorites
+    favoritesLoaded = true
+    void loadIcons([...favorites, ...pc].map((a) => a.icon))
+  } catch {
+    mobileFavorites.value = []
+  }
+}
+
 async function loadDesk(deskId: string) {
   folders.value = await loadDeskDetails(deskId)
   void loadIcons(deskApps.value.map((a) => a.icon))
@@ -335,6 +384,7 @@ async function reload() {
       activeDeskId.value = list[0].deskId
     }
     await loadDesk(activeDeskId.value)
+    await loadFavorites()
   } catch (e) {
     await useFallback(e)
   } finally {
@@ -375,6 +425,10 @@ async function selectDesk(desk: Desk) {
 }
 
 async function openApp(app: DeskApp) {
+  if (isMobileFavorite(app) && !app.href) {
+    warn('该应用仅支持移动端打开')
+    return
+  }
   try {
     await openDeskApp(app, prefs.appOpenInBrowser ? 'browser' : 'embedded')
   } catch (e) {
@@ -395,6 +449,15 @@ async function openFallbackApp(app: AppEntry) {
 }
 
 async function removeFromDesk(app: DeskApp, folderId: string) {
+  if (isMobileFavorite(app)) {
+    try {
+      await removeFavoriteApp(app.id)
+      mobileFavorites.value = mobileFavorites.value.filter((item) => item.id !== app.id)
+    } catch (e) {
+      warn('移除失败：' + errorText(e))
+    }
+    return
+  }
   if (!activeDeskId.value) return
   try {
     await removeDeskApp(activeDeskId.value, app.id, folderId)
@@ -437,6 +500,7 @@ async function openAllApps() {
     }
   }
   await loadAllApps()
+  if (!favoritesLoaded) await loadFavorites()
   if (!activeCategory.value && categories.value[0]) {
     activeCategory.value = categories.value[0].id
   }
@@ -463,8 +527,27 @@ async function openAllApp(app: DeskApp) {
 }
 
 async function toggleDeskApp(app: DeskApp) {
+  if (adding.value) return
   const pc = pcAppOf(app)
-  if (!pc || !activeDeskId.value || adding.value) return
+  if (!pc) {
+    const added = !!favoriteOf(app)
+    adding.value = app.id
+    try {
+      if (added) {
+        await removeFavoriteApp(app.id)
+        mobileFavorites.value = mobileFavorites.value.filter((item) => item.id !== app.id)
+      } else {
+        await addFavoriteApp(app.id)
+        if (!favoriteOf(app)) mobileFavorites.value = [...mobileFavorites.value, app]
+      }
+    } catch (e) {
+      warn((added ? '移除失败：' : '添加失败：') + errorText(e))
+    } finally {
+      adding.value = ''
+    }
+    return
+  }
+  if (!activeDeskId.value) return
   const deskId = activeDeskId.value
   const added = addedIds.value.has(pc.id)
   const owner = folders.value.find((f) => f.apps.some((item) => item.id === pc.id))
