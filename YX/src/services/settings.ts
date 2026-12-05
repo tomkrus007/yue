@@ -20,9 +20,12 @@ export const SETTING_KEYS = {
   downloadDir: 'paths.download_dir',
   /** '1' = 应用用系统浏览器打开；缺省 = 内嵌窗口。 */
   appOpenInBrowser: 'ui.app_open_in_browser',
-  /** '0' = 启动时不自动检查更新；缺省 = 自动检查。 */
+  /** '0' = 关闭自动检查更新；缺省 = 启动时检查一次，之后按间隔定时检查。 */
   autoCheckUpdates: 'ui.auto_check_updates',
+  /** 'prompt' | 'silent' | 'badge'，缺省 'prompt'（发现新版本时弹窗确认）。 */
   updateAction: 'ui.update_action',
+  /** 自动检查间隔（小时），缺省 1，支持小数（0.25 = 15 分钟），范围 0.1–24。 */
+  updateCheckInterval: 'ui.update_check_interval',
 } as const
 
 export async function settingsGetAll(): Promise<SettingView[]> {

@@ -73,11 +73,23 @@ export const usePreferencesStore = defineStore('preferences', () => {
 
   const updateAction = computed<UpdateAction>(() => {
     const action = effective(SETTING_KEYS.updateAction)
-    return action === 'prompt' || action === 'silent' ? action : 'badge'
+    return action === 'badge' || action === 'silent' ? action : 'prompt'
+  })
+
+  /** 自动检查间隔（小时）：缺省 1，支持小数（0.25 = 15 分钟），范围 0.1–24。 */
+  const updateCheckIntervalHours = computed(() => {
+    const raw = Number(effective(SETTING_KEYS.updateCheckInterval))
+    if (!Number.isFinite(raw) || raw <= 0) return 1
+    return Math.min(24, Math.max(0.1, raw))
   })
 
   function setUpdateAction(action: UpdateAction): Promise<void> {
     return update(SETTING_KEYS.updateAction, action)
+  }
+
+  function setUpdateCheckInterval(hours: number): Promise<void> {
+    const next = Number.isFinite(hours) && hours > 0 ? Math.min(24, Math.max(0.1, hours)) : 1
+    return update(SETTING_KEYS.updateCheckInterval, String(next))
   }
 
   function setMentionCenter(enabled: boolean): Promise<void> {
@@ -113,7 +125,9 @@ export const usePreferencesStore = defineStore('preferences', () => {
     appOpenInBrowser,
     autoCheckUpdates,
     updateAction,
+    updateCheckIntervalHours,
     setUpdateAction,
+    setUpdateCheckInterval,
     setMentionCenter,
     setMessageSound,
     setDownloadDir,

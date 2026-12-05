@@ -39,6 +39,39 @@ const router = useRouter()
  */
 const isMainWindow = getCurrentWindow().label === 'main'
 
+/** 同一版本只自动弹一次确认窗口，避免定时检查反复打断用户。 */
+let promptedVersion = ''
+
+/** 检查更新并按用户选择处理：仅红点 / 弹窗确认 / 后台静默安装。 */
+async function runUpdateCheck() {
+  if (!prefs.autoCheckUpdates) return
+  const found = await updates.check()
+  if (!found || ui.updateOpen) return
+  if (prefs.updateAction === 'prompt') {
+    if (promptedVersion === updates.info?.version) return
+    promptedVersion = updates.info?.version ?? ''
+    ui.openUpdate()
+    await showMainWindow()
+  } else if (prefs.updateAction === 'silent') {
+    await updates.install()
+  }
+}
+
+let updateTimer: ReturnType<typeof setInterval> | null = null
+
+/** 定时检查：间隔来自设置（默认 1 小时），配置变化时重建定时器。 */
+function scheduleUpdateChecks() {
+  if (updateTimer) {
+    clearInterval(updateTimer)
+    updateTimer = null
+  }
+  if (!isMainWindow || !prefs.loaded || !prefs.autoCheckUpdates) return
+  updateTimer = setInterval(
+    () => void runUpdateCheck(),
+    prefs.updateCheckIntervalHours * 3_600_000,
+  )
+}
+
 onMounted(async () => {
   if (!isMainWindow) return
   // 点击系统通知：先唤起窗口，再跳到对应会话并定位到那条消息。
@@ -64,18 +97,10 @@ onMounted(async () => {
   // 本地配置（含 @ 提醒中心开关）必须先就绪，再开始接收离线消息，
   // 否则关闭提醒后仍会把启动瞬间到达的 @ 记成待处理。
   await prefs.load()
-  // 启动时按本地配置检查更新，并执行所选处理方式。
-  if (prefs.autoCheckUpdates) {
-    void updates.check().then(async (found) => {
-      if (!found || ui.updateOpen) return
-      if (prefs.updateAction === 'prompt') {
-        ui.openUpdate()
-        await showMainWindow()
-      } else if (prefs.updateAction === 'silent') {
-        await updates.install()
-      }
-    })
-  }
+  // 启动时按本地配置先检查一次更新，并执行所选处理方式；
+  // 之后由 scheduleUpdateChecks 按设置间隔（默认 1 小时）继续检查。
+  void runUpdateCheck()
+  scheduleUpdateChecks()
   // IM 连接是全局的：不能随聊天页卸载而断开（否则切到其它页面就显示"未连接"）
   if (auth.isLoggedIn) {
     im.start()
@@ -85,6 +110,11 @@ onMounted(async () => {
     void wemeet.start()
   }
 })
+
+watch(
+  () => [prefs.autoCheckUpdates, prefs.updateCheckIntervalHours],
+  () => scheduleUpdateChecks(),
+)
 
 watch(
   () => auth.isLoggedIn,
