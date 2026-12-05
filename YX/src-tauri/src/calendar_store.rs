@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, State};
 
 /// 一个 CalDAV 日历集合（发现结果）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +209,41 @@ impl CalendarDb {
         )
         .map(|count| count as u32)
         .map_err(|e| format!("清理日程临时副本失败：{e}"))
+    }
+
+    /// 本地日程搜索：摘要 / 地点 / 描述 / 组织者 / 参会人都参与匹配。
+    /// 只查已同步到本机的日历集合，按开始时间倒序返回。
+    pub fn search(
+        &self,
+        account: &str,
+        keyword: &str,
+        limit: u32,
+    ) -> Result<Vec<CalendarEvent>, String> {
+        let keyword = keyword.trim();
+        if keyword.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn.lock().map_err(|_| "日程库被锁住".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT href, collection, etag, uid, summary, location, description,
+                        start_at, end_at, all_day, organizer, status, rrule, attendees, raw_ics
+                   FROM calendar_events
+                  WHERE account_id = ?1
+                    AND (instr(lower(summary), lower(?2)) > 0
+                      OR instr(lower(location), lower(?2)) > 0
+                      OR instr(lower(description), lower(?2)) > 0
+                      OR instr(lower(organizer), lower(?2)) > 0
+                      OR instr(lower(attendees), lower(?2)) > 0)
+                  ORDER BY start_at DESC
+                  LIMIT ?3",
+            )
+            .map_err(|e| format!("准备日程搜索失败：{e}"))?;
+        let rows = stmt
+            .query_map(params![account, keyword, limit.clamp(1, 50)], row_to_event)
+            .map_err(|e| format!("搜索日程失败：{e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("读取日程搜索结果失败：{e}"))
     }
 
     pub fn count(&self, account: &str, collection: &str) -> Result<u32, String> {
@@ -482,6 +517,22 @@ fn migrate(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// 全局搜索的日程源：只读本地 `calendar.db`。
+#[tauri::command]
+pub async fn calendar_search(
+    db: State<'_, CalendarDb>,
+    account_id: String,
+    keyword: String,
+    limit: Option<u32>,
+) -> Result<Vec<CalendarEvent>, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        db.search(&account_id, &keyword, limit.unwrap_or(20))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,6 +560,39 @@ mod tests {
             }],
             raw_ics: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
         }
+    }
+
+    #[test]
+    fn search_matches_summary_location_and_attendees() {
+        let db = CalendarDb::open_memory().unwrap();
+        let account = "me@example.com";
+        let mut first = event("a.ics", 1_000);
+        first.summary = "季度经营会".into();
+        let mut second = event("b.ics", 2_000);
+        second.summary = "项目复盘".into();
+        second.location = "越秀大厦".into();
+        let mut third = event("c.ics", 3_000);
+        third.summary = "评审".into();
+        third.attendees = vec![CalendarAttendee {
+            name: "李四".into(),
+            email: "lisi@example.com".into(),
+            partstat: String::new(),
+            role: String::new(),
+        }];
+        for item in [&first, &second, &third] {
+            db.upsert_event(account, item).unwrap();
+        }
+
+        let by_summary = db.search(account, "经营", 10).unwrap();
+        assert_eq!(by_summary.len(), 1);
+        assert_eq!(by_summary[0].href, "a.ics");
+        let by_location = db.search(account, "越秀", 10).unwrap();
+        assert_eq!(by_location.len(), 1);
+        assert_eq!(by_location[0].href, "b.ics");
+        let by_attendee = db.search(account, "lisi@example.com", 10).unwrap();
+        assert_eq!(by_attendee.len(), 1);
+        assert_eq!(by_attendee[0].href, "c.ics");
+        assert!(db.search("other@example.com", "经营", 10).unwrap().is_empty());
     }
 
     #[test]

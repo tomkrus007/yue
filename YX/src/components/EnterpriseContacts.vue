@@ -190,10 +190,11 @@
  * 所有部门成员拉全。会话靠内嵌 WebView 取得（`oab_auto_login`）：默认用本地库
  * 里的邮箱密码在隐藏窗口自动登录，密码不经过前端、不保存 sid；失败再弹窗口手动登录。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import OrgTreeNode from './OrgTreeNode.vue'
 import { useContactsOabStore } from '../stores/contactsOab'
 
+const props = defineProps<{ focusEmail?: string }>()
 const emit = defineEmits<{ (event: 'compose', email: string): void }>()
 
 const oab = useContactsOabStore()
@@ -234,7 +235,33 @@ function formatTime(seconds: number): string {
   return date.getFullYear() === new Date().getFullYear() ? stamp : `${date.getFullYear()}-${stamp}`
 }
 
-onMounted(() => void oab.init())
+let lastFocusEmail = ''
+
+/** 全局搜索跳转：按邮箱在本地通讯录里选中成员。 */
+async function focusMember(email: string): Promise<void> {
+  const text = email.trim()
+  if (!text || text === lastFocusEmail) return
+  lastFocusEmail = text
+  keyword.value = text
+  await oab.search(text)
+  const hit = oab.searchResults.find(
+    (member) => member.email.trim().toLowerCase() === text.toLowerCase(),
+  )
+  if (hit) oab.selectMember(hit)
+  else oab.selectMember({ id: text, kind: 'U', name: text, email: text })
+}
+
+onMounted(async () => {
+  await oab.init()
+  await focusMember(props.focusEmail || '')
+})
+
+watch(
+  () => props.focusEmail,
+  (email) => {
+    void focusMember(email || '')
+  },
+)
 
 function onSync() {
   // 没登录时 store 会自己把登录窗口拉出来，登录成功后接着同步

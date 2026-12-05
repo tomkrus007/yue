@@ -3,6 +3,17 @@
     <!-- macOS 原生红绿灯悬浮区（Overlay 标题栏），兼作窗口拖动条 -->
     <div class="nav-drag" data-tauri-drag-region></div>
     <ConnectionStatus />
+    <button
+      class="nav-item nav-search"
+      title="全局搜索（⌘K）"
+      aria-label="全局搜索"
+      @click="ui.openGlobalSearch()"
+    >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="6.5" />
+        <path d="m16 16 4.2 4.2" />
+      </svg>
+    </button>
     <router-link to="/chat" :class="['nav-item', { active: active === 'chat' }]" title="消息">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M21 11.8a8.2 8.2 0 0 1-8.2 8.2H7.5L3 22.5l1.1-4.6A8.2 8.2 0 1 1 21 11.8Z" />

@@ -5,15 +5,21 @@
     <MeetingInvitePrompt />
     <SettingsModal v-if="ui.settingsOpen" />
     <UpdateModal v-if="ui.updateOpen" />
+    <GlobalSearch
+      v-if="auth.isLoggedIn"
+      v-model:open="ui.globalSearchOpen"
+      @open="openSearchItem"
+    />
   </template>
 </template>
 
 <script setup lang="ts">
-import { onMounted, watch } from 'vue'
+import { onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { getCurrentWindow } from '@tauri-apps/api/window'
+import { openUrl } from '@tauri-apps/plugin-opener'
 import { useAuthStore } from './stores/auth'
-import { useImStore } from './stores/im'
+import { useImStore, type ChatSession } from './stores/im'
 import { useWeMeetStore } from './stores/wemeet'
 import { usePreferencesStore } from './stores/preferences'
 import { useUiStore } from './stores/ui'
@@ -21,10 +27,15 @@ import { useUpdatesStore } from './stores/updates'
 import { startMailBadge, stopMailBadge } from './stores/mailUnread'
 import { authService } from './services/auth'
 import { initNotificationClick, showMainWindow } from './services/notifications'
+import type { ContactEntry } from './services/contact-client'
+import type { PersistedMessage } from './services/im/store'
+import type { DiskFile } from './services/disk-client'
+import type { SearchItem } from './services/global-search'
 import UploadProgress from './components/UploadProgress.vue'
 import MeetingInvitePrompt from './components/MeetingInvitePrompt.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import UpdateModal from './components/UpdateModal.vue'
+import GlobalSearch from './components/GlobalSearch.vue'
 
 const auth = useAuthStore()
 const im = useImStore()
@@ -41,6 +52,133 @@ const isMainWindow = getCurrentWindow().label === 'main'
 
 /** 同一版本只自动弹一次确认窗口，避免定时检查反复打断用户。 */
 let promptedVersion = ''
+
+/** 全局 ⌘K：消息、云盘、联系人、会话的综合搜索 */
+function onGlobalSearchKey(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return
+  if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'k') return
+  if (!auth.isLoggedIn) return
+  event.preventDefault()
+  ui.openGlobalSearch()
+}
+
+function openSessionFromSearch(session: ChatSession) {
+  ui.closeGlobalSearch()
+  im.selectSession(session.id)
+  void router.push('/chat')
+}
+
+function openContactFromSearch(contact: ContactEntry) {
+  ui.closeGlobalSearch()
+  im.openChat(contact.id, contact.name, contact.fromType)
+  im.bumpSessionToTop(contact.id)
+  void router.push('/chat')
+}
+
+function openMessageFromSearch(message: PersistedMessage) {
+  ui.closeGlobalSearch()
+  const session = im.sessions.find(item => item.id === message.sessionId)
+  const name = session?.name || message.to_name || message.from_name || '会话'
+  void router.push({
+    path: '/chat',
+    query: {
+      session: message.sessionId,
+      name,
+      type: String(message.sessionType),
+      msg: message.msg_id,
+    },
+  })
+}
+
+function openDiskFromSearch(file: DiskFile) {
+  ui.closeGlobalSearch()
+  void router.push({
+    path: '/disk',
+    query: {
+      file: file.id,
+      type: file.type,
+      name: file.name,
+      mode: file.type === 'D' ? 'open' : 'reveal',
+    },
+  })
+}
+
+/** 全局搜索的统一入口：每个数据源给出自己的深链参数，这里只负责跳转。 */
+function openSearchItem(item: SearchItem): void {
+  const action = item.action
+  switch (action.kind) {
+    case 'session':
+      openSessionFromSearch(action.session)
+      return
+    case 'message':
+      openMessageFromSearch(action.message)
+      return
+    case 'contact':
+      openContactFromSearch(action.contact)
+      return
+    case 'disk':
+      openDiskFromSearch(action.file)
+      return
+    case 'share':
+      ui.closeGlobalSearch()
+      void router.push({
+        path: '/disk',
+        query: { share: action.share.id, way: String(action.share.way || 1) },
+      })
+      return
+    case 'oab':
+      ui.closeGlobalSearch()
+      void router.push({ path: '/contacts', query: { oab: action.member.email } })
+      return
+    case 'mail': {
+      ui.closeGlobalSearch()
+      const hit = action.hit
+      const query: Record<string, string> = { kind: hit.kind }
+      if (hit.kind === 'draft' || hit.kind === 'outbox') {
+        query.id = hit.id
+      } else {
+        query.mailbox = hit.mailbox
+        query.uid = String(hit.uid)
+        query.subject = hit.subject
+        query.from = hit.from
+        query.fromName = hit.fromName
+        if (hit.date) query.date = hit.date
+        query.seen = hit.seen ? '1' : '0'
+      }
+      void router.push({ path: '/mail', query })
+      return
+    }
+    case 'calendar':
+      ui.closeGlobalSearch()
+      void router.push({
+        path: '/calendar',
+        query: {
+          event: action.event.href,
+          start: String(action.event.startAt),
+          collection: action.event.collection,
+        },
+      })
+      return
+    case 'app':
+      ui.closeGlobalSearch()
+      void router.push({ path: '/apps', query: { app: action.app.id } })
+      return
+    case 'favorite':
+      ui.closeGlobalSearch()
+      void router.push({
+        path: '/chat',
+        query: {
+          favorites: '1',
+          favq: action.favorite.keyword || action.favorite.sourceDisplayName || action.favorite.sourceName || '',
+        },
+      })
+      return
+    case 'todo':
+      ui.closeGlobalSearch()
+      void openUrl(action.url).catch(() => {})
+      return
+  }
+}
 
 /** 检查更新并按用户选择处理：仅红点 / 弹窗确认 / 后台静默安装。 */
 async function runUpdateCheck() {
@@ -74,6 +212,7 @@ function scheduleUpdateChecks() {
 
 onMounted(async () => {
   if (!isMainWindow) return
+  window.addEventListener('keydown', onGlobalSearchKey)
   // 点击系统通知：先唤起窗口，再跳到对应会话并定位到那条消息。
   // 通知只负责唤起，找不到目标（通知已被回收）时就把窗口带到前台。
   initNotificationClick((target) => {
@@ -125,6 +264,7 @@ watch(
       startMailBadge()
       void wemeet.start()
     } else {
+      ui.closeGlobalSearch()
       im.stop()
       stopMailBadge()
       // 退出登录：释放 SDK 并清掉该账号的会议缓存（与官方 cleanWeMeetCache 一致）
@@ -144,4 +284,8 @@ watch(
     void router.replace('/login')
   },
 )
+
+onUnmounted(() => {
+  window.removeEventListener('keydown', onGlobalSearchKey)
+})
 </script>

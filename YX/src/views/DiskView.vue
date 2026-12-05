@@ -81,8 +81,21 @@
             v-model="keyword"
             :placeholder="filterPlaceholder"
             @keydown.esc="keyword = ''"
+            @keydown.enter="onGlobalSearch"
           />
-          <button v-if="disk.currentDrive?.kind !== 'shared' && disk.currentDrive?.kind !== 'myshare'" class="small" :disabled="!keyword.trim()" @click="onGlobalSearch">全盘搜索</button>
+          <template v-if="canServerSearch">
+            <select v-model.number="disk.searchType" @change="onSearchOptionChange">
+              <option :value="1">文件名</option>
+              <option :value="2">全文</option>
+            </select>
+            <select v-model="disk.searchScope" @change="onSearchOptionChange">
+              <option value="all">整个云盘</option>
+              <option value="current" :disabled="!disk.currentDirId">当前文件夹</option>
+            </select>
+            <button class="small" :disabled="!keyword.trim()" @click="onGlobalSearch">
+              {{ disk.searchScope === 'current' ? '搜索当前文件夹' : '全盘搜索' }}
+            </button>
+          </template>
           <button v-if="isMyShareRoot" class="secondary small" :disabled="disk.loading" @click="onClearInvalid">清理失效</button>
         </div>
       </header>
@@ -101,7 +114,7 @@
       <div v-if="!disk.loading" class="list-meta">
         <span class="count-text">{{ countText }}</span>
         <button v-if="hasFilter" class="link-btn" @click="keyword = ''">清除筛选</button>
-        <button v-if="disk.searchKeyword" class="link-btn" @click="disk.exitSearch()">退出全盘搜索</button>
+        <button v-if="disk.searchKeyword" class="link-btn" @click="onExitSearch">退出搜索</button>
       </div>
 
       <div class="file-list">
@@ -191,7 +204,7 @@
         <table v-else>
           <thead>
             <tr>
-              <th>名称</th><th>类型</th><th>大小</th><th>修改时间</th><th>操作</th>
+              <th>名称</th><th v-if="disk.searchKeyword">位置</th><th>类型</th><th>大小</th><th>修改时间</th><th>操作</th>
             </tr>
           </thead>
           <tbody>
@@ -199,23 +212,41 @@
               <td class="name">
                 <span class="f-icon">{{ f.type === 'D' ? '📁' : iconFor(f.ext) }}</span>
                 {{ f.name }}
+                <div v-if="disk.searchKeyword && disk.searchType === 2 && searchSnippet(f)" class="search-snippet">
+                  {{ searchSnippet(f) }}
+                </div>
               </td>
+              <td v-if="disk.searchKeyword" class="search-path">{{ f.path || '-' }}</td>
               <td>{{ f.type === 'D' ? '目录' : (f.ext || '文件') }}</td>
               <td>{{ f.size ? fmtSize(f.size) : '-' }}</td>
               <td>{{ fmtTime(f.updateTime) }}</td>
               <td class="ops">
-                <button v-if="disk.currentShareId && canPreview(f) && f.permissions?.previewable !== false" class="small" @click.stop="onPreview(f)">预览</button>
-                <button v-if="!disk.currentShareId && canOnlineEdit(f)" class="small" @click.stop="onOnlineEdit(f)">在线编辑</button>
+                <template v-if="disk.searchKeyword">
+                  <button v-if="f.type === 'D'" class="small" @click.stop="onOpenSearchDir(f)">打开</button>
+                  <button class="secondary small" @click.stop="onLocate(f)">定位</button>
+                </template>
+                <button v-if="(disk.currentShareId || disk.searchKeyword) && canPreview(f) && f.permissions?.previewable !== false" class="small" @click.stop="onPreview(f)">预览</button>
+                <button v-if="!disk.currentShareId && canOnlineEdit(f) && f.permissions?.onlineEditable !== false" class="small" @click.stop="onOnlineEdit(f)">在线编辑</button>
                 <button v-if="canShare(f)" class="secondary small" @click.stop="onShare(f)">分享</button>
-                <button v-if="f.type === 'F' && (!disk.currentShareId || f.permissions?.downloadable !== false)" class="secondary small" @click.stop="onDownload(f)">下载</button>
-                <button v-if="!disk.currentShareId" class="secondary small danger-btn" @click.stop="onDelete(f)">删除</button>
+                <button v-if="f.type === 'F' && f.permissions?.downloadable !== false" class="secondary small" @click.stop="onDownload(f)">下载</button>
+                <button v-if="!disk.currentShareId && f.permissions?.deleteable !== false" class="secondary small danger-btn" @click.stop="onDelete(f)">删除</button>
               </td>
             </tr>
             <tr v-if="visibleFiles.length === 0 && !disk.loading">
-              <td colspan="5" class="empty">{{ emptyHint }}</td>
+              <td :colspan="disk.searchKeyword ? 6 : 5" class="empty">{{ emptyHint }}</td>
             </tr>
           </tbody>
         </table>
+        <div v-if="disk.searchKeyword && disk.searchHasMore" class="load-more">
+          <button
+            class="secondary small"
+            :disabled="disk.searchLoadingMore"
+            @click="disk.loadMoreSearch()"
+          >
+            {{ disk.searchLoadingMore ? '加载中…' : '加载更多' }}
+          </button>
+          <span>已加载 {{ disk.files.length }} / {{ disk.searchTotal }}</span>
+        </div>
       </div>
       <div v-if="dragging" class="drop-mask">松开鼠标上传到当前目录</div>
     </main>
@@ -286,7 +317,7 @@
 
 <script setup lang="ts">
 import { ref, computed, nextTick, onMounted, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import SideNav from '../components/SideNav.vue'
 import ShareDialog from '../components/ShareDialog.vue'
 import { useAuthStore } from '../stores/auth'
@@ -300,6 +331,7 @@ import { shareInfo, type PanShareItem } from '../services/disk-pan'
 const auth = useAuthStore()
 const disk = useDiskStore()
 const router = useRouter()
+const route = useRoute()
 
 const keyword = ref('')
 const showMkdir = ref(false)
@@ -316,6 +348,10 @@ const activeUploads = computed(
 const isMyShareRoot = computed(
   () => disk.currentDrive?.kind === 'myshare' && !disk.currentShareId,
 )
+/** 共享给我 / 我的共享没有 pan 文档索引，不提供服务端搜索 */
+const canServerSearch = computed(
+  () => disk.currentDrive?.kind !== 'shared' && disk.currentDrive?.kind !== 'myshare',
+)
 
 /* ============ 路径导航 ============ */
 
@@ -325,6 +361,7 @@ const canWrite = computed(
   () =>
     !!disk.currentDirId &&
     !disk.currentShareId &&
+    !disk.searchKeyword &&
     !isShareRoot.value &&
     !isMyShareRoot.value,
 )
@@ -342,6 +379,14 @@ watch(
   },
 )
 
+/** 没有可列出的当前目录时（团队/部门入口），把搜索范围退回整个云盘 */
+watch(
+  () => disk.currentDirId,
+  (id) => {
+    if (!id && disk.searchScope === 'current') disk.searchScope = 'all'
+  },
+)
+
 function toggleMkdir() {
   showMkdir.value = !showMkdir.value
   if (showMkdir.value) nextTick(() => mkdirInput.value?.focus())
@@ -356,16 +401,40 @@ const filterPlaceholder = computed(() => {
   return '筛选当前目录的文档或目录'
 })
 
-function matchKeyword(name: string, ext?: string): boolean {
+function matchKeyword(name: string, ext?: string, content?: string): boolean {
   const q = keyword.value.trim().toLowerCase()
   if (!q) return true
   return (
     name.toLowerCase().includes(q) ||
-    (!!ext && ext.toLowerCase().includes(q))
+    (!!ext && ext.toLowerCase().includes(q)) ||
+    (!!content && content.toLowerCase().includes(q))
   )
 }
 
-const visibleFiles = computed(() => disk.files.filter((f) => matchKeyword(f.name, f.ext)))
+/** 全文搜索结果的正文片段：围绕关键词截一段，避免整段 content 撑爆列表 */
+function searchSnippet(f: DiskFile): string {
+  const text = String(f.content || '').replace(/\s+/g, ' ').trim()
+  if (!text) return ''
+  const q = disk.searchKeyword.trim().toLowerCase()
+  const idx = q ? text.toLowerCase().indexOf(q) : -1
+  const start = idx > 40 ? idx - 40 : 0
+  const end = Math.min(text.length, start + 140)
+  return (
+    (start > 0 ? '…' : '') +
+    text.slice(start, end) +
+    (end < text.length ? '…' : '')
+  )
+}
+
+const visibleFiles = computed(() =>
+  disk.files.filter((f) =>
+    matchKeyword(
+      f.name,
+      f.ext,
+      disk.searchType === 2 ? f.content : undefined,
+    ),
+  ),
+)
 const visibleShares = computed(() => disk.shares.filter((s) => matchKeyword(s.title)))
 const visibleMyShares = computed(() => disk.myShares.filter((s) => matchKeyword(s.title)))
 const visibleSubEntries = computed(() => disk.subEntries.filter((t) => matchKeyword(t.name)))
@@ -375,6 +444,7 @@ const listTotal = computed(() => {
   if (disk.subEntries.length) return disk.subEntries.length
   if (isMyShareRoot.value) return visibleMyShares.value.length
   if (isShareRoot.value) return disk.shares.length
+  if (disk.searchKeyword) return disk.searchTotal
   return disk.files.length
 })
 const listShown = computed(() => {
@@ -386,10 +456,20 @@ const listShown = computed(() => {
 
 const countText = computed(() => {
   const parts: string[] = []
-  if (disk.searchKeyword) parts.push(`全盘搜索「${disk.searchKeyword}」`)
+  if (disk.searchKeyword) {
+    parts.push(
+      `${disk.searchScope === 'current' ? '当前文件夹搜索' : '全盘搜索'}「${disk.searchKeyword}」`,
+    )
+    if (disk.searchType === 2) parts.push('全文')
+  }
   if (hasFilter.value) parts.push(`筛选「${keyword.value.trim()}」`)
   const prefix = parts.length ? parts.join(' · ') + '：' : ''
   const size = hasFilter.value ? `${listShown.value} / ${listTotal.value}` : `${listTotal.value}`
+
+  if (disk.searchKeyword) {
+    const filtered = hasFilter.value ? `，筛选后 ${listShown.value} 项` : ''
+    return `${prefix}共 ${disk.searchTotal} 项（已加载 ${disk.files.length} 项${filtered}）`
+  }
 
   if (disk.subEntries.length) return `${prefix}共 ${size} 个${subEntryLabel()}`
 
@@ -412,13 +492,66 @@ const emptyHint = computed(() => {
   return '空目录'
 })
 
+let deepLinkSeq = 0
+
+/** 全局搜索跳转：/disk?file=<id>&type=<F|D>&name=&mode=open|reveal */
+async function handleSearchDeepLink() {
+  const id = String(route.query.file || '')
+  const rawType = String(route.query.type || '')
+  if (!id || (rawType !== 'F' && rawType !== 'D')) return
+  const run = ++deepLinkSeq
+  const name = String(route.query.name || '')
+  const type: 'F' | 'D' = rawType === 'D' ? 'D' : 'F'
+  const mode: 'open' | 'reveal' =
+    String(route.query.mode) === 'open' ? 'open' : 'reveal'
+  await disk.openSearchHit({ id, name, type, path: '' }, mode)
+  if (run !== deepLinkSeq) return
+  await router.replace({ path: '/disk' })
+}
+
+/** 全局搜索跳转：/disk?share=<id>&way=<1|2> 打开我的共享 / 共享给我。 */
+async function handleShareDeepLink() {
+  const shareId = String(route.query.share || '')
+  if (!shareId) return
+  const way = String(route.query.way || '1') === '2' ? 2 : 1
+  const drive = disk.drives.find((item) => item.kind === (way === 2 ? 'shared' : 'myshare'))
+  if (drive) await disk.openDrive(drive)
+  if (way === 2) {
+    const share = disk.shares.find((item) => item.id === shareId)
+    if (share?.resourceType === 'D') await disk.enterShare(share)
+    else if (share) keyword.value = share.title
+  } else {
+    const share = disk.myShares.find((item) => item.id === shareId)
+    if (share) keyword.value = share.title
+  }
+  await router.replace({ path: '/disk' })
+}
+
 onMounted(async () => {
   if (!auth.isLoggedIn) {
     router.replace('/login')
     return
   }
   await disk.loadDrives()
+  if (route.query.share) await handleShareDeepLink()
+  else await handleSearchDeepLink()
 })
+
+watch(
+  () => route.query.file,
+  async (id) => {
+    if (!id || !auth.isLoggedIn) return
+    await handleSearchDeepLink()
+  },
+)
+
+watch(
+  () => route.query.share,
+  async (id) => {
+    if (!id || !auth.isLoggedIn) return
+    await handleShareDeepLink()
+  },
+)
 
 function driveIcon(kind: string): string {
   switch (kind) {
@@ -443,7 +576,13 @@ async function onOpenDrive(d: DiskDrive) {
 }
 
 async function onDblClick(f: DiskFile) {
-  if (f.type === 'D') await disk.enter(f)
+  if (f.type !== 'D') return
+  if (disk.searchKeyword) {
+    keyword.value = ''
+    await disk.openSearchHit(f, 'open')
+  } else {
+    await disk.enter(f)
+  }
 }
 
 async function onOpenShare(s: PanShareItem) {
@@ -473,7 +612,8 @@ function canShare(f: DiskFile): boolean {
     !!f.id &&
     !disk.currentShareId &&
     kind !== 'shared' &&
-    kind !== 'myshare'
+    kind !== 'myshare' &&
+    f.permissions?.shareable !== false
   )
 }
 
@@ -620,8 +760,32 @@ async function onPreview(f: DiskFile) {
 async function onGlobalSearch() {
   const kw = keyword.value.trim()
   if (!kw) return
+  if (disk.searchScope === 'current' && !disk.currentDirId) {
+    disk.searchScope = 'all'
+  }
   keyword.value = ''
   await disk.search(kw)
+}
+
+/** 搜索类型/范围改变后，若正在看搜索结果就立即重搜 */
+async function onSearchOptionChange() {
+  if (!disk.searchKeyword) return
+  await disk.search(disk.searchKeyword)
+}
+
+async function onExitSearch() {
+  keyword.value = ''
+  await disk.exitSearch()
+}
+
+async function onOpenSearchDir(f: DiskFile) {
+  keyword.value = ''
+  await disk.openSearchHit(f, 'open')
+}
+
+async function onLocate(f: DiskFile) {
+  keyword.value = ''
+  await disk.openSearchHit(f, 'reveal')
 }
 
 async function onMkdir() {
@@ -641,6 +805,10 @@ function pickUpload() {
 
 function enqueueFiles(files: File[]) {
   if (!files.length) return
+  if (disk.searchKeyword) {
+    disk.error = '请先退出搜索再上传'
+    return
+  }
   const dirId = disk.currentDirId
   if (!dirId) {
     disk.error = '请先进入一个目录'
@@ -842,6 +1010,11 @@ function fmtExpire(t?: number | string | null): string {
 }
 .search-bar { display: flex; gap: 8px; }
 .search-bar input { flex: 1; }
+.search-bar select { padding: 5px 8px; font-size: 12px; }
+.search-snippet {
+  margin-top: 4px; color: var(--text-muted); font-size: 12px;
+  line-height: 1.5; word-break: break-all;
+}
 .share-hint { color: var(--text-muted); font-size: 12px; }
 .invalid-tag {
   margin-left: 6px; padding: 1px 6px; border-radius: 4px; font-size: 11px;
@@ -889,6 +1062,11 @@ tbody tr:hover { background: var(--hover); }
 .share-table th { white-space: nowrap; }
 .share-table td.nowrap { white-space: nowrap; }
 .share-table td.name { min-width: 200px; word-break: break-all; }
+.search-path { color: var(--text-muted); font-size: 12px; word-break: break-all; max-width: 360px; }
+.load-more {
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+  padding: 14px 0 4px; color: var(--text-muted); font-size: 12px;
+}
 
 .confirm-mask {
   position: fixed; inset: 0; z-index: 50;

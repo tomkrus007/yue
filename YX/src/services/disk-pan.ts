@@ -27,6 +27,7 @@ import { fetch } from '@tauri-apps/plugin-http'
 import { authService } from './auth'
 import { getServerPaths } from './config'
 import { tokenGet } from './http'
+import type { DiskFile } from './disk-client'
 
 export interface PanDiskItem {
   id: string
@@ -35,6 +36,38 @@ export interface PanDiskItem {
   size?: number | null
   updatedAt?: number | null
   permissions?: Record<string, boolean>
+  /** 搜索结果里的可读路径，如「团队文档/数据创新部/…」 */
+  path?: string
+  /** 搜索结果里的后缀，带点，如 ".zip" */
+  fileExt?: string | null
+  parentId?: string
+  createdName?: string
+  /** 全文搜索命中的正文片段 */
+  content?: string | null
+}
+
+/** 把 pan 列表/搜索结果统一成 UI 使用的 DiskFile */
+export function panItemToDiskFile(it: PanDiskItem): DiskFile {
+  const name = String(it.name || '')
+  const extFromName =
+    it.type === 'F' && name.includes('.')
+      ? name.split('.').pop()!.toLowerCase()
+      : undefined
+  return {
+    id: String(it.id ?? ''),
+    name,
+    path: it.path || '',
+    type: it.type === 'D' ? 'D' : 'F',
+    ext: it.fileExt
+      ? it.fileExt.replace(/^\./, '').toLowerCase()
+      : extFromName,
+    size: typeof it.size === 'number' ? it.size : undefined,
+    parentId: it.parentId,
+    updateTime:
+      typeof it.updatedAt === 'number' ? it.updatedAt : undefined,
+    permissions: it.permissions,
+    content: it.content || undefined,
+  }
 }
 
 function base(): string {
@@ -98,6 +131,128 @@ async function request<T>(
 export async function listDir(dirId: string): Promise<PanDiskItem[]> {
   const data = await request<PanDiskItem[]>('GET', `/v1/directories/${encodeURIComponent(dirId)}/items`)
   return Array.isArray(data) ? data : []
+}
+
+export interface PanSearchOptions {
+  page?: number
+  limit?: number
+  /** 1 = 匹配文件名，2 = 匹配全文 */
+  type?: 1 | 2
+  /** 传目录 id 时只搜该目录；不传表示整个云盘 */
+  dirPath?: string
+}
+
+export interface PanSearchResult {
+  items: PanDiskItem[]
+  total: number
+  page: number
+  limit: number
+}
+
+/**
+ * 云盘全盘搜索（pan-index）。
+ *
+ * 官方新版文档模块使用 `{panIndexServerUri}/v2/search`：
+ *   POST JSON {keyword, page, limit, type, filters}
+ *   type=1 文件名 / type=2 全文；filters.dirPath 限定目录。
+ * 旧的 `/openapi/file/search` 只索引旧 openapi 文档，搜不到 pan 上传的文件，
+ * 因此这里走索引服务；失败时由调用方决定是否回退旧接口。
+ */
+export async function searchDiskIndex(
+  keyword: string,
+  options: PanSearchOptions = {},
+): Promise<PanSearchResult> {
+  const indexBase = String(getServerPaths().panIndexServerUri || '').replace(/\/+$/, '')
+  if (!indexBase) throw new Error('缺少 panIndexServerUri')
+
+  const page = Math.max(1, Math.floor(options.page || 1))
+  const limit = Math.max(1, Math.min(200, Math.floor(options.limit || 50)))
+  const payload = {
+    keyword,
+    page,
+    limit,
+    type: options.type || 1,
+    filters: options.dirPath ? { dirPath: options.dirPath } : {},
+  }
+
+  const doFetch = (token: string) =>
+    fetch(indexBase + '/v2/search', {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + token,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify(payload),
+    })
+
+  let resp = await doFetch(authService.getAccessToken())
+  if (resp.status === 401) {
+    const newToken = await authService.refreshToken()
+    if (!newToken) throw new Error('认证已过期，请重新登录')
+    resp = await doFetch(newToken)
+  }
+
+  const text = await resp.text()
+  let json: any = null
+  try {
+    json = text ? JSON.parse(text) : null
+  } catch {
+    /* 非 JSON 响应 */
+  }
+  if (!resp.ok || !json || Number(json.code) !== 200) {
+    const msg =
+      (json && (json.message || json.error)) ||
+      `全盘搜索失败: HTTP ${resp.status} ${text.slice(0, 120)}`
+    throw new Error(msg)
+  }
+
+  const items = Array.isArray(json.data) ? json.data : []
+  return {
+    items: items.filter(
+      (item: any) =>
+        item &&
+        item.deleted !== true &&
+        item.permissions?.readable !== false &&
+        (item.type === 'F' || item.type === 'D') &&
+        !!item.id &&
+        !!item.name,
+    ),
+    total: Number(json.total) || items.length,
+    page,
+    limit,
+  }
+}
+
+export interface PanResourceChain {
+  /** user / team / org / public / group ... */
+  code: string
+  /** 盘名称，如「个人文档」「团队文档」 */
+  name: string
+  /** 从盘根到目标的节点；目标是目录时包含目录自身，是文件时只到父目录 */
+  nodes: Array<{ id: string; name: string }>
+}
+
+/** 资源路径链：用于搜索结果定位、面包屑 */
+export async function resourceChain(
+  resourceId: string,
+  resourceType: 'F' | 'D',
+): Promise<PanResourceChain> {
+  const q = new URLSearchParams({ resourceId, resourceType })
+  const data = await request<PanResourceChain>(
+    'GET',
+    `/v1/resources/chain?${q.toString()}`,
+  )
+  return {
+    code: String(data?.code || ''),
+    name: String(data?.name || ''),
+    nodes: Array.isArray(data?.nodes)
+      ? data.nodes.map((n) => ({
+          id: String(n?.id || ''),
+          name: String(n?.name || ''),
+        }))
+      : [],
+  }
 }
 
 /**

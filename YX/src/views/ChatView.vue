@@ -1,12 +1,5 @@
 <template>
   <div class="chat-layout" :style="layoutStyle">
-    <GlobalSearch
-      v-model:open="globalSearchOpen"
-      @locate="locateSearchMessage"
-      @open-session="openSearchSession"
-      @open-contact="startChat"
-    />
-
     <!-- 左侧导航 -->
     <SideNav
       active="chat"
@@ -29,9 +22,9 @@
         />
         <button
           class="panel-search-global"
-          title="搜索全部聊天记录（⌘K）"
-          aria-label="搜索全部聊天记录"
-          @click="globalSearchOpen = true"
+          title="全局搜索（⌘K）"
+          aria-label="全局搜索"
+          @click="ui.openGlobalSearch()"
         >
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
             <circle cx="11" cy="11" r="6.5" />
@@ -427,7 +420,7 @@
     <!-- 历史消息 -->
     <HistoryModal v-model:open="historyOpen" @preview="openPreview" @locate="locateMessage" @reply="beginReply" />
     <ReplyThread v-if="replyThreadId" :key="im.currentSessionId + replyThreadId" :message-id="replyThreadId" @close="replyThreadId = ''" @reply="beginReply" @locate="locateMessage" @preview="openPreview" />
-    <FavoritesModal v-if="favoritesOpen" :messages="favoriteLocations" @close="favoritesOpen = false" @preview="openPreview" @locate="locateFavorite" />
+    <FavoritesModal v-if="favoritesOpen" :messages="favoriteLocations" :initial-keyword="favoritesInitialKeyword" @close="favoritesOpen = false" @preview="openPreview" @locate="locateFavorite" />
     <ReceiptModal v-if="receiptMessage" :message="receiptMessage" :readers="im.readersOf(receiptMessage.msg_id)" :read-times="im.readTimesOf(receiptMessage.msg_id)" @close="receiptMessage = null" />
     <MentionCenter v-if="mentionsOpen" @close="mentionsOpen = false" @locate="locateMention" @reply="locateMention($event, true)" />
 
@@ -523,8 +516,6 @@ import PaneResizer from '../components/PaneResizer.vue'
 import ChatDrawer from '../components/ChatDrawer.vue'
 import MessageBubble from '../components/MessageBubble.vue'
 import ContactAvatar from '../components/ContactAvatar.vue'
-import GlobalSearch from '../components/GlobalSearch.vue'
-import type { PersistedMessage } from '../services/im/store'
 import ImageGallery from '../components/ImageGallery.vue'
 import { OFFICIAL_FACES } from '../services/im/official-face'
 import { appLog, clearLogs } from '../services/app-log'
@@ -534,6 +525,7 @@ import type { FavoriteMessageLocation } from '../services/im/favorites'
 import { useFavoritesStore } from '../stores/favorites'
 import { useMentionsStore, type MentionNotice } from '../stores/mentions'
 import { usePreferencesStore } from '../stores/preferences'
+import { useUiStore } from '../stores/ui'
 import MentionCenter from '../components/MentionCenter.vue'
 import ReceiptModal from '../components/ReceiptModal.vue'
 import GroupSettingsModal from '../components/GroupSettingsModal.vue'
@@ -549,12 +541,12 @@ const im = useImStore()
 const favorites = useFavoritesStore()
 const mentions = useMentionsStore()
 const prefs = usePreferencesStore()
+const ui = useUiStore()
 const route = useRoute()
 const router = useRouter()
 
 const selecting = ref(false)
 const selectedIds = ref<string[]>([])
-const globalSearchOpen = ref(false)
 const forwardOpen = ref(false)
 const forwardCombine = ref(false)
 const forwardMessages = ref<ImMessage[]>([])
@@ -630,6 +622,8 @@ async function inviteToVideoMeeting(invitees: { id: string; name: string }[]) {
   }
 }
 const favoritesOpen = ref(false)
+/** 全局搜索点「收藏」时带进来的过滤词。 */
+const favoritesInitialKeyword = ref('')
 const replyThreadId = ref('')
 const receiptMessage = ref<ImMessage | null>(null)
 const mentionsOpen = ref(false)
@@ -653,23 +647,6 @@ function protectedMessage(message: ImMessage): boolean {
   return String(message.is_need_read_receipt) === 'true' || String(message.is_delete_after_read) === 'true'
 }
 function forwardable(message: ImMessage): boolean { return canForward(message.msg_type) && !protectedMessage(message) }
-async function locateSearchMessage(message: PersistedMessage) {
-  globalSearchOpen.value = false
-  const session = im.sessions.find(item => item.id === message.sessionId)
-  const name = session?.name || message.to_name || message.from_name || '会话'
-  im.openChat(message.sessionId, name, message.sessionType)
-  await locateMessage(message.msg_id)
-}
-function openSearchSession(session: ChatSession) {
-  globalSearchOpen.value = false
-  im.selectSession(session.id)
-}
-function onGlobalSearchKey(event: KeyboardEvent) {
-  if (event.isComposing || event.keyCode === 229) return
-  if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'k') return
-  event.preventDefault()
-  globalSearchOpen.value = true
-}
 async function locateFavorite(location: { messageId: string; sessionId: string; sessionType: number; sessionName: string }) {
   favoritesOpen.value = false
   im.openChat(location.sessionId, location.sessionName, location.sessionType)
@@ -1172,6 +1149,17 @@ async function trackWindowFocus(): Promise<void> {
   if (!disposed && !focusChanged) im.setChatActive(focused)
 }
 
+/** 全局搜索点「收藏」：打开收藏弹窗并按关键词过滤。 */
+function openFavoritesFromQuery(): void {
+  if (String(route.query.favorites || '') !== '1') return
+  favoritesInitialKeyword.value = String(route.query.favq || '')
+  favoritesOpen.value = true
+  const query = { ...route.query }
+  delete query.favorites
+  delete query.favq
+  void router.replace({ path: '/chat', query })
+}
+
 onMounted(() => {
   if (!auth.isLoggedIn) {
     router.replace('/login')
@@ -1179,7 +1167,7 @@ onMounted(() => {
   }
   mentions.ensureAccount()
   void favorites.sync().catch(() => {})
-  window.addEventListener('keydown', onGlobalSearchKey)
+  openFavoritesFromQuery()
   const sid = String(route.query.session || '')
   if (sid) {
     const nm = String(route.query.name || '')
@@ -1201,9 +1189,13 @@ onMounted(() => {
   }
 })
 
+watch(
+  () => route.query.favorites,
+  () => openFavoritesFromQuery(),
+)
+
 onUnmounted(() => {
   disposed = true
-  window.removeEventListener('keydown', onGlobalSearchKey)
   unlistenFocus?.()
   im.setChatActive(false)
   closeSessionMenu()

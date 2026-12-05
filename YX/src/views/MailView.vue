@@ -51,6 +51,7 @@
           <li
             v-for="item in outbox"
             :key="item.id"
+            :class="{ focused: outboxFocus === item.id }"
             :title="item.error ? `${item.error}（点击重试）` : '点击重试发送'"
             @click="retryOutbox(item)"
           >
@@ -531,6 +532,8 @@ const drafts = ref<MailDraft[]>([])
 /** 离线发件队列（发送失败后手动存入）。 */
 const outbox = ref<OutboxItem[]>([])
 const outboxBusy = ref('')
+/** 全局搜索定位到待发送条目时临时高亮。 */
+const outboxFocus = ref('')
 /** 列表多选：值是 `mailbox:uid`。 */
 const selection = ref<Set<string>>(new Set())
 /** 批量删除 / 清空垃圾箱的二次确认。 */
@@ -1116,7 +1119,7 @@ async function submitSetup() {
 }
 
 /** 已保存账号的静默连接（密码由 Rust 从本地数据库读取）。 */
-async function connectSaved() {
+async function connectSaved(preferredMailbox?: string) {
   if (!account.value) return
   loading.value = true
   try {
@@ -1124,7 +1127,7 @@ async function connectSaved() {
     folders.value = result.folders
     saveFolderCache(result.folders)
     await Promise.all([refreshDrafts(), refreshOutbox()])
-    const saved = savedMailbox()
+    const saved = preferredMailbox || savedMailbox()
     if (saved === LOCAL_ARCHIVE) {
       if (isArchiveView.value) void refresh()
       else await openFolder(LOCAL_ARCHIVE)
@@ -2013,6 +2016,93 @@ watch(selected, (value) => {
   moveTarget.value = ''
 })
 
+interface MailDeepLink {
+  kind: 'mail' | 'archive' | 'draft' | 'outbox'
+  mailbox: string
+  uid: number
+  id: string
+  subject: string
+  from: string
+  fromName: string
+  date: string
+  seen: boolean
+}
+
+/** 全局搜索深链：/mail?kind=&mailbox=&uid= 或 /mail?kind=draft|outbox&id= */
+function readMailDeepLink(): MailDeepLink | null {
+  const rawKind = String(route.query.kind || 'mail')
+  const kind: MailDeepLink['kind'] =
+    rawKind === 'archive' || rawKind === 'draft' || rawKind === 'outbox' ? rawKind : 'mail'
+  const id = String(route.query.id || '')
+  if (kind === 'draft' || kind === 'outbox') {
+    return id
+      ? {
+          kind,
+          mailbox: '',
+          uid: 0,
+          id,
+          subject: String(route.query.subject || ''),
+          from: String(route.query.from || ''),
+          fromName: String(route.query.fromName || ''),
+          date: String(route.query.date || ''),
+          seen: true,
+        }
+      : null
+  }
+  const mailbox = String(route.query.mailbox || (kind === 'archive' ? LOCAL_ARCHIVE : ''))
+  const uid = Number(route.query.uid || 0)
+  if (!mailbox || !Number.isFinite(uid) || uid <= 0) return null
+  return {
+    kind,
+    mailbox,
+    uid,
+    id: '',
+    subject: String(route.query.subject || ''),
+    from: String(route.query.from || ''),
+    fromName: String(route.query.fromName || ''),
+    date: String(route.query.date || ''),
+    seen: String(route.query.seen || '0') === '1',
+  }
+}
+
+async function applyMailDeepLink(link: MailDeepLink): Promise<void> {
+  if (link.kind === 'draft') {
+    await refreshDrafts()
+    const draft = drafts.value.find((item) => item.id === link.id)
+    if (draft) openDraft(draft)
+    else notice.value = '这条草稿已不存在或已被删除'
+  } else if (link.kind === 'outbox') {
+    await refreshOutbox()
+    const item = outbox.value.find((entry) => entry.id === link.id)
+    if (item) outboxFocus.value = item.id
+    else notice.value = '这条待发送邮件已发出或已被移除'
+  } else {
+    if (!account.value) return
+    if (link.mailbox !== mailbox.value) await openFolder(link.mailbox)
+    let summary: MailSummary | null = null
+    if (link.kind !== 'archive') {
+      const page = await mailCachedPage(account.value.email, link.mailbox, 0, 100).catch(() => null)
+      summary = page?.items.find((item) => item.uid === link.uid) ?? null
+    }
+    await openMessage(
+      summary ?? {
+        uid: link.uid,
+        subject: link.subject,
+        from: link.from,
+        fromName: link.fromName,
+        date: link.date || null,
+        flags: [],
+        seen: link.seen,
+        threadId: null,
+        threaded: false,
+        threadIndex: null,
+        mailbox: link.mailbox,
+      },
+    )
+  }
+  if (route.query.uid || route.query.id) void router.replace({ path: '/mail' })
+}
+
 onMounted(async () => {
   // 邮件页自己的 60 秒轮询负责同步，后台角标轮询让位。
   setMailPageActive(true)
@@ -2039,7 +2129,10 @@ onMounted(async () => {
   // 首屏先用上次的文件夹列表 + 本地缓存邮件画出来；IMAP 校验/同步放后台，
   // 不用等握手完成才有界面。
   folders.value = loadFolderCache()
-  const saved = savedMailbox()
+  const link = readMailDeepLink()
+  const preferred =
+    link && (link.kind === 'mail' || link.kind === 'archive') ? link.mailbox : ''
+  const saved = preferred || savedMailbox()
   const initial =
     saved === LOCAL_ARCHIVE
       ? LOCAL_ARCHIVE
@@ -2047,7 +2140,12 @@ onMounted(async () => {
         ? saved
         : pickInbox(folders.value)?.name ?? ''
   if (initial) void openFolder(initial)
-  void connectSaved()
+  if (link) {
+    await connectSaved(preferred || undefined)
+    await applyMailDeepLink(link)
+  } else {
+    void connectSaved()
+  }
   startPolling()
   // 通讯录里的「写邮件」：带邮箱跳过来，直接开写信窗口把收件人填好
   const target = typeof route.query.to === 'string' ? route.query.to.trim() : ''
@@ -2056,6 +2154,16 @@ onMounted(async () => {
     void router.replace({ path: '/mail' })
   }
 })
+
+/** 已停留在邮件页时，再次从全局搜索点结果也生效。 */
+watch(
+  () => [route.query.kind, route.query.mailbox, route.query.uid, route.query.id],
+  async () => {
+    const link = readMailDeepLink()
+    if (!link || !account.value) return
+    await applyMailDeepLink(link)
+  },
+)
 
 onUnmounted(() => {
   flushSignatureSave()
@@ -2147,6 +2255,7 @@ onUnmounted(() => {
   padding: 5px 12px 5px 18px; font-size: 12px; cursor: pointer;
 }
 .draft-list li:hover { background: var(--hover); }
+.draft-list li.focused { background: var(--selected); }
 .draft-subject { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .draft-cloud { flex-shrink: 0; font-size: 11px; color: var(--text-muted); }
 .draft-subject.failed { color: var(--danger); }

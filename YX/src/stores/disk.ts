@@ -16,11 +16,14 @@ import {
   listSharedDir,
   listTeamSpaces,
   modifyShare,
+  panItemToDiskFile,
   previewUrl,
+  resourceChain,
+  searchDiskIndex,
   sharedDownloadUrl,
   sharedPreviewUrl,
   transferShare,
-  type PanDiskItem,
+  type PanResourceChain,
   type PanShareInput,
   type PanShareItem,
   type PanShareLinkInfo,
@@ -58,6 +61,17 @@ export const useDiskStore = defineStore('disk', () => {
   const currentShareId = ref('')
   /** 全盘搜索关键词；非空表示列的是搜索结果而不是目录内容 */
   const searchKeyword = ref('')
+  /** 全盘搜索服务端总数 / 当前页 / 加载更多状态 */
+  const searchTotal = ref(0)
+  const searchPage = ref(0)
+  const searchLoadingMore = ref(false)
+  /** 1 = 文件名，2 = 全文 */
+  const searchType = ref<1 | 2>(1)
+  /** all = 整个云盘，current = 当前文件夹 */
+  const searchScope = ref<'all' | 'current'>('all')
+  const searchHasMore = computed(
+    () => !!searchKeyword.value && files.value.length < searchTotal.value,
+  )
 
   const currentPath = computed(
     () => trail.value.slice(1).map((x) => x.name).join(' / ') || '/',
@@ -67,24 +81,6 @@ export const useDiskStore = defineStore('disk', () => {
   const currentDirId = computed(() =>
     trail.value.length ? trail.value[trail.value.length - 1]!.id : '',
   )
-
-  function toDiskFile(it: PanDiskItem): DiskFile {
-    const name = String(it.name || '')
-    const ext =
-      it.type === 'F' && name.includes('.')
-        ? name.split('.').pop()!.toLowerCase()
-        : undefined
-    return {
-      id: String(it.id ?? ''),
-      name,
-      path: '',
-      type: it.type === 'D' ? 'D' : 'F',
-      ext,
-      size: typeof it.size === 'number' ? it.size : undefined,
-      updateTime: it.updatedAt || undefined,
-      permissions: it.permissions,
-    }
-  }
 
   function sortFiles(list: DiskFile[]): DiskFile[] {
     return [...list].sort((a, b) =>
@@ -138,6 +134,16 @@ export const useDiskStore = defineStore('disk', () => {
     }
   }
 
+  /** 清空搜索态，并让在途搜索结果作废（避免慢请求覆盖新目录/新搜索） */
+  let searchSeq = 0
+  function clearSearch() {
+    searchSeq++
+    searchKeyword.value = ''
+    searchTotal.value = 0
+    searchPage.value = 0
+    searchLoadingMore.value = false
+  }
+
   /** 切换盘 */
   async function openDrive(drive: DiskDrive) {
     currentDrive.value = drive
@@ -145,7 +151,7 @@ export const useDiskStore = defineStore('disk', () => {
     shares.value = []
     myShares.value = []
     currentShareId.value = ''
-    searchKeyword.value = ''
+    clearSearch()
     error.value = ''
     if (drive.kind === 'shared') {
       trail.value = [{ id: '', name: drive.name }]
@@ -179,12 +185,12 @@ export const useDiskStore = defineStore('disk', () => {
   async function loadSub(path: string) {
     loading.value = true
     error.value = ''
-    searchKeyword.value = ''
+    clearSearch()
     try {
       if (path === '/Org') {
-        subEntries.value = (await listDepartmentSpaces()).map(toDiskFile)
+        subEntries.value = (await listDepartmentSpaces()).map(panItemToDiskFile)
       } else {
-        subEntries.value = (await listTeamSpaces()).map(toDiskFile)
+        subEntries.value = (await listTeamSpaces()).map(panItemToDiskFile)
       }
       files.value = []
     } catch (e: any) {
@@ -199,9 +205,9 @@ export const useDiskStore = defineStore('disk', () => {
   async function list(dirId: string) {
     loading.value = true
     error.value = ''
-    searchKeyword.value = ''
+    clearSearch()
     try {
-      const items = (await listDir(dirId)).map(toDiskFile)
+      const items = (await listDir(dirId)).map(panItemToDiskFile)
       // 列表与写操作统一使用文档服务，旧 openapi 会返回已删除的历史条目。
       files.value = sortFiles(items)
       subEntries.value = []
@@ -218,7 +224,7 @@ export const useDiskStore = defineStore('disk', () => {
     loading.value = true
     error.value = ''
     currentShareId.value = ''
-    searchKeyword.value = ''
+    clearSearch()
     try {
       shares.value = await listReceivedShares()
       myShares.value = []
@@ -237,7 +243,7 @@ export const useDiskStore = defineStore('disk', () => {
     loading.value = true
     error.value = ''
     currentShareId.value = ''
-    searchKeyword.value = ''
+    clearSearch()
     try {
       myShares.value = await listMyShares()
       shares.value = []
@@ -255,9 +261,9 @@ export const useDiskStore = defineStore('disk', () => {
   async function listShared(dirId: string) {
     loading.value = true
     error.value = ''
-    searchKeyword.value = ''
+    clearSearch()
     try {
-      const items = (await listSharedDir(dirId, currentShareId.value)).map(toDiskFile)
+      const items = (await listSharedDir(dirId, currentShareId.value)).map(panItemToDiskFile)
       files.value = sortFiles(items)
       shares.value = []
       subEntries.value = []
@@ -350,25 +356,239 @@ export const useDiskStore = defineStore('disk', () => {
   }
 
   async function search(keyword: string) {
+    const seq = ++searchSeq
+    searchLoadingMore.value = false
     loading.value = true
     error.value = ''
     searchKeyword.value = keyword
+    searchPage.value = 1
+    searchTotal.value = 0
+    const dirPath =
+      searchScope.value === 'current' && currentDirId.value
+        ? currentDirId.value
+        : undefined
     try {
-      files.value = sortFiles(await diskClient.search(keyword))
+      const result = await searchDiskIndex(keyword, {
+        page: 1,
+        limit: 50,
+        type: searchType.value,
+        dirPath,
+      })
+      if (seq !== searchSeq) return
+      files.value = result.items.map(panItemToDiskFile)
+      searchTotal.value = result.total
       subEntries.value = []
       shares.value = []
     } catch (e: any) {
-      error.value = e.message
-      files.value = []
+      if (seq !== searchSeq) return
+      // pan-index 不可用时退回旧 openapi 搜索：至少还能搜旧文档。
+      try {
+        const fallbackFiles = sortFiles(await diskClient.search(keyword))
+        if (seq !== searchSeq) return
+        files.value = fallbackFiles
+        searchTotal.value = files.value.length
+        subEntries.value = []
+        shares.value = []
+      } catch (fallbackError: any) {
+        if (seq !== searchSeq) return
+        error.value = fallbackError?.message || e?.message || String(e)
+        files.value = []
+        searchTotal.value = 0
+      }
     } finally {
-      loading.value = false
+      if (seq === searchSeq) loading.value = false
     }
   }
 
-  /** 退出全盘搜索，回到当前目录 */
+  /** 全盘搜索：加载下一页并追加（保持服务端相关度顺序，不重排） */
+  async function loadMoreSearch() {
+    if (!searchKeyword.value || searchLoadingMore.value || !searchHasMore.value) return
+    const seq = searchSeq
+    searchLoadingMore.value = true
+    error.value = ''
+    try {
+      const page = searchPage.value + 1
+      const result = await searchDiskIndex(searchKeyword.value, {
+        page,
+        limit: 50,
+        type: searchType.value,
+        dirPath:
+          searchScope.value === 'current' && currentDirId.value
+            ? currentDirId.value
+            : undefined,
+      })
+      if (seq !== searchSeq) return
+      const seen = new Set(files.value.map((f) => f.id))
+      const more = result.items
+        .map(panItemToDiskFile)
+        .filter((f) => f.id && !seen.has(f.id))
+      if (!more.length) {
+        // 服务端没有新条目：收敛总数，避免“加载更多”一直可点。
+        searchTotal.value = files.value.length
+        return
+      }
+      files.value = [...files.value, ...more]
+      searchPage.value = page
+      searchTotal.value = result.total
+    } catch (e: any) {
+      if (seq !== searchSeq) return
+      error.value = e?.message || String(e)
+    } finally {
+      if (seq === searchSeq) searchLoadingMore.value = false
+    }
+  }
+
+  /** 退出搜索，回到当前目录 */
   async function exitSearch() {
-    searchKeyword.value = ''
+    clearSearch()
     await refresh()
+  }
+
+  /** 把 resources/chain 的 code 映射成盘入口 */
+  function driveFromChain(chain: PanResourceChain): DiskDrive {
+    const code = String(chain.code || '').toLowerCase()
+    const name = chain.name || '云盘'
+    if (code === 'user') {
+      return { id: '/Private', name: name || '个人盘', kind: 'private' }
+    }
+    if (code === 'org') {
+      return { id: '/Org', name: name || '公司盘', kind: 'org' }
+    }
+    if (code === 'public') {
+      const classId = chain.nodes[0]?.id || ''
+      return {
+        id: classId ? '/Public/' + classId : '/Public',
+        name: name || '公开文档',
+        kind: 'public',
+        classId: classId || undefined,
+      }
+    }
+    if (code === 'team') {
+      return { id: '/Team', name: name || '团队盘', kind: 'team' }
+    }
+    return { id: '/Search', name: name || '云盘', kind: 'private' }
+  }
+
+  /** 用 chain 生成面包屑；chain 的 nodes 只到目标的父级，不含目标自身 */
+  function trailFromChain(
+    chain: PanResourceChain,
+    drive: DiskDrive,
+    extra?: { id: string; name: string },
+  ): Array<{ id: string; name: string }> {
+    const code = String(chain.code || '').toLowerCase()
+    const nodes = (chain.nodes || []).map((n) => ({
+      id: String(n.id || ''),
+      name: String(n.name || ''),
+    }))
+    let trail: Array<{ id: string; name: string }>
+    if (code === 'user') {
+      trail = [
+        { id: authService.getCurrentUserId(), name: chain.name || drive.name },
+        ...nodes.slice(1),
+      ]
+    } else if (code === 'team' || code === 'org') {
+      // 团队/部门盘的根节点是入口列表，trail[0].id 留空由 jumpTo 处理。
+      trail = [{ id: '', name: chain.name || drive.name }, ...nodes]
+    } else if (code === 'public') {
+      // 公开文档：nodes[0] 是分类（如「公共文档库」），要保留在面包屑里。
+      const classNode = nodes[0]
+      trail = [
+        { id: classNode?.id || drive.id, name: chain.name || drive.name },
+        ...(classNode ? [classNode] : []),
+        ...nodes.slice(1),
+      ]
+    } else {
+      // 群文档 / 未知类型：第一个节点就是可列出的根目录。
+      trail = [
+        { id: nodes[0]?.id || drive.id, name: chain.name || drive.name },
+        ...nodes.slice(1),
+      ]
+    }
+    if (extra?.id) {
+      const last = trail[trail.length - 1]
+      if (
+        last &&
+        last.name === extra.name &&
+        (last.id === extra.id || isSyntheticRootId(last.id))
+      ) {
+        // 团队/公开/个人根目录的 chain 会返回合成 id，用真实 id 覆盖，避免重复节点。
+        trail[trail.length - 1] = { id: extra.id, name: extra.name }
+      } else {
+        trail.push({ id: extra.id, name: extra.name })
+      }
+    }
+    return trail
+  }
+
+  /** chain 的根节点可能是合成 id（PRIVATE0-… / TEAM0000-…），不能直接列目录 */
+  function isSyntheticRootId(id: string): boolean {
+    return /^(PRIVATE0|TEAM0000|ORG0000|PUBLIC0|GROUP0)/i.test(id)
+  }
+
+  /**
+   * 搜索结果定位：
+   * - open：打开目录本身（仅目录）
+   * - reveal：打开所在文件夹
+   *
+   * `resources/chain` 返回的是目标的祖先（目录也不包含自身），
+   * 所以“打开目录”时要把目录自己追加到面包屑末尾。
+   */
+  async function openSearchHit(file: DiskFile, mode: 'open' | 'reveal' = 'open') {
+    error.value = ''
+    // 定位期间作废在途搜索，避免结果回来把目标目录覆盖掉。
+    searchSeq++
+    searchLoadingMore.value = false
+    loading.value = true
+    try {
+      const chain = await resourceChain(file.id, file.type)
+      const nodes = chain.nodes || []
+      const parent = nodes[nodes.length - 1]
+      // 团队/部门/公开根目录的父级就是合成根节点，reveal 时直接打开自身。
+      const rootDirSelf =
+        file.type === 'D' &&
+        !!parent &&
+        parent.name === file.name &&
+        (parent.id === file.id || isSyntheticRootId(parent.id))
+      const openSelf =
+        (mode === 'open' && file.type === 'D') || rootDirSelf
+      const target = openSelf
+        ? { id: file.id, name: file.name }
+        : file.parentId
+          ? { id: file.parentId, name: parent?.name || '' }
+          : parent?.id
+            ? { id: parent.id, name: parent.name }
+            : null
+      if (!target?.id) throw new Error('缺少父目录，无法定位')
+
+      const drive = driveFromChain(chain)
+      currentDrive.value = drive
+      currentShareId.value = ''
+      const nextTrail = trailFromChain(
+        chain,
+        drive,
+        openSelf ? { id: file.id, name: file.name } : undefined,
+      )
+      // reveal 时 chain 的最后一个节点就是父目录；用 parentId 覆盖掉可能的合成根 id。
+      if (!openSelf && file.parentId && nextTrail.length) {
+        nextTrail[nextTrail.length - 1] = {
+          ...nextTrail[nextTrail.length - 1]!,
+          id: file.parentId,
+        }
+      }
+      trail.value = nextTrail
+      await list(target.id)
+    } catch (e: any) {
+      // 少数根目录（如公开文档分类）的 chain 会 400；直接按目录打开。
+      if (file.type === 'D' && file.id) {
+        currentShareId.value = ''
+        trail.value = [{ id: file.id, name: file.name }]
+        await list(file.id)
+        return
+      }
+      error.value = '定位失败：' + (e?.message || String(e))
+    } finally {
+      loading.value = false
+    }
   }
 
   /** 打开在线编辑（WPS），失败时退回预览 */
@@ -493,6 +713,12 @@ export const useDiskStore = defineStore('disk', () => {
     currentDirId,
     currentShareId,
     searchKeyword,
+    searchTotal,
+    searchPage,
+    searchLoadingMore,
+    searchHasMore,
+    searchType,
+    searchScope,
     files,
     shares,
     myShares,
@@ -515,7 +741,9 @@ export const useDiskStore = defineStore('disk', () => {
     mkdir,
     remove,
     search,
+    loadMoreSearch,
     exitSearch,
+    openSearchHit,
     onlineEdit,
     download,
     downloadShare,
