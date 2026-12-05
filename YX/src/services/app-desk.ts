@@ -5,7 +5,9 @@
  *   GET {appApiUri}/v2/desk/list            → 桌面列表（含 layout）
  *   GET {appApiUri}/v2/desk/{deskId}/details → 桌面上的文件夹与应用
  * 应用条目的 `href` 往往为空，真实地址在 `deployTemplateDescription` 里，
- * 需要按 `getFormatHref` 解析；「全部应用」抽屉用 `escategory` 系列接口。
+ * 需要按 `getFormatHref` 解析；「全部应用」抽屉走移动/网页端的授权列表
+ * `GET {appApiUri}/v2/es/authorized?terminalType=1`（过滤 `isHidden`），
+ * 分类走 `GET {appApiUri}/v2/escategory/with/escount?terminalType=1`。
  *
  * 打开方式只保留两种：内嵌窗口（默认）与系统浏览器。内嵌窗口先用
  * `oauth2/authorize?response_type=create_session` 取应用会话 Cookie，交给 Rust
@@ -21,6 +23,7 @@ import { openUrl } from '@tauri-apps/plugin-opener'
 import { authService } from './auth'
 import { getServerPaths } from './config'
 import { httpJson } from './http'
+import { actionUrl, instructionParams } from './im/card-actions'
 
 /** 桌面 / 分类里的应用条目（字段与官方接口一致，只列用到的）。 */
 export interface DeskApp {
@@ -35,6 +38,9 @@ export interface DeskApp {
   renderType: number
   winStatus: number
   deployTemplateDescription: string
+  /** 「全部应用」授权列表里的分类 id / 名称（escategory 条目没有）。 */
+  categoryId?: string
+  categoryName?: string
 }
 
 export interface DeskFolder {
@@ -54,6 +60,8 @@ export interface Desk {
 export interface AppCategory {
   id: string
   name: string
+  /** `/v2/escategory/with/escount` 返回的分类应用数。 */
+  count?: number
 }
 
 /** 'embedded' = 新窗口内嵌打开（默认）；'browser' = 系统浏览器。 */
@@ -141,39 +149,102 @@ export async function loadDeskDetails(deskId: string): Promise<DeskFolder[]> {
     }))
 }
 
-/** 每个桌面的“全部应用”分类。 */
-export async function loadCategories(): Promise<AppCategory[]> {
-  const base = appBase()
-  if (!base) return []
-  const data = dataOf<any[]>(await httpJson<any>(base + '/escategory/get'))
-  return (Array.isArray(data) ? data : [])
-    .filter((item) => item && item.id && item.name)
-    .map((item) => ({ id: String(item.id), name: String(item.name) }))
+/** `/v2/es/authorized` 的 `params` 可能是对象，也可能被序列化成字符串。 */
+function authorizedParams(raw: any): Record<string, any> {
+  const value = raw?.params
+  if (value && typeof value === 'object') return value
+  if (typeof value === 'string') {
+    try {
+      const parsed = JSON.parse(value)
+      return parsed && typeof parsed === 'object' ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
+  return {}
 }
 
-/** 分类下的应用；`deskId` 用于服务端判断哪些已添加。 */
-export async function loadCategoryApps(
-  categoryId: string,
-  deskId?: string,
+/**
+ * 授权应用的真实地址。
+ *
+ * `escategory` 条目把地址放在 `deployTemplateDescription`，而 `/v2/es/authorized`
+ * 放在 `params.urlParams`（PC）或 `params.otherParams` / `actionParams`（移动端指令）。
+ * 这里先按原版指令解析出 URL，再交给 `formatAppHref` 做占位符替换。
+ */
+function authorizedHref(raw: any): string {
+  const params = authorizedParams(raw)
+  const candidate =
+    (typeof params.urlParams === 'string' && params.urlParams) ||
+    (typeof params.otherParams === 'string' && params.otherParams) ||
+    (typeof raw?.actionParams === 'string' && raw.actionParams) ||
+    ''
+  if (!candidate) return ''
+  const text = /[\r\n]/.test(candidate) ? candidate : candidate.replace(/\\n/g, '\n')
+  const map = instructionParams(text)
+  const url =
+    map.pcHomeUrl ||
+    map.url ||
+    (/^https?:\/\//i.test(text.trim()) ? text.trim() : '')
+  if (!url) return ''
+  try {
+    return actionUrl(url, getServerPaths())
+  } catch {
+    return url
+  }
+}
+
+function normalizeAuthorizedApp(raw: any): DeskApp {
+  const href = authorizedHref(raw)
+  return {
+    id: String(raw?.id || raw?.appId || ''),
+    name: String(raw?.name || ''),
+    icon: String(raw?.icon || '').split('||')[0],
+    href,
+    code: String(raw?.code || href),
+    openMode: Number(raw?.openMode) || 0,
+    authType: Number(raw?.authType) || 0,
+    renderType: Number(raw?.renderType) || 1,
+    winStatus: Number(raw?.winStatus) || 0,
+    deployTemplateDescription: '',
+    categoryId: String(raw?.category || ''),
+    categoryName: String(raw?.categoryName || ''),
+  }
+}
+
+/**
+ * 原版「全部应用」的授权列表（`/v2/es/authorized?terminalType=1`）。
+ *
+ * 与 `escategory` 的桌面应用集不同，这里包含移动/网页端应用（如越秀资本OA），
+ * 并带 `isHidden` 标记；原版只展示未隐藏的条目。
+ */
+export async function loadAuthorizedApps(
+  terminalType: 1 | 4 = 1,
 ): Promise<DeskApp[]> {
   const base = appBase()
-  if (!base || !categoryId) return []
-  const url =
-    base +
-    '/escategory/' +
-    encodeURIComponent(categoryId) +
-    '/appItem' +
-    (deskId ? '?deskId=' + encodeURIComponent(deskId) : '')
-  return normalizeApps(dataOf<any[]>(await httpJson<any>(url)))
+  if (!base) return []
+  const data = dataOf<any[]>(
+    await httpJson<any>(base + '/v2/es/authorized?terminalType=' + terminalType),
+  )
+  return (Array.isArray(data) ? data : [])
+    .filter((item) => item && item.isHidden !== true)
+    .map(normalizeAuthorizedApp)
+    .filter((app) => app.id && app.name)
 }
 
-/** 全量搜索：路径段就是关键字（与官方一致）。 */
-export async function searchApps(keyword: string): Promise<DeskApp[]> {
+/** 原版「全部应用」左侧分类（`/v2/escategory/with/escount?terminalType=1`）。 */
+export async function loadAuthorizedCategories(): Promise<AppCategory[]> {
   const base = appBase()
-  const text = keyword.trim()
-  if (!base || !text) return []
-  const url = base + '/escategory/' + encodeURIComponent(text) + '/search'
-  return normalizeApps(dataOf<any[]>(await httpJson<any>(url)))
+  if (!base) return []
+  const data = dataOf<any[]>(
+    await httpJson<any>(base + '/v2/escategory/with/escount?terminalType=1'),
+  )
+  return (Array.isArray(data) ? data : [])
+    .filter((item) => item && item.id && item.name)
+    .map((item) => ({
+      id: String(item.id),
+      name: String(item.name),
+      count: Number(item.serviceCount) || 0,
+    }))
 }
 
 async function mutateDeskApp(body: Record<string, unknown>): Promise<void> {

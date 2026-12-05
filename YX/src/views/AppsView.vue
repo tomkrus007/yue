@@ -108,14 +108,13 @@
         <header class="all-head">
           <div>
             <h3>全部应用</h3>
-            <p class="sub">点击应用可添加到桌面，再次点击可移除。</p>
+            <p class="sub">点击应用可直接打开；带 + 的应用可添加到桌面，点「已添加」可移除。</p>
           </div>
           <input
             v-model="allKeyword"
             class="all-search"
             type="search"
             placeholder="搜索应用"
-            @input="onAllKeyword"
           />
           <button class="secondary small" @click="showAll = false" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
         </header>
@@ -126,7 +125,7 @@
               :key="c.id"
               :class="['all-cat', { active: c.id === activeCategory }]"
               @click="pickCategory(c.id)"
-            >{{ c.name }}</button>
+            >{{ c.name }}<span v-if="c.count" class="cat-count">{{ c.count }}</span></button>
           </nav>
           <div class="all-list">
             <div v-if="allLoading" class="hint">加载中…</div>
@@ -135,16 +134,27 @@
               <div
                 v-for="a in allApps"
                 :key="a.id"
-                :class="['app-tile', { added: addedIds.has(a.id), busy: adding === a.id }]"
-                :title="addedIds.has(a.id) ? '点击从桌面移除' : '点击添加到桌面'"
-                @click="toggleApp(a)"
+                :class="['app-tile', { added: appIsAdded(a), busy: appBusy(a) }]"
+                title="点击打开应用"
+                @click="openAllApp(a)"
               >
                 <div class="app-ico">
                   <img v-if="icons[a.icon]" :src="icons[a.icon]" alt="" />
                   <span v-else>{{ a.name.slice(0, 1) }}</span>
                 </div>
                 <div class="app-name">{{ a.name }}</div>
-                <span v-if="addedIds.has(a.id)" class="app-badge">已添加</span>
+                <span
+                  v-if="appIsAdded(a)"
+                  class="app-badge"
+                  title="点击从桌面移除"
+                  @click.stop="toggleDeskApp(a)"
+                >已添加</span>
+                <button
+                  v-else-if="pcAppOf(a)"
+                  class="app-add"
+                  title="添加到桌面"
+                  @click.stop="toggleDeskApp(a)"
+                >+</button>
               </div>
             </div>
           </div>
@@ -161,13 +171,12 @@ import SideNav from '../components/SideNav.vue'
 import {
   addDeskApp,
   DEFAULT_FOLDER,
-  loadCategories,
-  loadCategoryApps,
+  loadAuthorizedApps,
+  loadAuthorizedCategories,
   loadDeskDetails,
   loadDesks,
   openDeskApp,
   removeDeskApp,
-  searchApps,
   type AppCategory,
   type Desk,
   type DeskApp,
@@ -196,11 +205,13 @@ const icons = reactive<Record<string, string>>({})
 const showAll = ref(false)
 const categories = ref<AppCategory[]>([])
 const activeCategory = ref('')
-const allApps = ref<DeskApp[]>([])
+/** 原版「全部应用」的授权应用（terminalType=1，已过滤 isHidden）。 */
+const authorizedApps = ref<DeskApp[]>([])
+/** 同一应用的 PC 版本（terminalType=4），用于添加到桌面和桌面端打开。 */
+const pcApps = ref<DeskApp[]>([])
 const allLoading = ref(false)
 const allKeyword = ref('')
 const adding = ref('')
-let searchTimer: ReturnType<typeof setTimeout> | null = null
 
 function errorText(value: unknown): string {
   return value instanceof Error ? value.message : String(value)
@@ -216,6 +227,39 @@ function warn(text: string) {
 
 const deskApps = computed(() => folders.value.flatMap((f) => f.apps))
 const addedIds = computed(() => new Set(deskApps.value.map((a) => a.id)))
+
+/** PC 版本按名称索引：同一应用在移动端和桌面端的 id 不同，只能靠名称对应。 */
+const pcByName = computed(() => {
+  const map = new Map<string, DeskApp>()
+  for (const app of pcApps.value) map.set(app.name.trim(), app)
+  return map
+})
+
+function pcAppOf(app: DeskApp): DeskApp | undefined {
+  return pcByName.value.get(app.name.trim())
+}
+
+function appIsAdded(app: DeskApp): boolean {
+  const pc = pcAppOf(app)
+  return !!pc && addedIds.value.has(pc.id)
+}
+
+function appBusy(app: DeskApp): boolean {
+  const pc = pcAppOf(app)
+  return !!pc && adding.value === pc.id
+}
+
+/** 未搜索时只显示当前分类；搜索时跨分类匹配（与原版「全部应用」一致）。 */
+const allApps = computed(() => {
+  const q = allKeyword.value.trim().toLowerCase()
+  const list = q
+    ? authorizedApps.value
+    : authorizedApps.value.filter((a) => a.categoryId === activeCategory.value)
+  if (!q) return list
+  return list.filter(
+    (a) => a.name.toLowerCase().includes(q) || a.code.toLowerCase().includes(q),
+  )
+})
 
 function matches(name: string, code = ''): boolean {
   const q = keyword.value.trim().toLowerCase()
@@ -364,29 +408,17 @@ async function removeFromDesk(app: DeskApp, folderId: string) {
   }
 }
 
-async function openAllApps() {
-  showAll.value = true
-  if (!categories.value.length) {
-    try {
-      categories.value = await loadCategories()
-    } catch (e) {
-      warn('读取应用分类失败：' + errorText(e))
-      return
-    }
-  }
-  if (!allApps.value.length) {
-    const first = categories.value[0]?.id
-    if (first) await pickCategory(first)
-  }
-}
-
-async function pickCategory(categoryId: string) {
-  if (!categoryId) return
-  activeCategory.value = categoryId
-  allKeyword.value = ''
+async function loadAllApps() {
+  if (authorizedApps.value.length) return
   allLoading.value = true
   try {
-    allApps.value = await loadCategoryApps(categoryId, activeDeskId.value)
+    const [all, pc] = await Promise.all([
+      loadAuthorizedApps(1),
+      loadAuthorizedApps(4).catch(() => [] as DeskApp[]),
+    ])
+    authorizedApps.value = all
+    pcApps.value = pc
+    void loadIcons([...all, ...pc].map((a) => a.icon))
   } catch (e) {
     warn('读取应用失败：' + errorText(e))
   } finally {
@@ -394,38 +426,55 @@ async function pickCategory(categoryId: string) {
   }
 }
 
-function onAllKeyword() {
-  if (searchTimer) clearTimeout(searchTimer)
-  const q = allKeyword.value.trim()
-  if (!q) {
-    const id = activeCategory.value || categories.value[0]?.id
-    if (id) void pickCategory(id)
-    return
-  }
-  searchTimer = setTimeout(async () => {
-    allLoading.value = true
+async function openAllApps() {
+  showAll.value = true
+  if (!categories.value.length) {
     try {
-      allApps.value = await searchApps(q)
+      categories.value = await loadAuthorizedCategories()
     } catch (e) {
-      warn('搜索失败：' + errorText(e))
-    } finally {
-      allLoading.value = false
+      warn('读取应用分类失败：' + errorText(e))
+      return
     }
-  }, 300)
+  }
+  await loadAllApps()
+  if (!activeCategory.value && categories.value[0]) {
+    activeCategory.value = categories.value[0].id
+  }
 }
 
-async function toggleApp(app: DeskApp) {
-  if (!activeDeskId.value || adding.value) return
+function pickCategory(categoryId: string) {
+  if (!categoryId) return
+  activeCategory.value = categoryId
+  allKeyword.value = ''
+}
+
+async function openAllApp(app: DeskApp) {
+  const pc = pcAppOf(app)
+  if (!pc && !app.href) {
+    warn('该应用仅支持移动端打开')
+    return
+  }
+  try {
+    // 有 PC 版本时优先打开 PC 地址；移动端专属应用（如越秀资本OA）只能用授权列表里的地址。
+    await openDeskApp(pc || app, prefs.appOpenInBrowser ? 'browser' : 'embedded')
+  } catch (e) {
+    warn(errorText(e))
+  }
+}
+
+async function toggleDeskApp(app: DeskApp) {
+  const pc = pcAppOf(app)
+  if (!pc || !activeDeskId.value || adding.value) return
   const deskId = activeDeskId.value
-  const added = addedIds.value.has(app.id)
-  const owner = folders.value.find((f) => f.apps.some((item) => item.id === app.id))
-  adding.value = app.id
+  const added = addedIds.value.has(pc.id)
+  const owner = folders.value.find((f) => f.apps.some((item) => item.id === pc.id))
+  adding.value = pc.id
   try {
     if (added) {
-      await removeDeskApp(deskId, app.id, owner?.id)
+      await removeDeskApp(deskId, pc.id, owner?.id)
     } else {
       // 不指定 folderId：服务端会放进桌面自带的默认文件夹，多文件夹桌面里也不会猜错
-      await addDeskApp(deskId, app.id)
+      await addDeskApp(deskId, pc.id)
     }
     if (deskId !== activeDeskId.value) return
     await loadDesk(deskId)
@@ -448,7 +497,6 @@ onMounted(() => {
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
-  if (searchTimer) clearTimeout(searchTimer)
 })
 </script>
 
@@ -561,7 +609,25 @@ onUnmounted(() => {
   border-radius: 999px;
   background: var(--primary-soft);
   color: var(--primary-soft-text);
+  cursor: pointer;
 }
+.app-add {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 15px;
+  line-height: 1;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.app-tile:hover .app-add { opacity: 1; }
+.app-add:hover { background: var(--primary-soft); color: var(--primary-soft-text); }
 .hint { text-align: center; color: var(--text-muted); padding: 28px; font-size: 13px; }
 .hint.err { color: var(--danger); }
 
@@ -613,5 +679,7 @@ onUnmounted(() => {
 }
 .all-cat:hover { background: var(--hover); }
 .all-cat.active { background: var(--primary-soft); color: var(--primary-soft-text); }
+.cat-count { margin-left: 4px; font-size: 11px; color: var(--text-muted); }
+.all-cat.active .cat-count { color: inherit; opacity: 0.7; }
 .all-list { overflow-y: auto; padding: 16px 20px 24px; }
 </style>
