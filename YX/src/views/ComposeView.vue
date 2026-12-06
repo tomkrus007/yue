@@ -728,10 +728,12 @@ onUnmounted(() => {
 .editor-toolbar .divider { width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
 .link-row { display: flex; gap: 6px; padding: 6px; border-bottom: 1px solid var(--border); }
 .link-row input { flex: 1; padding: 4px 7px; font-size: 12px; background: var(--bg); color: var(--text); }
+/* 正文按收件端「白底黑字」渲染（签名/引用里常带写死的深色），深色主题下也保持白底。 */
 .editor {
   flex: 1; min-height: 200px; padding: 9px 10px; overflow-y: auto; outline: none;
-  font-size: 13px; line-height: 1.6; color: var(--text); word-break: break-word;
+  font-size: 13px; line-height: 1.6; color: var(--mail-ink); background: var(--mail-paper); word-break: break-word;
 }
+.editor::-webkit-scrollbar-thumb { background: var(--mail-scrollbar); }
 .editor:empty::before { content: '输入正文…'; color: var(--text-muted); }
 .editor :deep(blockquote) {
   margin: 6px 0; padding-left: 10px; border-left: 3px solid var(--border); color: var(--text-muted);

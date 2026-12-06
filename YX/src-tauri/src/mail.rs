@@ -1012,14 +1012,14 @@ pub struct RuleReplayResult {
     pub failed: u32,
 }
 
-/// 对当前收件箱补跑一条规则，沿用原有规则优先级和邮件同步游标。
+/// 手动补跑指定规则，或自动补跑最近七天的未读邮件。
 #[tauri::command]
 pub async fn mail_rule_replay(
     credentials: State<'_, Db>,
     db: State<'_, MailDb>,
     pool: State<'_, ImapPool>,
     account: MailAccount,
-    rule_id: String,
+    rule_id: Option<String>,
 ) -> Result<RuleReplayResult, String> {
     const INBOX: &str = "INBOX";
     let db = db.inner().clone();
@@ -1028,9 +1028,18 @@ pub async fn mail_rule_replay(
     spawn_blocking(move || {
         let _sync = db.lock_sync()?;
         let rules = db.rules(&account.email)?;
-        if !rules.iter().any(|rule| rule.id == rule_id && rule.enabled) {
-            return Err("这条规则已停用或删除".into());
-        }
+        let search = if let Some(id) = rule_id.as_deref() {
+            if !rules.iter().any(|rule| rule.id == id && rule.enabled) {
+                return Err("这条规则已停用或删除".into());
+            }
+            "ALL".to_string()
+        } else {
+            if !rules.iter().any(|rule| rule.enabled) {
+                return Ok(RuleReplayResult::default());
+            }
+            let since = chrono::Local::now().date_naive() - chrono::Days::new(6);
+            format!("UNSEEN SINCE {}", since.format("%d-%b-%Y"))
+        };
         let mut session = pool.session(&account, &password)?;
         let selected = session
             .select(INBOX)
@@ -1040,7 +1049,7 @@ pub async fn mail_rule_replay(
             .sync_state(&account.email, INBOX)?
             .is_some_and(|(cached, _)| cached == uidvalidity);
         let mut uids: Vec<u32> = session
-            .uid_search("ALL")
+            .uid_search(search)
             .map_err(|e| format!("查询收件箱失败：{e}"))?
             .into_iter()
             .collect();
@@ -1057,8 +1066,19 @@ pub async fn mail_rule_replay(
                     result.failed += 1;
                     continue;
                 };
+                let seen = message.flags().contains(&imap::types::Flag::Seen);
+                if rule_id.is_none() && seen {
+                    continue;
+                }
                 let headers = rule_headers(raw);
-                match apply_rule(&mut session, &rules, &headers, uid, &mut targets, Some(&rule_id)) {
+                match apply_rule(
+                    &mut session,
+                    &rules,
+                    &headers,
+                    uid,
+                    &mut targets,
+                    rule_id.as_deref(),
+                ) {
                     Ok(RuleOutcome::Removed) => {
                         if cache_valid {
                             db.remove_messages(&account.email, INBOX, &[uid])?;
@@ -1069,7 +1089,7 @@ pub async fn mail_rule_replay(
                         if cache_valid {
                             db.mark_seen(&account.email, INBOX, uid, true)?;
                         }
-                        if !message.flags().contains(&imap::types::Flag::Seen) {
+                        if !seen {
                             result.filed += 1;
                         }
                     }

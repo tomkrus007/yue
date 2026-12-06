@@ -62,6 +62,14 @@
 
   /* 顶部标题带高度：与 macOS 红绿灯位置对齐 */
   --titlebar-height: 48px;
+
+  /*
+   * 邮件正文固定「白底黑字」：读信 iframe 与写信/签名编辑区都按收件端的渲染来，
+   * 不跟随深色主题（签名/引用里常带写死的深色文字）。深色主题下也不要覆盖这三个值。
+   */
+  --mail-paper: #ffffff;
+  --mail-ink: #171717;
+  --mail-scrollbar: rgba(0, 0, 0, 0.18);
 }
 
 @media (prefers-color-scheme: dark) {

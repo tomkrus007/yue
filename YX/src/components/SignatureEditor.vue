@@ -477,6 +477,11 @@ onMounted(() => {
 .sig-small:hover {
   background: var(--hover);
 }
+/*
+ * 邮件正文固定按收件端「白底黑字」渲染（读信页的 iframe 也是白底），编辑区跟随：
+ * 签名里粘贴进来的文字常带写死的 `color: rgb(23,23,23)`，深色主题下会和
+ * 深色背景糊成一片；白底才能保证所见即所得。
+ */
 .sig-body {
   min-height: 140px;
   max-height: 320px;
@@ -484,9 +489,14 @@ onMounted(() => {
   padding: 8px 10px;
   font-size: 13px;
   line-height: 1.6;
-  color: var(--text);
+  color: var(--mail-ink);
+  background: var(--mail-paper);
   outline: none;
   word-break: break-word;
+}
+/* 白色编辑区上仍用浅色主题的滚动条，避免深色主题的浅色滑块在纸上看不见。 */
+.sig-body::-webkit-scrollbar-thumb {
+  background: var(--mail-scrollbar);
 }
 .sig-body:empty::before {
   content: attr(data-placeholder);
