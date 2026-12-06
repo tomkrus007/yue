@@ -192,3 +192,20 @@ export function calendarCancel(
 export function calendarApplyReply(account: string, ics: string): Promise<boolean> {
   return call('处理会议回复', 'calendar_apply_reply', { account, ics })
 }
+
+/**
+ * 接受 / 拒绝别人发来的会议邀请：给组织者发 iMIP `REPLY` 邮件，再更新本地
+ * `PARTSTAT`。返回更新后的事件（本地没有对应参会人行时为 null）。
+ */
+export function calendarRespond(
+  account: MailAccount,
+  href: string,
+  partstat: 'ACCEPTED' | 'DECLINED',
+): Promise<CalendarEvent | null> {
+  return call('回复日程', 'calendar_respond', {
+    account,
+    href,
+    partstat,
+    password: null,
+  })
+}

@@ -376,6 +376,7 @@ pub fn run() {
             calendar::calendar_send_invite,
             calendar::calendar_forward,
             calendar::calendar_cancel,
+            calendar::calendar_respond,
             calendar::calendar_apply_reply,
             mail::mail_save_password,
             mail::mail_password_saved,

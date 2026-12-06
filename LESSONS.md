@@ -193,6 +193,7 @@
 ## Coremail CalDAV 实测坑（Stage 2）
 
 - **`If-Match` 不可用**：对已有事件带 `If-Match: "<etag>"` 的 PUT/DELETE 会被 nginx 回 `412 Precondition Failed`，前端表现为 403 + HTML 错误页。只能不带条件头做最后写入胜出；新建可用 `If-None-Match: *`。
+- **重复 `Content-Type` 会被 WAF 拦成 403**：PUT 请求同时经 `extra` 头和 body 的 `content_type` 参数设了 `Content-Type`，线上就出现两个同名头，Coremail WAF 回 `403 Forbidden`（HTML 页，底部 `Request ID: waf_transaction_id`）。客户端只设一次即可；同一个头在 `reqwest` 里用 `.header()` 是追加不是覆盖。
 - **集合列表有缓存**：PUT 成功后立刻 `GET` 单事件是 200、单资源 `PROPFIND` 也有 etag，但集合 `PROPFIND Depth:1` 可能暂时看不到新 href。同步删除必须加宽限期（本项目 600 秒），否则刚建的事件会被下一轮“对齐删除”掉。
 - **`calendar-multiget` 可用，`calendar-query + time-range` 不可用**：增量同步用 `ctag` + 每事件 `etag`，只对变化 href 发 multiget，不要按时间窗查询服务端。
 - **Cookie 亲和**：前置代理按 `tgw_l7_route` 做后端亲和，写请求要复用发现阶段的 Cookie；新连接只读可能正常，写会随机 500/404。

@@ -74,9 +74,9 @@
 - 发现走 `PROPFIND /.well-known/caldav` → principal → `calendar-home-set` → 日历集合；Coremail 的 `cas/default` 实测可读
 - 增量同步：集合级 `ctag` 相同直接复用缓存；变化时 `PROPFIND Depth:1` 取每事件 `etag`，只对变化项发 `calendar-multiget`
 - 本地库独立 `calendar.db`（`calendar_store.rs`，v1），与 `mail.db` / `yx.db` 分开，便于并行开发
-- 月视图 + 周看板；点日期数字新建、事件详情可编辑/删除（3 秒内二次确认）；参会人状态显示「已接受/待回复」等；参会人输入复用企业通讯录联想
+- 月视图 + 周看板；在日期单元格上右键新建（带入该日日期，默认 09:00–10:00）、自己组织的日程可在详情里编辑/删除（3 秒内二次确认）；参会人状态显示「已接受/待回复」等；参会人输入复用企业通讯录联想；新建/编辑弹窗填了参会人时主按钮为「发送邀请」（保存后发 iMIP），没有参会人时是「保存」
 - 日程只显示当前选中日历集合的事件（邮件里临时导入的 `imip:` 副本始终显示）；Coremail/Exchange 暴露的「同步问题 / 冲突 / 本地失败 / 服务器失败」系统集合在发现阶段直接过滤，不进入选择器
-- 收到的日程不显示「发送邀请」（只有组织者才能发）；详情页「转发」会弹出新窗口选择收件人，保留原组织者发送 iMIP 邀请
+- 收到的日程不显示「编辑」，改为「接受 / 拒绝」：给组织者发 iMIP `METHOD:REPLY`（`calendar_respond`，只带自己的参会人行），发送成功后再回写本地 `PARTSTAT`；发送失败不改本地状态，避免组织者不知情；详情页「转发」会弹出新窗口选择收件人，保留原组织者发送 iMIP 邀请。给自己组织的日程补参会人/重发邀请统一走「编辑 → 填写参会人 → 发送邀请」，详情面板不再单独放邀请入口
 - 撤销会议（`calendar_cancel`）：自己组织的日程可「撤销会议」（同样 3 秒内二次确认）：事件置 `STATUS:CANCELLED`、`SEQUENCE` 递增写回 CalDAV，并给参会人发 iMIP `METHOD:CANCEL`（`Content-Type` 的 `method=CANCEL`），返回实际通知人数；事件保留在日历里显示为已取消（便于对上晚到的回复），要清干净再点删除。删除不会通知参会人，详情里会提示用撤销；撤销整个循环系列，单次改期的撤销未做
 - iMIP：可把事件作为 `text/calendar; method=REQUEST` 邀请发给参会人；打开邮件时自动识别 `text/calendar`，`REPLY` 回写 `PARTSTAT`、`CANCEL` 标记取消、`REQUEST` 导入本地日程
 - 循环会议：查询窗口内展开 `DAILY`/`WEEKLY`/`MONTHLY`（含 `INTERVAL`/`COUNT`/`UNTIL`/`BYDAY`/`BYMONTHDAY`），`RECURRENCE-ID` 可覆盖或取消单次实例；编辑仍作用于整个系列
