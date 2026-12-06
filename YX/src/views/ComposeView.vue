@@ -1,12 +1,5 @@
 <template>
   <div class="compose-page">
-    <header class="compose-head">
-      <h3>{{ title }}</h3>
-      <span v-if="account" class="account" :title="account.email">{{ account.email }}</span>
-      <span class="spacer"></span>
-      <button class="icon-btn" title="关闭窗口" @click="requestClose" aria-label="关闭窗口"><AppIcon name="close" /></button>
-    </header>
-
     <p v-if="!ready" class="compose-empty">{{ error || '正在准备写信窗口…' }}</p>
 
     <form v-else class="compose-form" @submit.prevent="submitSend">
@@ -148,7 +141,6 @@ import {
 import { escapeHtml, htmlToText, sanitizeMailHtml, textToHtml } from '../services/mailHtml'
 
 const appWindow = getCurrentWindow()
-const title = ref('写信')
 const account = ref<MailAccount | null>(null)
 /** 当前账号签名（HTML，可带图片）：判断「正文只剩签名」时要从正文里剔除。 */
 const signature = ref('')
@@ -604,7 +596,6 @@ onMounted(async () => {
       error.value = '写信内容已失效，请回到邮件页重新打开'
       return
     }
-    title.value = seed.title
     account.value = seed.account
     signature.value = seed.signatureHtml
     draftId.value = seed.draftId
@@ -648,24 +639,6 @@ onUnmounted(() => {
   flex-direction: column;
   background: var(--bg);
 }
-.compose-head {
-  height: 48px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 0 14px 0 20px;
-  border-bottom: 1px solid var(--border);
-  background: var(--panel);
-}
-.compose-head h3 { font-size: 14px; font-weight: 600; }
-.account { font-size: 12px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.spacer { flex: 1; }
-.icon-btn {
-  width: 26px; height: 26px; border-radius: 6px; padding: 0;
-  font-size: 12px; background: transparent; color: var(--text-muted);
-}
-.icon-btn:hover { background: var(--hover); color: var(--text); }
 
 .compose-empty {
   padding: 24px 20px;

@@ -152,6 +152,11 @@ impl CaldavClient {
         let mut current = url.to_string();
         let mut method = method.to_string();
         let mut body = body;
+        // 调用方可能已经在 `extra` 里给了 Content-Type；这里不能再追加一次，
+        // 否则线上请求会出现两个 Content-Type，Coremail 的 WAF 直接回 403。
+        let has_content_type = extra
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("content-type"));
         for _ in 0..8 {
             let verb = reqwest::Method::from_bytes(method.as_bytes())
                 .map_err(|e| format!("非法 CalDAV 方法 {method}：{e}"))?;
@@ -169,12 +174,13 @@ impl CaldavClient {
                 req = req.header("Cookie", cookie);
             }
             if let Some(payload) = body {
-                req = req
-                    .header(
+                req = req.body(payload.to_string());
+                if !has_content_type {
+                    req = req.header(
                         "Content-Type",
                         content_type.unwrap_or("application/xml; charset=utf-8"),
-                    )
-                    .body(payload.to_string());
+                    );
+                }
             }
             let response = req.send().await.map_err(|e| {
                 format!("访问 CalDAV 失败：{e}")
@@ -965,6 +971,64 @@ pub async fn calendar_apply_reply(
     db.update_partstat(&account, &reply.uid, &reply.email, &reply.partstat)
 }
 
+/// 接受 / 拒绝别人发来的会议邀请：发 iMIP `METHOD:REPLY` 给组织者，再更新本地
+/// `PARTSTAT`。
+///
+/// 为什么不写回 CalDAV：参会人对组织者的日历通常只有读权限，`PUT` 会 403；
+/// 标准做法就是回一封 `REPLY` 邮件，组织者（或服务端调度器）处理后再通过下次
+/// 同步带回最新状态。邮件发送失败时不改本地状态，避免界面显示「已接受」而组织者
+/// 毫不知情。
+#[tauri::command]
+pub async fn calendar_respond(
+    credentials: State<'_, Db>,
+    db: State<'_, CalendarDb>,
+    account: MailAccount,
+    password: Option<String>,
+    href: String,
+    partstat: String,
+) -> Result<Option<CalendarEvent>, String> {
+    let partstat = partstat.trim().to_ascii_uppercase();
+    if partstat != "ACCEPTED" && partstat != "DECLINED" {
+        return Err("只支持接受或拒绝".into());
+    }
+    let password = resolve_password(&credentials, &account.email, password)?;
+    let existing = db
+        .event_by_href(&account.email, &href)?
+        .ok_or_else(|| "本地找不到该日程，请先同步".to_string())?;
+    if existing.status.eq_ignore_ascii_case("CANCELLED") {
+        return Err("该日程已被取消，无法回复".into());
+    }
+    let organizer = organizer_address(&existing);
+    if organizer.is_empty() {
+        return Err("找不到组织者邮箱，无法发送回复".into());
+    }
+    if organizer.eq_ignore_ascii_case(&account.email) {
+        return Err("这是你自己组织的日程，不需要接受或拒绝".into());
+    }
+    let accepted = partstat == "ACCEPTED";
+    let ics = build_reply_ics(&existing, &account.email, &partstat);
+    let subject = format!("{}：{}", if accepted { "已接受" } else { "已拒绝" }, existing.summary);
+    let body = format!(
+        "{} {}了这场会议。",
+        account.email,
+        if accepted { "接受" } else { "拒绝" }
+    );
+    let email = build_invite_message(
+        &account.email,
+        std::slice::from_ref(&organizer),
+        &subject,
+        &body,
+        &ics,
+        "REPLY",
+    )?;
+    let transport = smtp_transport(&account, &password)?;
+    transport
+        .send(&email)
+        .map_err(|e| format!("发送会议回复失败：{e}"))?;
+    db.update_partstat(&account.email, &existing.uid, &account.email, &partstat)?;
+    db.event_by_href(&account.email, &href)
+}
+
 /// 处理邮件正文里附带的 iCalendar（iMIP）。
 ///
 /// - `REPLY`：按 UID + 参会人邮箱回写 `PARTSTAT`；
@@ -1107,8 +1171,9 @@ async fn put_event(
     ics: &str,
     create: bool,
 ) -> Result<(), String> {
-    let mut extra: Vec<(&str, String)> =
-        vec![("Content-Type", "text/calendar; charset=utf-8".to_string())];
+    // Content-Type 由 `request` 按 `content_type` 参数统一设置；这里不能再放一份，
+    // 重复头会被 Coremail 的 WAF 判成非法请求回 403。
+    let mut extra: Vec<(&str, String)> = Vec::new();
     if create {
         // 只在新资源时用条件头；更新不能带 If-None-Match（资源已存在会 412）。
         extra.push(("If-None-Match", "*".to_string()));
@@ -1910,6 +1975,26 @@ fn send_imip(
         .map_err(|e| format!("发送会议邮件失败：{e}"))
 }
 
+/// 回复用的 ICS：只带自己的 `ATTENDEE`（`PARTSTAT` 为接受/拒绝）+ `METHOD:REPLY`。
+///
+/// iMIP 规定回复邮件收件人是组织者，`ATTENDEE` 只列回复人；`SEQUENCE` 沿用原邀请，
+/// 参会人不能替组织者改序号。
+fn build_reply_ics(event: &CalendarEvent, self_email: &str, partstat: &str) -> String {
+    let mut reply = event.clone();
+    reply.attendees = vec![CalendarAttendee {
+        name: String::new(),
+        email: self_email.to_string(),
+        partstat: partstat.to_string(),
+        role: "REQ-PARTICIPANT".into(),
+    }];
+    reply.organizer = organizer_address(event);
+    let base = build_ics(&reply, parse_sequence(&event.raw_ics));
+    base.replace(
+        "CALSCALE:GREGORIAN\r\n",
+        "CALSCALE:GREGORIAN\r\nMETHOD:REPLY\r\n",
+    )
+}
+
 /// 撤销用的 ICS：`STATUS:CANCELLED` + 递增 `SEQUENCE` + `METHOD:CANCEL`。
 fn build_cancel_ics(
     event: &CalendarEvent,
@@ -2218,6 +2303,20 @@ END:VCALENDAR\r\n";
         let parsed = parse_master(&ics).expect("撤销 ICS 应可解析");
         assert_eq!(parsed.status, "CANCELLED");
         assert_eq!(parse_sequence(&ics), 3);
+    }
+
+    #[test]
+    fn reply_ics_targets_organizer_with_own_partstat() {
+        let event = meeting();
+        let ics = build_reply_ics(&event, "zhangsan@example.com", "DECLINED");
+        assert!(ics.contains("METHOD:REPLY"));
+        assert!(ics.contains("ORGANIZER:mailto:boss@example.com"));
+        // 回复只带自己的参会人行，且状态就是这次的选择
+        assert_eq!(ics.matches("ATTENDEE").count(), 1);
+        assert!(ics.contains("ATTENDEE;PARTSTAT=DECLINED;RSVP=TRUE:mailto:zhangsan@example.com"));
+        let parsed = parse_master(&ics).expect("回复 ICS 应可解析");
+        assert_eq!(parsed.attendees.len(), 1);
+        assert_eq!(parsed.attendees[0].partstat, "DECLINED");
     }
 
     #[test]

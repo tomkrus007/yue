@@ -29,7 +29,6 @@
         <button class="ghost" @click="goToday">今天</button>
         <button class="ghost" :title="mode === 'month' ? '下个月' : '下一周'" @click="shiftMonth(1)">›</button>
         <button class="ghost" :disabled="syncing || !account" @click="refresh(true)">刷新</button>
-        <button class="primary" :disabled="!account" @click="openCreate()">新建日程</button>
       </header>
 
       <p v-if="error" class="banner error">{{ error }}</p>
@@ -47,10 +46,9 @@
           :key="cell.key"
           class="day"
           :class="{ dim: !cell.inMonth, today: cell.isToday, weekend: cell.weekend }"
+          @contextmenu.prevent="openDayMenu($event, cell.date)"
         >
-          <button class="day-num" :title="`在 ${cell.label} 新建日程`" @click="openCreate(cell.date)">
-            {{ cell.day }}
-          </button>
+          <span class="day-num" :title="`${cell.label}（右键新建日程）`">{{ cell.day }}</span>
           <button
             v-for="event in shownEvents(cell)"
             :key="`${event.href}-${event.startAt}`"
@@ -58,6 +56,7 @@
             :class="{ allday: event.allDay, declined: event.status === 'CANCELLED' }"
             :title="`${event.summary}${event.location ? ' @ ' + event.location : ''}`"
             @click.stop="select(event)"
+            @contextmenu.prevent.stop
           >
             <span class="chip-time">{{ event.allDay ? '全天' : shortTime(event.startAt) }}</span>
             {{ event.summary }}
@@ -67,6 +66,7 @@
             class="more"
             :title="cell.events.slice(shownEvents(cell).length).map((item) => item.summary).join('、')"
             @click.stop="showDay(cell.date)"
+            @contextmenu.prevent.stop
           >
             +{{ extraCount(cell) }}
           </button>
@@ -74,7 +74,7 @@
       </div>
 
       <p v-if="account && !syncing && !events.length" class="hint">
-        本月没有日程。点日期数字可新建；「刷新」会从网页版拉取最新数据。
+        本月没有日程。在某天单元格上右键可新建；「刷新」会从网页版拉取最新数据。
       </p>
     </main>
 
@@ -97,16 +97,8 @@
           </div>
         </div>
 
-        <div v-if="isOrganizer && selected.status !== 'CANCELLED'" class="invite">
-          <label>邀请参会人</label>
-          <RecipientField v-model="inviteTo" placeholder="输入姓名或邮箱联想" :limit="6" />
-          <input v-model="inviteMessage" placeholder="附言（可选）" />
-          <button class="ghost" :disabled="sending || !inviteTo.trim()" @click="sendInvite">
-            {{ sending ? '发送中…' : '发送邀请' }}
-          </button>
-        </div>
-        <p v-else-if="!isOrganizer" class="forward-hint">
-          这是别人发来的日程。需要把会议转给别人时，用下方「转发」选择新的收件人。
+        <p v-if="!isOrganizer" class="forward-hint">
+          这是别人发来的日程。接受或拒绝会用邮件回复组织者（下方按钮）；需要把会议转给别人时用「转发」。
         </p>
       </div>
       <footer class="detail-foot">
@@ -119,12 +111,20 @@
         </p>
         <button class="ghost" @click="openForward">转发</button>
         <button
-          v-if="selected.status !== 'CANCELLED'"
+          v-if="isOrganizer && selected.status !== 'CANCELLED'"
           class="ghost"
           @click="openEdit(selected)"
         >
           编辑
         </button>
+        <template v-if="canRespond">
+          <button class="ghost" :disabled="Boolean(responding)" @click="respond('ACCEPTED')">
+            {{ responding === 'ACCEPTED' ? '回复中…' : '接受' }}
+          </button>
+          <button class="danger outline" :disabled="Boolean(responding)" @click="respond('DECLINED')">
+            {{ responding === 'DECLINED' ? '回复中…' : '拒绝' }}
+          </button>
+        </template>
         <button v-if="canCancel" class="danger outline" :disabled="cancelling" @click="cancelSelected">
           {{ cancelling ? '撤销中…' : cancelArmed ? '确认撤销会议' : '撤销会议' }}
         </button>
@@ -165,15 +165,11 @@
         <textarea v-model="form.description" rows="3"></textarea>
         <label>参会人</label>
         <RecipientField v-model="form.attendees" placeholder="输入姓名或邮箱联想" :limit="6" />
-        <label v-if="form.canInvite && form.attendees.trim()" class="check">
-          <input v-model="form.invite" type="checkbox" />
-          保存后发送会议邀请（iMIP）
-        </label>
         <p v-if="form.error" class="banner error">{{ form.error }}</p>
         <div class="dialog-actions">
           <button type="button" class="ghost" @click="closeForm">取消</button>
           <button type="submit" class="primary" :disabled="form.saving">
-            {{ form.saving ? '保存中…' : '保存' }}
+            {{ form.saving ? (formHasAttendees ? '发送中…' : '保存中…') : formHasAttendees ? '发送邀请' : '保存' }}
           </button>
         </div>
       </form>
@@ -196,6 +192,11 @@
         </div>
       </form>
     </div>
+
+    <div v-if="menu.open" class="menu-mask" @click="closeMenu" @contextmenu.prevent="closeMenu"></div>
+    <div v-if="menu.open" class="context-menu" :style="{ left: `${menu.x}px`, top: `${menu.y}px` }">
+      <button type="button" @click="createFromMenu">新建日程</button>
+    </div>
   </div>
 </template>
 
@@ -211,6 +212,7 @@ import {
   calendarDelete,
   calendarEvents,
   calendarForward,
+  calendarRespond,
   calendarSendInvite,
   calendarSync,
   calendarUpdate,
@@ -236,9 +238,8 @@ const error = ref('')
 const notice = ref('')
 const syncing = ref(false)
 const lastSync = ref('')
-const sending = ref(false)
-const inviteTo = ref('')
-const inviteMessage = ref('')
+/** 正在接受的会议回复（'ACCEPTED' / 'DECLINED'），空串表示空闲。 */
+const responding = ref('')
 const forward = reactive({
   open: false,
   to: '',
@@ -263,11 +264,16 @@ const form = reactive({
   location: '',
   description: '',
   attendees: '',
-  invite: true,
   canInvite: true,
   saving: false,
   error: '',
 })
+
+/** 日期单元格右键菜单：带上该单元格的日期，菜单位置按鼠标 client 坐标。 */
+const menu = reactive({ open: false, x: 0, y: 0, date: new Date() })
+
+/** 填了参会人，主按钮就是「发送邀请」（保存 + iMIP）；否则只是「保存」。 */
+const formHasAttendees = computed(() => splitAddresses(form.attendees).length > 0)
 
 /** 组织者才是自己能发邀请的人；别人发来的日程不显示「发送邀请」。 */
 const isOrganizer = computed(() => {
@@ -430,6 +436,30 @@ function collectionKey(): string {
   return `yx.calendar.collection.${account.value?.email || 'default'}`
 }
 
+/** 日历列表缓存：首屏先用上次的列表画下拉框，联网的发现/校验放后台。 */
+function collectionCacheKey(): string {
+  return `yx.calendar.collections.${(account.value?.email || 'default').toLowerCase()}`
+}
+
+function loadCollectionCache(): CalendarCollection[] {
+  try {
+    const raw = localStorage.getItem(collectionCacheKey())
+    const list = raw ? (JSON.parse(raw) as CalendarCollection[]) : []
+    return Array.isArray(list) ? list.filter((item) => Boolean(item?.href)) : []
+  } catch {
+    return []
+  }
+}
+
+function saveCollectionCache(list: CalendarCollection[]): void {
+  if (!list.length) return
+  try {
+    localStorage.setItem(collectionCacheKey(), JSON.stringify(list))
+  } catch {
+    // 本地存储配额满时忽略：下次连接仍会从 CalDAV 取
+  }
+}
+
 async function load(): Promise<void> {
   if (!account.value) return
   const start = cells.value.length
@@ -476,14 +506,30 @@ async function doSync(force: boolean): Promise<void> {
 
 async function bootstrap(preferredCollection?: string): Promise<void> {
   if (!account.value) return
-  syncing.value = true
   error.value = ''
+  const saved = preferredCollection || localStorage.getItem(collectionKey()) || ''
+  const cached = loadCollectionCache()
+  const cachedCollection =
+    cached.find((item) => item.href === saved)?.href || cached[0]?.href || ''
+
+  // 先用本地缓存把日历画出来：`calendar_verify`（发现 + 每个日历统计）和
+  // `calendar_sync`（ctag 校验 + 增量拉取）都要联网，慢的时候要等一两秒。
+  if (cached.length) {
+    collections.value = cached
+    collection.value = cachedCollection
+  }
+  syncing.value = true
+  await load()
+
   try {
     const verify = await calendarVerify(account.value)
     collections.value = verify.collections
-    const saved = preferredCollection || localStorage.getItem(collectionKey())
+    saveCollectionCache(verify.collections)
     collection.value =
-      verify.collections.find((item) => item.href === saved)?.href || verify.defaultCollection
+      verify.collections.find((item) => item.href === saved)?.href ||
+      verify.defaultCollection ||
+      verify.collections[0]?.href ||
+      ''
   } catch (e) {
     error.value = messageOf(e)
     syncing.value = false
@@ -545,8 +591,6 @@ function refresh(force: boolean): void {
 function select(event: CalendarEvent): void {
   selected.value = event
   deleteArmed.value = false
-  inviteTo.value = event.attendees.map((person) => person.email).join(', ')
-  inviteMessage.value = ''
   forward.open = false
   forward.error = ''
   notice.value = ''
@@ -560,20 +604,37 @@ function showDay(date: Date): void {
   if (first) select(first)
 }
 
-function openCreate(date?: Date): void {
+function openDayMenu(event: MouseEvent, date: Date): void {
   if (!account.value) return
-  const target = date || new Date()
+  menu.open = true
+  menu.date = date
+  // 靠近右/下边缘时往回收，避免菜单被窗口裁掉。
+  menu.x = Math.min(event.clientX, window.innerWidth - 160)
+  menu.y = Math.min(event.clientY, window.innerHeight - 56)
+}
+
+function closeMenu(): void {
+  menu.open = false
+}
+
+function createFromMenu(): void {
+  const date = menu.date
+  menu.open = false
+  openCreate(date)
+}
+
+function openCreate(date: Date): void {
+  if (!account.value) return
   form.open = true
   form.editingHref = ''
   form.summary = ''
-  form.date = formatDay(target)
+  form.date = formatDay(date)
   form.startTime = '09:00'
   form.endTime = '10:00'
   form.allDay = false
   form.location = ''
   form.description = ''
   form.attendees = ''
-  form.invite = true
   form.canInvite = true
   form.error = ''
 }
@@ -589,10 +650,10 @@ function openEdit(event: CalendarEvent): void {
   form.location = event.location
   form.description = event.description
   form.attendees = event.attendees.map((person) => person.email).join(', ')
-  form.invite = false
-  form.canInvite =
-    Boolean(account.value) &&
-    organizerEmail(event) === (account.value?.email.trim().toLowerCase() ?? '')
+  // 与 `isOrganizer` 一致：老数据没有 ORGANIZER 时按自己组织处理。
+  const organizer = organizerEmail(event)
+  const self = account.value?.email.trim().toLowerCase() || ''
+  form.canInvite = Boolean(self) && (!organizer || organizer === self)
   form.error = ''
 }
 
@@ -644,18 +705,20 @@ async function save(): Promise<void> {
   form.saving = true
   form.error = ''
   try {
-    const saved = form.editingHref
-      ? await calendarUpdate(account.value, form.editingHref, draft)
-      : await calendarCreate(account.value, collection.value, draft)
-    if (!form.editingHref && form.canInvite && form.invite && attendees.length) {
+    const created = !form.editingHref
+    const saved = created
+      ? await calendarCreate(account.value, collection.value, draft)
+      : await calendarUpdate(account.value, form.editingHref, draft)
+    // 有参会人时主按钮就是「发送邀请」：先落库，再用同一份参会人名单发 iMIP。
+    if (form.canInvite && attendees.length) {
       try {
         await calendarSendInvite(account.value, saved.href, attendees)
-        notice.value = '日程已保存，会议邀请已发送'
+        notice.value = created ? '日程已保存，会议邀请已发送' : '日程已更新，会议邀请已发送'
       } catch (e) {
-        notice.value = `日程已保存，但邀请发送失败：${messageOf(e)}`
+        notice.value = `${created ? '日程已保存' : '日程已更新'}，但邀请发送失败：${messageOf(e)}`
       }
     } else {
-      notice.value = form.editingHref ? '日程已更新' : '日程已创建'
+      notice.value = created ? '日程已创建' : '日程已更新'
     }
     form.open = false
     selected.value = saved
@@ -667,20 +730,24 @@ async function save(): Promise<void> {
   }
 }
 
-async function sendInvite(): Promise<void> {
-  if (!account.value || !selected.value) return
-  const to = splitAddresses(inviteTo.value)
-  if (!to.length) return
-  sending.value = true
+/** 接受 / 拒绝收到别人的邀请：给组织者发 iMIP REPLY，成功后刷新本地状态。 */
+async function respond(partstat: 'ACCEPTED' | 'DECLINED'): Promise<void> {
+  const current = selected.value
+  if (!account.value || !current || responding.value) return
+  const href = current.href
+  const accepted = partstat === 'ACCEPTED'
+  responding.value = partstat
+  error.value = ''
   notice.value = ''
   try {
-    await calendarSendInvite(account.value, selected.value.href, to, inviteMessage.value)
-    notice.value = '会议邀请已发送'
-    inviteMessage.value = ''
+    const updated = await calendarRespond(account.value, href, partstat)
+    if (updated && selected.value?.href === href) selected.value = updated
+    notice.value = accepted ? '已接受，并已邮件回复组织者' : '已拒绝，并已邮件回复组织者'
+    await load()
   } catch (e) {
     error.value = messageOf(e)
   } finally {
-    sending.value = false
+    responding.value = ''
   }
 }
 
@@ -733,6 +800,12 @@ const canCancel = computed(() => {
   const event = selected.value
   if (!event) return false
   return isOrganizer.value && event.status !== 'CANCELLED' && cancelTargets.value > 0
+})
+
+const canRespond = computed(() => {
+  const event = selected.value
+  if (!event || isOrganizer.value) return false
+  return event.status !== 'CANCELLED'
 })
 
 /** 撤销会议：两段式确认（和删除一致，macOS WebView 没有原生 confirm）。 */
@@ -1004,6 +1077,9 @@ button:disabled {
 }
 .day-num {
   align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-width: 20px;
   height: 20px;
   border: none;
@@ -1143,18 +1219,6 @@ button:disabled {
   margin-left: 8px;
   flex-shrink: 0;
 }
-.invite {
-  border-top: 1px solid var(--border);
-  margin-top: 12px;
-  padding-top: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.invite label {
-  font-size: 11px;
-  color: var(--text-dim);
-}
 .forward-hint {
   margin: 12px 0 0;
   padding-top: 10px;
@@ -1168,7 +1232,6 @@ button:disabled {
   font-size: 12px;
   color: var(--text-dim);
 }
-.invite input,
 .dialog input,
 .dialog textarea {
   border: 1px solid var(--border);
@@ -1215,6 +1278,35 @@ button.danger {
   align-items: center;
   justify-content: center;
   z-index: 100;
+}
+.menu-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 110;
+}
+.context-menu {
+  position: fixed;
+  z-index: 111;
+  min-width: 132px;
+  padding: 4px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: var(--shadow-2);
+}
+.context-menu button {
+  display: block;
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  font-size: 12px;
+  padding: 7px 10px;
+  border-radius: 5px;
+}
+.context-menu button:hover {
+  background: var(--hover);
 }
 .dialog {
   width: 420px;

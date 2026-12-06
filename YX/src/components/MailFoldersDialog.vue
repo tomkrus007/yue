@@ -1,7 +1,12 @@
 <template>
   <div v-if="open" class="modal-backdrop" @click.self="close">
     <div class="modal rules">
-      <h3>文件夹</h3>
+      <header class="rules-header">
+        <h3>文件夹</h3>
+        <button type="button" class="ghost" title="关闭" aria-label="关闭" @click="close">
+          <AppIcon name="close" />
+        </button>
+      </header>
       <p class="hint">
         自定义文件夹建在服务器上，手机端和网页邮箱也能看到；系统文件夹（收件箱、已发送、草稿箱、已删除、垃圾邮件、归档）不能改名或删除。
       </p>
@@ -30,10 +35,6 @@
         </li>
         <li v-if="!customFolders.length" class="empty">还没有自定义文件夹</li>
       </ul>
-
-      <div class="actions">
-        <button type="button" class="ghost" @click="close" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
-      </div>
     </div>
   </div>
 </template>
@@ -189,6 +190,7 @@ watch(
   display: flex; flex-direction: column; gap: 10px;
 }
 .modal h3 { font-size: 15px; font-weight: 600; }
+.rules-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .hint { font-size: 11px; color: var(--text-muted); line-height: 1.5; margin: 0; }
 .banner { margin: 0; padding: 7px 10px; font-size: 12px; border-radius: 6px; }
 .banner.error { background: var(--danger-soft); color: var(--danger); }
@@ -221,5 +223,4 @@ watch(
 }
 .primary:hover { background: var(--primary-hover); }
 .primary:disabled, .ghost:disabled { opacity: 0.5; cursor: default; }
-.actions { display: flex; justify-content: flex-end; }
 </style>
