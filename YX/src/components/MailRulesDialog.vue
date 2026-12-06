@@ -8,7 +8,7 @@
         </button>
       </header>
       <p class="hint">
-        新到邮件按列表顺序执行第一条命中的规则。已有的收件箱邮件可按单条规则补跑。自定义文件夹请先在「文件夹」里建好。
+        新到邮件按列表顺序执行第一条命中的规则。启动和唤醒时会补跑收件箱最近 7 天的未读邮件，也可手动补跑单条规则。自定义文件夹请先在「文件夹」里建好。
       </p>
       <p v-if="error" class="banner error">{{ error }}</p>
       <p v-else-if="notice" class="banner notice">{{ notice }}</p>

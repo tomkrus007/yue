@@ -469,8 +469,9 @@ import {
   type ComposeSeed,
 } from '../services/composeWindow'
 import {
+  mailAutoReplayRevision,
   refreshMailUnread,
-  setMailPageActive,
+  setMailInboxActive,
   startMailBadge,
   unreadOf,
 } from '../stores/mailUnread'
@@ -1631,13 +1632,22 @@ async function refreshUnread() {
   await refreshMailUnread()
 }
 
-/** 页面打开期间每 60 秒增量同步一次（三列布局里正文常驻，不再因为打开正文就停；归档不轮询）。 */
+/** 正文打开时继续同步当前文件夹，本地归档无须连接 IMAP。 */
+function pollFolder() {
+  if (mailbox.value && !isArchiveView.value && !loading.value && !operating.value)
+    void refresh({ silent: true })
+}
+
+function syncInboxWhenVisible() {
+  if (document.visibilityState === 'visible' && mailbox.value.toUpperCase() === 'INBOX')
+    pollFolder()
+}
+
 function startPolling() {
   if (pollTimer) return
-  pollTimer = setInterval(() => {
-    if (mailbox.value && !isArchiveView.value && !loading.value && !operating.value)
-      void refresh({ silent: true })
-  }, 60000)
+  pollTimer = setInterval(pollFolder, 60000)
+  window.addEventListener('focus', syncInboxWhenVisible)
+  document.addEventListener('visibilitychange', syncInboxWhenVisible)
 }
 
 /** 整个文件夹一键已读（服务端 UNSEEN 全部打 \Seen，再刷本地缓存）。 */
@@ -2103,9 +2113,11 @@ async function applyMailDeepLink(link: MailDeepLink): Promise<void> {
   if (route.query.uid || route.query.id) void router.replace({ path: '/mail' })
 }
 
+watch(mailbox, (name) => setMailInboxActive(name.toUpperCase() === 'INBOX'))
+watch(mailAutoReplayRevision, () => void onRulesReplayed())
+
 onMounted(async () => {
-  // 邮件页自己的 60 秒轮询负责同步，后台角标轮询让位。
-  setMailPageActive(true)
+  startPolling()
   // 写信窗口关窗/发信/存待发送后回传结果，这里刷新草稿与待发送
   unlistenCompose = await listen<ComposeResult>(COMPOSE_RESULT_EVENT, (event) => {
     onComposeResult(event.payload)
@@ -2146,7 +2158,6 @@ onMounted(async () => {
   } else {
     void connectSaved()
   }
-  startPolling()
   // 通讯录里的「写邮件」：带邮箱跳过来，直接开写信窗口把收件人填好
   const target = typeof route.query.to === 'string' ? route.query.to.trim() : ''
   if (target) {
@@ -2167,9 +2178,11 @@ watch(
 
 onUnmounted(() => {
   flushSignatureSave()
-  setMailPageActive(false)
+  setMailInboxActive(false)
   if (pollTimer) clearInterval(pollTimer)
   pollTimer = undefined
+  window.removeEventListener('focus', syncInboxWhenVisible)
+  document.removeEventListener('visibilitychange', syncInboxWhenVisible)
   unlistenCompose?.()
   unlistenCompose = undefined
 })

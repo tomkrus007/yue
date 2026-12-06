@@ -340,12 +340,12 @@ export function mailSync(account: MailAccount, mailbox: string, limit = 100): Pr
   })
 }
 
-/** 对收件箱中已有的邮件补跑指定规则。 */
+/** 指定规则时手动补跑，否则自动检查近期未读邮件。 */
 export function mailRuleReplay(
   account: MailAccount,
-  ruleId: string,
+  ruleId?: string,
 ): Promise<{ filed: number; failed: number }> {
-  return call('补跑邮件规则', 'mail_rule_replay', { account, ruleId })
+  return call('补跑邮件规则', 'mail_rule_replay', { account, ruleId: ruleId ?? null })
 }
 
 /** 打开邮件时把服务端旗标置为已读。 */
