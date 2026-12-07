@@ -60,6 +60,50 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+const PAGE_SIZE = 100
+const SORT_FIELD = 'name asc'
+
+/**
+ * 逐页拉完整个目录。
+ *
+ * `/items` 不带 `offset/limit` 时服务端只回 20 条（原版新版文档模块固定按
+ * `offset`/`limit` 翻页，并用响应里的 `total` 判断是否取完），不翻页会丢掉
+ * 后面的条目。这里按官方参数翻页，取到 `total` 或遇到空页/重复页为止。
+ */
+async function fetchAllItems(url: string): Promise<any[]> {
+  const list: any[] = []
+  const seen = new Set<string>()
+  let offset = 0
+  // 上限只是防服务端忽略 offset 时死循环；正常目录远小于此。
+  for (let page = 0; page < 500; page += 1) {
+    const sep = url.includes('?') ? '&' : '?'
+    const d = await tokenGet<any>(
+      url +
+        sep +
+        'offset=' +
+        offset +
+        '&limit=' +
+        PAGE_SIZE +
+        '&sortField=' +
+        encodeURIComponent(SORT_FIELD),
+    )
+    if (!Array.isArray(d && d.data)) throw new Error('目录列表响应格式异常')
+    const total = Number(d.total) || 0
+    let added = 0
+    for (const it of d.data) {
+      const id = String(it && it.id)
+      if (seen.has(id)) continue
+      seen.add(id)
+      list.push(it)
+      added += 1
+    }
+    if (!d.data.length || added === 0) break
+    if (total > 0 && list.length >= total) break
+    offset += d.data.length
+  }
+  return list
+}
+
 /**
  * 列目录。
  *
@@ -77,9 +121,7 @@ export async function listDir(dirId: string): Promise<PanItem[]> {
     if (attempt > 1) await sleep(attempt === 2 ? 250 : 500)
     let list: any[]
     try {
-      const d = await tokenGet<any>(url)
-      if (!Array.isArray(d && d.data)) throw new Error('目录列表响应格式异常')
-      list = d.data
+      list = await fetchAllItems(url)
     } catch (e) {
       lastError = e
       continue
