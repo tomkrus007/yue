@@ -90,6 +90,8 @@
 ## 合并转发也要递归清理本机状态
 
 - 顶层消息、嵌套记录和引用快照都只能携带协议字段，不得把 `__delivery`、`__error`、`__sent` 等本机状态放进明细上传；附件正文与业务参数保持原样。
+- `forwardMsgDetail` 的每条内层消息要按原版 `getMultiSelMsgs` 的形态上传：`content` 一律是**字符串**（图片/文件/富文本/卡片等对象先 `JSON.stringify`），并带上 `brief`（`发送人:摘要`）。此前复刻版直接传对象、且省略 `brief`，生产合并转发报 HTTP 400；官方代码与已落库的明细都只出现字符串 `content`+`brief`，排查时不要再改回对象。
+- 该接口的失败响应是品高网关的 `{success:false,err:…}`（如「参数缺失！Required String parameter …」）。`postForm` 必须把 `err` 一起带出来，否则界面上只剩「HTTP 400」，看不到真实原因。
 - 内层卡片的会话身份来自内层原消息，个人、群聊和服务号按真实 `from_type/to_type` 区分；不能借用外层接收会话，也不能把服务号默认为个人。
 
 ## 大文件上传不能把文件内容拼进 WebView 的请求体

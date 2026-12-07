@@ -88,12 +88,18 @@ export async function httpJson<T = any>(
 export async function postForm<T = any>(
   url: string,
   params: Record<string, string | number | boolean>,
-  options: { token?: string; retried?: boolean } = {},
+  options: {
+    token?: string
+    retried?: boolean
+    /** 与官方 jQuery 调用一致的附加头（version / ClientType / deviceId 等）。 */
+    headers?: Record<string, string>
+  } = {},
 ): Promise<T> {
   const token = options.token ?? authService.getAccessToken()
   const resp = await fetch(url, {
     method: 'POST',
     headers: {
+      ...(options.headers || {}),
       'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
       ...(token ? { Authorization: 'Bearer ' + token } : {}),
     },
@@ -113,11 +119,19 @@ export async function postForm<T = any>(
   if (!resp.ok || (data && data.code && data.code !== 200)) {
     if (resp.status === 401 && !options.retried) {
       const fresh = await authService.refreshToken()
-      if (fresh) return postForm<T>(url, params, { token: fresh, retried: true })
+      if (fresh) return postForm<T>(url, params, { ...options, token: fresh, retried: true })
     }
-    throw new Error(
-      (data && (data.message || data.msg)) || 'HTTP ' + resp.status,
-    )
+    // 品高的失败响应是 { success:false, err:'…' }（例如「参数缺失！Required String
+    // parameter 'xxx' is not present」），只认 message/msg 会把原因吞成「HTTP 400」。
+    const detail =
+      (data &&
+        (data.err ||
+          data.message ||
+          data.msg ||
+          data.error_description ||
+          data.error)) ||
+      ''
+    throw new Error(detail || 'HTTP ' + resp.status)
   }
   return data as T
 }

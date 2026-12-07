@@ -2108,6 +2108,8 @@ export const useImStore = defineStore('im', () => {
     const first = [...list].sort((a, b) => Number(a.send_time) - Number(b.send_time))[0]
     const content = combine ? forwardEnvelope(list, messages.value) : first.content
     if (combine) {
+      // 原版 getCombineForwardMsgs 会带上接收会话类型，接收端据此显示「群聊的聊天记录」。
+      content.talk_with_type = target.type
       if (JSON.stringify(content).length > 20000) throw new Error('合并转发内容过长，请减少消息数量')
       const key = JSON.stringify(content.msgs)
       let upload = forwardUploads.get(key)

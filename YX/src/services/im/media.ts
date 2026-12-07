@@ -21,7 +21,7 @@
  */
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { authService } from '../auth'
-import { getServerPaths } from '../config'
+import { getServerPaths, DEFAULT_CONFIG } from '../config'
 import { httpArrayBuffer, httpJson, postForm } from '../http'
 import type { ImageMeta } from './content'
 import { createPreviewMappingCache, mapPreviewUrl } from './preview-mapping'
@@ -624,11 +624,20 @@ export function normalizeClipboardImage(file: File, mime: string): File {
 export async function uploadForwardDetails(messages: unknown[]): Promise<string> {
   if (JSON.stringify(messages).length > 20000) throw new Error('合并转发内容过长，请减少消息数量')
   const base = getServerPaths().embHttpUri.replace(/\/+$/, '')
+  // 与官方 callAjax 一致：emb 接口还会校验 version / ClientType / deviceId。
   const result = await postForm<any>(base + '/emb/upload/forwardMsgDetail', {
     forwardMsgDetail: JSON.stringify(messages),
+  }, {
+    headers: {
+      version: DEFAULT_CONFIG.version2,
+      displayVersion: DEFAULT_CONFIG.version,
+      ClientType: 'pc',
+      deviceId: authService.getDeviceId() || '',
+      'X-Requested-With': 'XMLHttpRequest',
+    },
   })
   if ((result?.success === false) || (result?.s !== undefined && Number(result.s) !== 1)) {
-    throw new Error(result?.m || result?.message || '上传合并转发详情失败')
+    throw new Error(result?.err || result?.m || result?.message || '上传合并转发详情失败')
   }
   const id = result?.data
   if (typeof id !== 'string' || !id.trim()) throw new Error('服务端未返回合并转发详情 ID')

@@ -247,8 +247,14 @@ function nestedReply(row: CombineRow): ImMessage | undefined {
   const source = rows.value.find(candidate => candidate.message?.msg_id === message.reply_msg_id)?.message
   if (source) return rowProtected({ ...row, message: source }) ? { ...source, msg_type: MsgType.TEXT, content: '[受保护消息]' } : source
   return message.reply_content !== undefined && message.reply_msg_type !== undefined
-    ? { ...message, msg_id: message.reply_msg_id, msg_type: message.reply_msg_type, content: message.reply_content, from_name: message.reply_from_name || '未知' }
+    ? { ...message, msg_id: message.reply_msg_id, msg_type: message.reply_msg_type, content: decodeSnapshot(message.reply_msg_type, message.reply_content), from_name: message.reply_from_name || '未知' }
     : undefined
+}
+
+/** 转发信封把附件/富文本等引用快照序列化成字符串（服务端按 String 解析），展示前还原。 */
+function decodeSnapshot(msgType: number, content: any): any {
+  if (typeof content !== 'string' || msgType === MsgType.TEXT || msgType === MsgType.RICHTEXT) return content
+  try { return JSON.parse(content) } catch { return content }
 }
 function rowProtected(row: CombineRow): boolean { return String(row.message?.is_need_read_receipt) === 'true' || String(row.message?.is_delete_after_read) === 'true' }
 function rowContext(row: CombineRow): CardActionContext | undefined { return forwardRowContext(row.message, authService.getCurrentUserId()) }
