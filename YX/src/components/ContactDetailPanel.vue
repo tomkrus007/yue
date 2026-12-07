@@ -10,7 +10,7 @@
           class="big-avatar photo"
           type="button"
           title="查看头像"
-          @click="avatarViewerOpen = true"
+          @click="openAvatarPreview"
         >
           <img :src="avatarSrc" :alt="displayName" />
         </button>
@@ -69,15 +69,6 @@
       @close="groupSettingsOpen = false"
       @left="emit('group-left')"
     />
-
-    <ImageGallery
-      v-if="avatarViewerOpen && avatarImages.length"
-      :images="avatarImages"
-      :initial-index="0"
-      :initial-url="avatarSrc"
-      :initial-name="displayName + '的头像'"
-      @close="avatarViewerOpen = false"
-    />
   </div>
 </template>
 
@@ -86,9 +77,8 @@ import { ref, computed, onMounted } from 'vue'
 import { contactService } from '../services/contact-client'
 import { getServiceNoDetail } from '../services/im/service-no'
 import { getAvatarUrl } from '../services/im/media'
-import type { ImageMeta } from '../services/im/content'
 import GroupSettingsModal from './GroupSettingsModal.vue'
-import ImageGallery from './ImageGallery.vue'
+import { openImagePreviewWindow, toDataUrl } from '../services/previewWindow'
 
 const props = defineProps<{ kind: string; id: string; name?: string }>()
 const emit = defineEmits<{ chat: [name: string]; 'group-left': [] }>()
@@ -99,19 +89,26 @@ const error = ref('')
 const showRaw = ref(false)
 const groupSettingsOpen = ref(false)
 const avatarSrc = ref('')
-const avatarViewerOpen = ref(false)
 /** 详情接口解析出的名称（props.name 为空时兜底） */
 const resolvedName = ref('')
 
 /** 展示名：传入名 > 接口名 > ID */
 const displayName = computed(() => props.name || resolvedName.value || props.id)
 
-/** 放大查看用的单张图片；blob URL 已是可直接展示的地址。 */
-const avatarImages = computed<ImageMeta[]>(() =>
-  avatarSrc.value
-    ? [{ fileName: displayName.value + '的头像', downloadUrl: avatarSrc.value, extension: '', size: 0 }]
-    : [],
-)
+/**
+ * 放大看头像：主窗口里拿到的是 blob URL，另一个窗口用不了，
+ * 所以先转成 data URL 再交给预览窗口。头像很小，转 data URL 没有负担。
+ */
+async function openAvatarPreview() {
+  if (!avatarSrc.value) return
+  const name = displayName.value + '的头像'
+  const dataUrl = await toDataUrl(avatarSrc.value).catch(() => '')
+  if (!dataUrl) return
+  void openImagePreviewWindow(displayName.value + ' · 头像预览', {
+    index: 0,
+    images: [{ fileName: name, downloadUrl: avatarSrc.value, dataUrl, extension: '', size: 0 }],
+  }).catch(() => {})
+}
 
 const groupTypeLabel = computed(() => {
   switch (Number(detail.value.type)) {

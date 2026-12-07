@@ -248,17 +248,28 @@ export interface CombineRow {
   message?: ImMessage
 }
 
+/** 合并转发明细里图片/文件/富文本等 content 由服务端按字符串下发，展示前还原成对象。 */
+function decodeRowContent(msgType: number, content: any): any {
+  if (typeof content !== 'string') return content
+  if ([MsgType.TEXT, MsgType.RICHTEXT, MsgType.EMOJI, MsgType.CTRL, MsgType.READED, MsgType.RECEIPT, MsgType.RECALL, MsgType.ADMINRECALL, MsgType.ASCTRL].includes(msgType)) return content
+  try { return JSON.parse(content) } catch { return content }
+}
+
 export function combineDetails(content: any): CombineRow[] {
   if (!content || !Array.isArray(content.msgs)) return []
-  return content.msgs.map((m: any) => ({
-    msgType: Number(m.msg_type),
-    content: m.content,
-    name: m.from_name || '',
-    text: toPlainText(m.msg_type, m.content),
-    segments: segmentsOf(m.msg_type, m.content),
-    time: m.send_time || 0,
-    message: m.msg_id ? { ...m, msg_type: Number(m.msg_type), content: m.content } : undefined,
-  }))
+  return content.msgs.map((m: any) => {
+    const msgType = Number(m.msg_type)
+    const rowContent = decodeRowContent(msgType, m.content)
+    return {
+      msgType,
+      content: rowContent,
+      name: m.from_name || '',
+      text: toPlainText(m.msg_type, rowContent),
+      segments: segmentsOf(m.msg_type, rowContent),
+      time: m.send_time || 0,
+      message: m.msg_id ? { ...m, msg_type: msgType, content: rowContent } : undefined,
+    }
+  })
 }
 
 export function looksLikeHtml(text: unknown): boolean {

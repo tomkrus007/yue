@@ -1,9 +1,29 @@
 import type { ImMessage } from './im-client'
 import { MsgType } from './types'
 import type { CardActionContext } from './card-actions'
+import { toPlainText } from './content'
 
 function protectedMessage(message: ImMessage): boolean {
   return String(message.is_need_read_receipt) === 'true' || String(message.is_delete_after_read) === 'true' || [66, 67].includes(Number(message.msg_type))
+}
+
+/**
+ * 原版 `getMultiSelMsgs` 把每条内层消息的 content 统一转成字符串再上传
+ * （`postCombineForwardMsgs(i.msgs)`）；服务端的明细接口按 String 解析，
+ * 直接传对象会 400。文本本身就是字符串，只有图片/文件/富文本/卡片等需要序列化。
+ */
+function encodeContent(value: any): any {
+  return typeof value === 'string' || value === undefined || value === null ? value : JSON.stringify(value)
+}
+
+/** 原版记录行自带 `brief`（`发送人:摘要`），接收端据此渲染聊天记录列表。 */
+function briefOf(message: ImMessage): string {
+  const type = Number(message.msg_type)
+  let content = message.content
+  if (typeof content === 'string' && type !== MsgType.TEXT && type !== MsgType.RICHTEXT) {
+    try { content = JSON.parse(content) } catch { /* 非 JSON 文本按原样展示 */ }
+  }
+  return `${message.from_name || ''}:${toPlainText(type, content)}`
 }
 function validateForward(message: ImMessage, depth = 0) {
   if (protectedMessage(message)) throw new Error('记录中含受保护或已撤回消息，不可转发')
@@ -14,7 +34,7 @@ function validateForward(message: ImMessage, depth = 0) {
 }
 
 /** 保留原发送人、附件与引用快照，不携带本机投递状态。 */
-export function forwardEnvelope(messages: ImMessage[], known: ImMessage[] = []) {
+export function forwardEnvelope(messages: ImMessage[], known: ImMessage[] = [], talkWithType = 2) {
   if (!messages.length) throw new Error('请先选择消息或文件')
   const ordered = [...messages].sort((a, b) => Number(a.send_time) - Number(b.send_time))
   const byId = new Map(known.map(message => [message.msg_id, message]))
@@ -31,9 +51,11 @@ export function forwardEnvelope(messages: ImMessage[], known: ImMessage[] = []) 
     const masked = !!source && protectedMessage(source)
     const cyclic = !!source && nextPath.has(source.msg_id)
     const replyType = masked || cyclic ? MsgType.TEXT : source?.msg_type || message.reply_msg_type
-    const replyContent = masked ? '[受保护消息]' : cyclic ? '[引用原消息]' : cleanContent(Number(replyType), source?.content ?? message.reply_content, depth + 1, nextPath)
+    const replyContent = masked ? '[受保护消息]' : cyclic ? '[引用原消息]' : encodeContent(cleanContent(Number(replyType), source?.content ?? message.reply_content, depth + 1, nextPath))
     return {
-      msg_id: message.msg_id, msg_type: message.msg_type, content: cleanContent(Number(message.msg_type), message.content, depth, nextPath),
+      msg_id: message.msg_id, msg_type: message.msg_type,
+      content: encodeContent(cleanContent(Number(message.msg_type), message.content, depth, nextPath)),
+      brief: briefOf(message),
       from_id: message.from_id, from_name: message.from_name, from_type: message.from_type,
       to_id: message.to_id, to_name: message.to_name, to_type: message.to_type, send_time: message.send_time,
       ...(message.reply_msg_id ? {
@@ -42,7 +64,7 @@ export function forwardEnvelope(messages: ImMessage[], known: ImMessage[] = []) 
       } : {}),
     }
   }
-  return { brief: '[聊天记录]', from_name: ordered[0].from_name, to_name: ordered[0].to_name, msgs: ordered.map(message => pack(message)) }
+  return { brief: '[聊天记录]', talk_with_type: talkWithType, from_name: ordered[0].from_name, to_name: ordered[0].to_name, msgs: ordered.map(message => pack(message)) }
 
 }
 

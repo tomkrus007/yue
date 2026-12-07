@@ -262,8 +262,9 @@ export class DiskClient {
    * 获取文件下载 URL
    * 原版通过本地 PC 服务 ws://127.0.0.1:pc_port/v1/store/download 中转
    * 复刻版简化：直连 stream 端点
+   * @param version 历史版本号（可选，来自版本列表的 version）
    */
-  getDownloadUrl(fileId: string): string {
+  getDownloadUrl(fileId: string, version?: number | string): string {
     const params = new URLSearchParams({
       fileId,
       access_token: authService.getAccessToken(),
@@ -272,6 +273,9 @@ export class DiskClient {
       deviceId: authService.getDeviceId() || '',
       os: /Mac|iPhone|iPad/.test(navigator.userAgent) ? 'Mac' : 'Windows',
     })
+    if (version !== undefined && version !== null && String(version) !== '') {
+      params.set('version', String(version))
+    }
     return this.apiBase + '/stream/download?' + params.toString()
   }
 

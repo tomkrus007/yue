@@ -260,6 +260,7 @@
                 <button v-if="(disk.currentShareId || disk.searchKeyword) && canPreview(f) && f.permissions?.previewable !== false" class="small" @click.stop="onPreview(f)">预览</button>
                 <button v-if="!disk.currentShareId && canOnlineEdit(f) && f.permissions?.onlineEditable !== false" class="small" @click.stop="onOnlineEdit(f)">在线编辑</button>
                 <button v-if="canShare(f)" class="secondary small" @click.stop="onShare(f)">分享</button>
+                <button v-if="f.type === 'F' && !disk.currentShareId" class="secondary small" @click.stop="onVersions(f)">历史版本</button>
                 <button v-if="f.type === 'F' && f.permissions?.downloadable !== false" class="secondary small" @click.stop="onDownload(f)">下载</button>
                 <button v-if="f.type === 'D' && f.permissions?.downloadable !== false" class="secondary small" @click.stop="onDownloadDir(f)">下载</button>
                 <button v-if="!disk.currentShareId && f.permissions?.deleteable !== false" class="secondary small danger-btn" @click.stop="onDelete(f)">删除</button>
@@ -313,6 +314,13 @@
       @saved="onShareSaved"
     />
 
+    <!-- 文件历史版本：查看 / 下载 / 还原 -->
+    <DiskVersionDialog
+      v-model:open="versionOpen"
+      :item="versionItem"
+      @restored="onVersionRestored"
+    />
+
     <!-- 取消共享 / 删除收到的共享 -->
     <div v-if="pendingRevoke" class="confirm-mask" @click.self="closeRevoke">
       <section class="confirm-dialog" role="alertdialog" aria-modal="true">
@@ -353,6 +361,7 @@ import { ref, computed, nextTick, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import SideNav from '../components/SideNav.vue'
 import ShareDialog from '../components/ShareDialog.vue'
+import DiskVersionDialog from '../components/DiskVersionDialog.vue'
 import { useAuthStore } from '../stores/auth'
 import { useDiskStore, type DiskDrive } from '../stores/disk'
 import { OFFICE_EXT } from '../services/pan-client'
@@ -640,6 +649,19 @@ async function onPreviewShare(s: PanShareItem) {
 }
 
 /* ============ 共享 ============ */
+
+const versionOpen = ref(false)
+const versionItem = ref<DiskFile | null>(null)
+
+function onVersions(f: DiskFile) {
+  versionItem.value = f
+  versionOpen.value = true
+}
+
+/** 还原成功后当前目录里的文件已变，刷新列表与文件信息 */
+async function onVersionRestored() {
+  await disk.refresh()
+}
 
 const notice = ref('')
 const shareOpen = ref(false)

@@ -41,6 +41,11 @@ const paths: Record<string, string> = {
   alignLeft: 'M4 6h16M4 12h10M4 18h16',
   alignCenter: 'M4 6h16M7 12h10M4 18h16',
   alignRight: 'M4 6h16M10 12h10M4 18h16',
+  chevronLeft: 'M15 5l-7 7 7 7',
+  chevronRight: 'M9 5l7 7-7 7',
+  zoomIn: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14M20.5 20.5 16 16M8 11h6M11 8v6',
+  zoomOut: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14M20.5 20.5 16 16M8 11h6',
+  fit: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
 }
 </script>
 

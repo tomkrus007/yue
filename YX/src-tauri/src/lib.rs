@@ -13,6 +13,7 @@ mod db;
 mod component;
 mod app_window;
 mod compose_window;
+mod preview_window;
 mod im_store;
 mod mail;
 mod mail_rules;
@@ -234,6 +235,13 @@ pub fn run() {
                         .state::<compose_window::ComposeWindows>()
                         .forget(window.label());
                 }
+            } else if window.label() == "image-preview" {
+                if let tauri::WindowEvent::Destroyed = event {
+                    window
+                        .app_handle()
+                        .state::<preview_window::PreviewWindows>()
+                        .forget();
+                }
             }
         })
         .setup(|app| {
@@ -264,6 +272,7 @@ pub fn run() {
             app.manage(oab::OabState::default());
             app.manage(component::InstallState::default());
             app.manage(compose_window::ComposeWindows::default());
+            app.manage(preview_window::PreviewWindows::default());
             app.manage(store_upload::UploadSpool::default());
             app.manage(store_download::Downloads::default());
             app.manage(media_stream::MediaStreams::default());
@@ -312,6 +321,7 @@ pub fn run() {
             im_store::im_messages_upsert,
             im_store::im_messages_recent,
             im_store::im_messages_session,
+            im_store::im_messages_before,
             im_store::im_messages_around,
             im_store::im_messages_get,
             im_store::im_messages_delete,
@@ -366,6 +376,9 @@ pub fn run() {
             compose_window::mail_compose_seed,
             compose_window::mail_compose_bind_draft,
             compose_window::mail_compose_close,
+            preview_window::image_preview_open,
+            preview_window::image_preview_seed,
+            preview_window::image_preview_close,
             calendar::calendar_verify,
             calendar::calendar_sync,
             calendar::calendar_events,

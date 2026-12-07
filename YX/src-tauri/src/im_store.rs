@@ -140,6 +140,32 @@ fn session_messages(
     Ok(list)
 }
 
+/// 某会话在 `before`（毫秒，不含）之前的一页消息，用于聊天页向上补历史。
+/// 返回按时间升序，调用方直接 prepend 即可。
+fn session_messages_before(
+    db: &Db,
+    account_id: &str,
+    session_id: &str,
+    before: i64,
+    limit: i64,
+) -> Result<Vec<String>, String> {
+    let mut list = collect_bodies(
+        db,
+        "SELECT body FROM im_messages
+         WHERE account_id = ?1 AND session_id = ?2 AND send_time > 0 AND send_time < ?3
+         ORDER BY send_time DESC, msg_id DESC
+         LIMIT ?4",
+        vec![
+            Value::Text(account_id.to_string()),
+            Value::Text(session_id.to_string()),
+            Value::Integer(before),
+            Value::Integer(limit.clamp(1, 500)),
+        ],
+    )?;
+    list.reverse();
+    Ok(list)
+}
+
 fn messages_around(
     db: &Db,
     account_id: &str,
@@ -825,6 +851,22 @@ pub async fn im_messages_session(
 }
 
 #[tauri::command]
+pub async fn im_messages_before(
+    db: State<'_, Db>,
+    account_id: String,
+    session_id: String,
+    before: i64,
+    limit: i64,
+) -> Result<Vec<String>, String> {
+    let db = db.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        session_messages_before(&db, &account_id, &session_id, before, limit)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn im_messages_around(
     db: State<'_, Db>,
     account_id: String,
@@ -1010,6 +1052,13 @@ mod tests {
         assert_eq!(around.len(), 2);
         assert!(around[0].contains(r#""msg_id":"a""#));
         assert!(around[1].contains(r#""msg_id":"b""#));
+
+        // 向上补历史：不含 before 本身，按时间升序返回
+        let older = session_messages_before(&db, "me", "g1", 200, 10).unwrap();
+        assert_eq!(older.len(), 1);
+        assert!(older[0].contains(r#""msg_id":"a""#));
+        assert!(session_messages_before(&db, "me", "g1", 100, 10).unwrap().is_empty());
+        assert!(session_messages_before(&db, "me", "g2", 300, 10).unwrap().is_empty());
     }
 
     #[test]

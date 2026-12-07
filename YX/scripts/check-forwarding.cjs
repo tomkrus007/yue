@@ -17,6 +17,12 @@ const mocks = new Map([
 ]);
 const external = {
   vue, 'vue-router': {useRouter: () => ({push() {}})}, '@tauri-apps/plugin-opener': {openUrl: async () => {}},
+  json5: require('json5'),
+  pinia: require('pinia'),
+  '@tauri-apps/api/core': { invoke: async () => { throw new Error('本回归不得调用原生命令'); }, Channel: class {} },
+  '@tauri-apps/api/event': { listen: async () => () => {}, emit: async () => {} },
+  '@tauri-apps/api/window': { getCurrentWindow: () => ({}) },
+  '@tauri-apps/plugin-http': { fetch: async () => { throw new Error('本回归不得发起 HTTP'); } },
 };
 function requireFrom(file, id) {
   if (external[id]) return external[id];
@@ -64,13 +70,22 @@ console.log('转发时间顺序、消息身份、去本机状态与普通/保护
 const attachment = message('file', {msg_type: 3, content: {download_url: 'file-key', file_name: '预算.xlsx', size: 1024}, __delivery: {state: 'pending'}, __error: '本机失败'});
 const nested = message('nested', {msg_type: 24, content: {brief: '[聊天记录]', msgs: [attachment]}});
 const nestedEnvelope = forwardEnvelope([nested]);
-assert.deepEqual(nestedEnvelope.msgs[0].content.msgs[0].content, attachment.content, '嵌套附件存储标识、名称与大小必须完整保留');
-assert.equal(nestedEnvelope.msgs[0].content.msgs[0].__delivery, undefined, '嵌套明细不得泄露本机投递状态');
-assert.equal(nestedEnvelope.msgs[0].content.msgs[0].__error, undefined);
+assert.equal(typeof nestedEnvelope.msgs[0].content, 'string', '内层合并记录 content 必须按原版序列化为字符串');
+const nestedContent = JSON.parse(nestedEnvelope.msgs[0].content);
+assert.deepEqual(nestedContent.msgs[0].content, JSON.stringify(attachment.content), '嵌套附件存储标识、名称与大小必须完整保留');
+assert.equal(nestedContent.msgs[0].__delivery, undefined, '嵌套明细不得泄露本机投递状态');
+assert.equal(nestedContent.msgs[0].__error, undefined);
 assert.ok(attachment.__delivery, '清理转发副本不得改动本机原消息');
+assert.equal(nestedEnvelope.msgs[0].brief, '发送人:[聊天记录]（1 条）', '记录行必须带接收端可用的 brief');
+assert.equal(nestedEnvelope.talk_with_type, 2, '外层内容需带接收会话类型');
 const nestedQuote = message('nested-quote', {reply_msg_id: 'nested'});
 const quotedNested = forwardEnvelope([nestedQuote], [nested]);
-assert.equal(quotedNested.msgs[0].reply_content.msgs[0].__delivery, undefined, '合并记录引用快照同样清理本机字段');
+const quotedNestedReply = JSON.parse(quotedNested.msgs[0].reply_content);
+assert.equal(quotedNestedReply.msgs[0].__delivery, undefined, '合并记录引用快照同样清理本机字段');
+const fileEnvelope = forwardEnvelope([attachment]);
+assert.equal(typeof fileEnvelope.msgs[0].content, 'string', '文件消息 content 必须序列化为字符串，服务端明细接口按 String 解析');
+assert.deepEqual(JSON.parse(fileEnvelope.msgs[0].content), attachment.content);
+assert.equal(fileEnvelope.msgs[0].brief, '发送人:[文件] 预算.xlsx');
 for (const type of [66, 67]) assert.throws(() => forwardEnvelope([message('recalled', {msg_type: type})]), /撤回|保护/);
 for (const flag of ['is_need_read_receipt', 'is_delete_after_read']) {
   const forbidden = message('forbidden', {[flag]: 'true', content: '不能外发'});

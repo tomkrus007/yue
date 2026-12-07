@@ -221,6 +221,7 @@
             @drop.prevent="onDrop"
           >
             <button v-if="messageWindowStart > 0" class="secondary small" @click="showEarlierMessages">显示更早已加载的消息（{{ messageWindowStart }} 条）</button>
+            <span v-else-if="olderLoading" class="older-loading" role="status">正在加载更早的消息…</span>
             <div
               v-for="m in visibleMessages"
               :key="m.msg_id"
@@ -455,8 +456,6 @@
       @confirm="confirmMeetingInvitees"
     />
 
-    <ImageGallery v-if="previewUrl" :images="galleryImages" :initial-index="galleryIndex" :initial-url="previewUrl" :initial-name="previewName" @close="previewUrl = ''" />
-
     <!-- 应用日志：协议 + 登录 + console + 未捕获异常 -->
     <aside v-if="showLogs" class="log-panel">
       <div class="panel-header">
@@ -516,9 +515,8 @@ import PaneResizer from '../components/PaneResizer.vue'
 import ChatDrawer from '../components/ChatDrawer.vue'
 import MessageBubble from '../components/MessageBubble.vue'
 import ContactAvatar from '../components/ContactAvatar.vue'
-import ImageGallery from '../components/ImageGallery.vue'
 import { OFFICIAL_FACES } from '../services/im/official-face'
-import { appLog, clearLogs } from '../services/app-log'
+import { appLog, clearLogs, logEvent } from '../services/app-log'
 import ReplyThread from '../components/ReplyThread.vue'
 import FavoritesModal from '../components/FavoritesModal.vue'
 import type { FavoriteMessageLocation } from '../services/im/favorites'
@@ -535,6 +533,7 @@ import type { PickedMember } from '../components/MemberPicker.vue'
 import { groupService } from '../services/group-client'
 import { FromType } from '../services/im/types'
 import { useWeMeetStore } from '../stores/wemeet'
+import { openImagePreviewWindow } from '../services/previewWindow'
 
 const auth = useAuthStore()
 const im = useImStore()
@@ -572,11 +571,15 @@ const allVisibleMessages = computed(() => dedupeMeetingCards(
   im.currentMessages.filter(m => !messageState.value[m.msg_id]?.deleted),
 ))
 const messageWindowEndId = ref('')
+/** 聊天页默认只渲染最近 300 条；向上补历史时临时放宽，回到最新再收紧。 */
+const MESSAGE_RENDER_WINDOW = 300
+const MESSAGE_RENDER_LIMIT = 1500
+const messageWindowSize = ref(MESSAGE_RENDER_WINDOW)
 const messageWindowEnd = computed(() => {
   const index = messageWindowEndId.value ? allVisibleMessages.value.findIndex(message => message.msg_id === messageWindowEndId.value) : -1
   return index < 0 ? allVisibleMessages.value.length : index + 1
 })
-const messageWindowStart = computed(() => Math.max(0, messageWindowEnd.value - 300))
+const messageWindowStart = computed(() => Math.max(0, messageWindowEnd.value - messageWindowSize.value))
 const visibleMessages = computed(() => allVisibleMessages.value.slice(messageWindowStart.value, messageWindowEnd.value))
 const favoriteLocations = computed<FavoriteMessageLocation[]>(() => im.messages.map(message => ({ ...message, sessionName: im.sessions.find(session => session.id === message.sessionId)?.name || message.to_name || message.from_name })))
 watch(messageState, value => localStorage.setItem(messageStateKey, JSON.stringify(value)), { deep: true })
@@ -639,6 +642,8 @@ const locating = ref(false)
 const highlightedMessageId = ref('')
 const nearBottom = ref(true)
 const newMessageCount = ref(0)
+/** 顶部补历史进行中，避免同一次滚动反复触发。 */
+const olderLoading = ref(false)
 /** 顶部回顶按钮只在离开顶部一定距离后出现，避免长会话里一直浮着。 */
 const showScrollTop = ref(false)
 const latestButtonTitle = computed(() => newMessageCount.value ? `${newMessageCount.value} 条新消息 · 返回最新消息` : '返回最新消息')
@@ -764,9 +769,54 @@ function onMessageScroll() {
   nearBottom.value = atLatest && element.scrollHeight - element.scrollTop - element.clientHeight < 80
   if (nearBottom.value) { messageWindowEndId.value = ''; newMessageCount.value = 0 }
   else if (!messageWindowEndId.value) messageWindowEndId.value = visibleMessages.value[visibleMessages.value.length - 1]?.msg_id || ''
+  if (element.scrollTop < 120 && !nearBottom.value) void loadOlderNearTop()
+}
+
+/**
+ * 滚到顶部附近时补更早的历史：本地库优先，翻完再回源服务端。
+ * 合并后先把视口锚回原来的消息，再放宽渲染窗口，避免内容突然跳走。
+ */
+async function loadOlderNearTop() {
+  const element = msgList.value
+  const sessionId = im.currentSessionId
+  if (olderLoading.value || im.loadingHistory || !sessionId || !element) return
+  // 整段历史扫描在跑时不再并发翻页，避免两个游标重复请求
+  if (im.historyProgress[sessionId]?.running) return
+  // 内存里还有被渲染窗口挡住的更早消息，先放出来，不必请求
+  if (messageWindowStart.value > 0) { showEarlierMessages(); return }
+  if (im.olderHistoryComplete(sessionId)) return
+  // 固定窗口底端，合并期间渲染内容不变，视口才锚得住
+  if (!messageWindowEndId.value) messageWindowEndId.value = visibleMessages.value[visibleMessages.value.length - 1]?.msg_id || ''
+  const height = element.scrollHeight
+  const top = element.scrollTop
+  olderLoading.value = true
+  try {
+    let added = 0
+    try {
+      added = await im.loadOlderHistory(sessionId)
+    } catch (error) {
+      if (im.currentSessionId === sessionId) {
+        actionError.value = '加载更早历史失败：' + (error instanceof Error ? error.message : '未知错误').replace(/https?:\/\/[^\s)]+/g, '[请求地址]')
+      }
+      return
+    }
+    if (im.currentSessionId !== sessionId || !added) return
+    // 渲染条数到上限后不再放宽窗口，改为滑动一页，避免一直堆 DOM
+    const rendered = Math.min(messageWindowEnd.value, messageWindowSize.value + added)
+    if (rendered <= MESSAGE_RENDER_LIMIT) {
+      messageWindowSize.value += added
+      await nextTick()
+      if (msgList.value) msgList.value.scrollTop = top + (msgList.value.scrollHeight - height)
+    } else {
+      showEarlierMessages()
+    }
+  } finally {
+    olderLoading.value = false
+  }
 }
 async function scrollToLatest() {
   messageWindowEndId.value = ''
+  messageWindowSize.value = MESSAGE_RENDER_WINDOW
   nearBottom.value = true
   newMessageCount.value = 0
   await nextTick()
@@ -1020,8 +1070,11 @@ function onGroupChatCreated(group: { id: string; name: string }) {
   im.openChat(group.id, group.name, FromType.GROUP)
   im.loadContacts()
 }
-const previewUrl = ref('')
-const previewName = ref('')
+/** 预览窗口标题跟当前会话走，多窗口时一眼能认出来源。 */
+const previewWindowTitle = computed(() => {
+  const s = im.currentSession
+  return s ? `${s.name} · 图片预览` : '图片预览'
+})
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 
 /**
@@ -1235,6 +1288,7 @@ watch(
     showScrollTop.value = false
     replyThreadId.value = ''
     messageWindowEndId.value = ''
+    messageWindowSize.value = MESSAGE_RENDER_WINDOW
     highlightedMessageId.value = ''
     drawerOpen.value = false
     drawerAllowed.value = false
@@ -1464,8 +1518,6 @@ function loadRecent() {
   im.loadHistory(s.id).catch(() => {})
 }
 
-const galleryImages = ref<ImageMeta[]>([])
-const galleryIndex = ref(0)
 function openPreview(payload: { url: string; name: string; image?: ImageMeta }) {
   const images: ImageMeta[] = []
   function collect(type: number, content: unknown, depth = 0) {
@@ -1477,13 +1529,14 @@ function openPreview(payload: { url: string; name: string; image?: ImageMeta }) 
   for (const message of allVisibleMessages.value) if (!protectedMessage(message)) collect(Number(message.msg_type), message.content)
   let index = payload.image ? images.findIndex(image => image.downloadUrl === payload.image!.downloadUrl && image.fileName === payload.image!.fileName) : -1
   if (index < 0) {
-    images.unshift(payload.image || { fileName: payload.name, downloadUrl: payload.url, extension: '', size: 0 })
+    if (!payload.image) return
+    images.unshift(payload.image)
     index = 0
   }
-  galleryImages.value = images
-  galleryIndex.value = index
-  previewUrl.value = payload.url
-  previewName.value = payload.name
+  // 预览放在独立窗口里，主窗口的 blob URL 不能跨窗口用，所以只交元数据由窗口自己取图。
+  void openImagePreviewWindow(previewWindowTitle.value, { images, index }).catch((e: any) => {
+    logEvent('预览窗口', `打开图片预览失败：${e?.message || e}`, 'error')
+  })
 }
 </script>
 
@@ -1706,6 +1759,7 @@ function openPreview(payload: { url: string; name: string; image?: ImageMeta }) 
 .msg-avatar:hover { box-shadow: 0 0 0 2px var(--primary-soft); }
 .msg-name { font-size: 11px; color: var(--text-muted); margin-bottom: 3px; }
 .history-btn { margin-top: 10px; }
+.older-loading { display: block; padding: 6px 12px; text-align: center; color: var(--text-muted); font-size: 12px; }
 
 .composer {
   position: relative;
