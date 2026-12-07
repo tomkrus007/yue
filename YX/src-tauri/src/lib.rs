@@ -408,6 +408,7 @@ pub fn run() {
             store_download::attachment_download_commit,
             store_download::attachment_download_cancel,
             store_download::attachment_download_open,
+            store_download::download_open_folder,
             store_download::attachment_transcode,
             store_download::media_codec_support,
             media_stream::media_stream_open,

@@ -1,8 +1,10 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { authService } from '../services/auth'
 import { getServerPaths } from '../services/config'
+import { downloadDiskTree } from '../services/disk-download'
 import {
   clearInvalidShares,
   createFolder,
@@ -43,6 +45,21 @@ export interface DiskDrive {
   classId?: string
 }
 
+/** 目录下载（整棵树保存到本机）的状态 */
+export interface DirDownloadState {
+  name: string
+  phase: 'scanning' | 'downloading' | 'done' | 'failed' | 'cancelled'
+  done: number
+  total: number
+  current: string
+  failed: number
+  /** 失败明细（最多保留 20 条），用于状态条悬浮提示 */
+  failures: Array<{ name: string; error: string }>
+  /** 落地的相对目录，完成后用于打开 */
+  folder: string
+  error: string
+}
+
 export const useDiskStore = defineStore('disk', () => {
   const drives = ref<DiskDrive[]>([])
   const currentDrive = ref<DiskDrive | null>(null)
@@ -69,6 +86,9 @@ export const useDiskStore = defineStore('disk', () => {
   const searchType = ref<1 | 2>(1)
   /** all = 整个云盘，current = 当前文件夹 */
   const searchScope = ref<'all' | 'current'>('all')
+  /** 目录下载状态；同一时间只跑一个 */
+  const dirDownload = ref<DirDownloadState | null>(null)
+  let dirDownloadController: AbortController | null = null
   const searchHasMore = computed(
     () => !!searchKeyword.value && files.value.length < searchTotal.value,
   )
@@ -650,6 +670,102 @@ export const useDiskStore = defineStore('disk', () => {
     }
   }
 
+  /**
+   * 目录下载：递归保存整个目录树到「下载目录/YX/<目录名>」。
+   * 共享目录同样支持，列目录与取下载地址都带当前分享头。
+   */
+  async function downloadDir(dir: DiskFile) {
+    if (dir.type !== 'D') return
+    await runDirDownload({ id: dir.id, name: dir.name }, currentShareId.value || undefined)
+  }
+
+  /** 共享给我：直接下载整条目录分享（不需要先进入） */
+  async function downloadShareDir(share: PanShareItem) {
+    if (share.resourceType !== 'D') return
+    await runDirDownload({ id: share.resourceId, name: share.title }, share.id)
+  }
+
+  async function runDirDownload(target: { id: string; name: string }, shareId: string | undefined) {
+    if (dirDownloadController) {
+      error.value = '已有目录正在下载，请等待完成或先取消'
+      return
+    }
+    error.value = ''
+    dirDownload.value = {
+      name: target.name,
+      phase: 'scanning',
+      done: 0,
+      total: 0,
+      current: '',
+      failed: 0,
+      failures: [],
+      folder: '',
+      error: '',
+    }
+    // 必须通过 ref 里的响应式代理改字段，直接改原始对象不会触发界面更新。
+    const state = dirDownload.value
+    const controller = new AbortController()
+    dirDownloadController = controller
+    try {
+      const result = await downloadDiskTree(target, {
+        shareId,
+        signal: controller.signal,
+        onFound: (total) => {
+          state.phase = 'downloading'
+          state.total = total
+        },
+        onProgress: (progress) => {
+          state.done = progress.done
+          state.current = progress.current
+          state.failed = progress.failed
+        },
+      })
+      state.folder = result.folder
+      state.done = result.files
+      state.failed = result.failed.length
+      state.failures = result.failed.slice(0, 20)
+      state.current = ''
+      if (result.failed.length && !result.files) {
+        // 全部失败（如签名地址不可达）时不显示「已完成」，直接给出首个失败原因。
+        state.phase = 'failed'
+        state.error = result.failed[0]!.error
+      } else {
+        state.phase = 'done'
+      }
+    } catch (e: any) {
+      const message = String(e?.message || e)
+      if (controller.signal.aborted || message.includes('账号已切换')) {
+        state.phase = 'cancelled'
+      } else {
+        state.phase = 'failed'
+        state.error = message.replace(/https?:\/\/[^\s)]+/g, '[请求地址]')
+      }
+    } finally {
+      if (dirDownloadController === controller) dirDownloadController = null
+    }
+  }
+
+  function cancelDirDownload() {
+    dirDownloadController?.abort()
+  }
+
+  /** 关闭已完成/已取消/失败的状态条；下载中不允许关闭 */
+  function dismissDirDownload() {
+    if (dirDownloadController) return
+    dirDownload.value = null
+  }
+
+  /** 打开目录下载的落地目录 */
+  async function openDownloadFolder() {
+    const folder = dirDownload.value?.folder
+    if (!folder) return
+    try {
+      await invoke('download_open_folder', { subdir: folder })
+    } catch (e: any) {
+      error.value = '打开下载目录失败：' + (e?.message || String(e))
+    }
+  }
+
   /** 预览：自己的文件与共享里的文件走同一入口，地址来源不同 */
   async function preview(file: DiskFile) {
     error.value = ''
@@ -747,6 +863,12 @@ export const useDiskStore = defineStore('disk', () => {
     onlineEdit,
     download,
     downloadShare,
+    downloadDir,
+    downloadShareDir,
+    cancelDirDownload,
+    dismissDirDownload,
+    openDownloadFolder,
+    dirDownload,
     preview,
     previewShare,
     saveShare,

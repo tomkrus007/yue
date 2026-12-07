@@ -37,6 +37,19 @@ pub fn safe_name(name: &str) -> String {
     let cleaned = cleaned.trim().trim_matches('.');
     if cleaned.is_empty() { "文件".into() } else { cleaned.into() }
 }
+/// 目录下载的子目录：只接受「/」分隔的相对层级，逐段清洗后拼接。
+/// 空串返回 None（落在下载根目录），含 `.`/`..` 等异常段直接拒绝。
+fn safe_relative(subdir: &str) -> Result<Option<PathBuf>, String> {
+    let segments: Vec<&str> = subdir.split('/').filter(|segment| !segment.is_empty()).collect();
+    if segments.is_empty() { return Ok(None); }
+    if segments.len() > 32 { return Err("下载子目录层级过深".into()); }
+    let mut path = PathBuf::new();
+    for segment in segments {
+        if segment == "." || segment == ".." { return Err("下载子目录无效".into()); }
+        path.push(safe_name(segment));
+    }
+    Ok(Some(path))
+}
 fn reserve_path(directory: &Path, name: &str) -> Result<PathBuf, String> {
     let name = safe_name(name);
     let original = Path::new(&name);
@@ -57,6 +70,8 @@ fn reserve_path(directory: &Path, name: &str) -> Result<PathBuf, String> {
 pub fn cleanup_stale(directory: &Path) {
     let Ok(entries) = std::fs::read_dir(directory) else { return; };
     for entry in entries.flatten() {
+        // 目录下载会建子目录，残留的临时分片也要一并清掉；不跟随符号链接。
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) { cleanup_stale(&entry.path()); continue; }
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let Some(remainder) = name.strip_prefix('.').and_then(|name| name.strip_suffix(".yx-part")) else { continue; };
@@ -76,14 +91,19 @@ pub fn download_dir(app: &tauri::AppHandle, db: &Db) -> PathBuf {
 }
 
 #[tauri::command]
-pub async fn attachment_download_begin(app: tauri::AppHandle, db: State<'_, Db>, state: State<'_, Downloads>, id: String, name: String, total: Option<u64>) -> Result<(), String> {
+pub async fn attachment_download_begin(app: tauri::AppHandle, db: State<'_, Db>, state: State<'_, Downloads>, id: String, name: String, total: Option<u64>, subdir: Option<String>) -> Result<(), String> {
     let directory = download_dir(&app, &db);
-    begin_download(&state, &directory, id, name, total).await
+    begin_download(&state, &directory, id, name, total, subdir.as_deref()).await
 }
-async fn begin_download(state: &Downloads, directory: &Path, id: String, name: String, total: Option<u64>) -> Result<(), String> {
+async fn begin_download(state: &Downloads, directory: &Path, id: String, name: String, total: Option<u64>, subdir: Option<&str>) -> Result<(), String> {
     safe_id(&id)?;
     if state.active.lock().map_err(|_| "下载状态不可用")?.contains_key(&id) { return Err("下载已存在".into()); }
-    tokio::fs::create_dir_all(directory).await.map_err(|_| "无法创建下载目录")?;
+    // 目录下载把整棵树落在「下载目录/<目录名>/…」，单文件下载 subdir 为空。
+    let directory = match subdir.map(safe_relative).transpose()? {
+        Some(Some(relative)) => directory.join(relative),
+        _ => directory.to_path_buf(),
+    };
+    tokio::fs::create_dir_all(&directory).await.map_err(|_| "无法创建下载目录")?;
     let destination = reserve_path(&directory, &name)?;
     let path = directory.join(format!(".{id}.{}.yx-part", destination.file_name().unwrap_or_default().to_string_lossy()));
     let file = match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await {
@@ -152,6 +172,16 @@ pub fn attachment_download_open(app: tauri::AppHandle, state: State<'_, Download
     app.opener().open_path(path.to_string_lossy(), None::<&str>).map_err(|_| "无法打开下载文件，请在下载目录手动打开".into())
 }
 
+/// 打开下载目录（目录下载完成后定位到落地的子目录）。
+#[tauri::command]
+pub fn download_open_folder(app: tauri::AppHandle, db: State<'_, Db>, subdir: Option<String>) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let mut path = download_dir(&app, &db);
+    if let Some(Some(relative)) = subdir.map(|value| safe_relative(&value)).transpose()? { path = path.join(relative); }
+    if !path.is_dir() { return Err("下载目录不存在".into()); }
+    app.opener().open_path(path.to_string_lossy(), None::<&str>).map_err(|_| "无法打开下载目录".into())
+}
+
 #[tauri::command]
 pub fn media_codec_support(app: tauri::AppHandle, db: State<'_, Db>) -> bool { ffmpeg_path(&app, &db).is_some() }
 fn ffmpeg_path(app: &tauri::AppHandle, db: &Db) -> Option<PathBuf> {
@@ -201,6 +231,10 @@ mod tests {
         assert_eq!(safe_name("../../a.txt"), "a.txt");
         assert_eq!(safe_name("..\\..\\b.txt"), "b.txt");
         assert!(safe_id("../escape").is_err());
+        assert_eq!(safe_relative("").unwrap(), None);
+        assert_eq!(safe_relative("a/b").unwrap(), Some(PathBuf::from("a/b")));
+        assert!(safe_relative("../escape").is_err());
+        assert!(safe_relative("a/../../escape").is_err());
         let first = reserve_path(&dir, "a.txt").unwrap();
         std::fs::write(&first, b"existing").unwrap();
         let second = reserve_path(&dir, "a.txt").unwrap();
@@ -212,7 +246,7 @@ mod tests {
     async fn ordered_chunks_commit_and_cancel_cleanup() {
         let dir = std::env::temp_dir().join(format!("yx-download-chunks-{}", std::process::id()));
         let state = Downloads::default();
-        begin_download(&state, &dir, "complete".into(), "测试.bin".into(), Some(6)).await.unwrap();
+        begin_download(&state, &dir, "complete".into(), "测试.bin".into(), Some(6), None).await.unwrap();
         assert!(write_chunk(&state, "complete", 1, b"wrong").await.is_err());
         assert_eq!(write_chunk(&state, "complete", 0, b"abc").await.unwrap(), 3);
         assert!(commit_download(&state, "complete".into()).await.is_err());
@@ -220,14 +254,14 @@ mod tests {
         assert!(write_chunk(&state, "complete", 6, b"overflow").await.is_err());
         let result = commit_download(&state, "complete".into()).await.unwrap();
         assert_eq!(tokio::fs::read(result.path).await.unwrap(), b"abcdef");
-        begin_download(&state, &dir, "cancel".into(), "取消.bin".into(), None).await.unwrap();
+        begin_download(&state, &dir, "cancel".into(), "取消.bin".into(), None, Some("目录/子目录")).await.unwrap();
         write_chunk(&state, "cancel", 0, b"partial").await.unwrap();
         cancel_download(&state, "cancel".into()).await.unwrap();
         assert!(write_chunk(&state, "cancel", 7, b"late").await.is_err());
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        begin_download(&state, &dir, "stale".into(), "残留.bin".into(), Some(10)).await.unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        begin_download(&state, &dir, "stale".into(), "残留.bin".into(), Some(10), None).await.unwrap();
         cleanup_stale(&dir);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

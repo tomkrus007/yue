@@ -105,6 +105,37 @@
         <button class="small" @click="onMkdir">创建</button>
       </div>
 
+      <!-- 目录下载：整棵树保存到本机下载目录 -->
+      <div v-if="disk.dirDownload" class="dir-download-bar">
+        <template v-if="disk.dirDownload.phase === 'scanning'">
+          <span>正在统计「{{ disk.dirDownload.name }}」中的文件…</span>
+          <button class="secondary small" @click="disk.cancelDirDownload()">取消</button>
+        </template>
+        <template v-else-if="disk.dirDownload.phase === 'downloading'">
+          <span>
+            正在下载「{{ disk.dirDownload.name }}」：{{ disk.dirDownload.done }} / {{ disk.dirDownload.total }} 个文件
+          </span>
+          <span v-if="disk.dirDownload.current" class="dir-download-current">{{ disk.dirDownload.current }}</span>
+          <span v-if="disk.dirDownload.failed" class="dir-download-failed" :title="dirDownloadFailures">{{ disk.dirDownload.failed }} 个失败</span>
+          <button class="secondary small" @click="disk.cancelDirDownload()">取消</button>
+        </template>
+        <template v-else>
+          <span v-if="disk.dirDownload.phase === 'done'" :title="dirDownloadFailures">
+            已下载「{{ disk.dirDownload.name }}」到下载目录（{{ disk.dirDownload.done }} 个文件<template v-if="disk.dirDownload.failed">，{{ disk.dirDownload.failed }} 个失败</template>）
+          </span>
+          <span v-else-if="disk.dirDownload.phase === 'cancelled'">
+            已取消「{{ disk.dirDownload.name }}」的下载
+          </span>
+          <span v-else class="dir-download-failed">
+            下载「{{ disk.dirDownload.name }}」失败：{{ disk.dirDownload.error }}
+          </span>
+          <button v-if="disk.dirDownload.phase === 'done'" class="small" @click="disk.openDownloadFolder()">
+            打开文件夹
+          </button>
+          <button class="secondary small" @click="disk.dismissDirDownload()">关闭</button>
+        </template>
+      </div>
+
       <div v-if="disk.error" class="error">{{ disk.error }}</div>
       <div v-if="notice" class="notice">
         {{ notice }}
@@ -183,6 +214,7 @@
               <td class="ops">
                 <template v-if="isShareValid(s) && s.resourceType === 'D'">
                   <button class="small" @click.stop="onOpenShare(s)">进入</button>
+                  <button v-if="s.permissions?.downloadable !== false" class="secondary small" @click.stop="onDownloadShareDir(s)">下载</button>
                   <button v-if="s.permissions?.downloadable !== false" class="secondary small" @click.stop="askTransfer(s)">转存</button>
                 </template>
                 <template v-else-if="isShareValid(s)">
@@ -229,6 +261,7 @@
                 <button v-if="!disk.currentShareId && canOnlineEdit(f) && f.permissions?.onlineEditable !== false" class="small" @click.stop="onOnlineEdit(f)">在线编辑</button>
                 <button v-if="canShare(f)" class="secondary small" @click.stop="onShare(f)">分享</button>
                 <button v-if="f.type === 'F' && f.permissions?.downloadable !== false" class="secondary small" @click.stop="onDownload(f)">下载</button>
+                <button v-if="f.type === 'D' && f.permissions?.downloadable !== false" class="secondary small" @click.stop="onDownloadDir(f)">下载</button>
                 <button v-if="!disk.currentShareId && f.permissions?.deleteable !== false" class="secondary small danger-btn" @click.stop="onDelete(f)">删除</button>
               </td>
             </tr>
@@ -347,6 +380,10 @@ const activeUploads = computed(
 )
 const isMyShareRoot = computed(
   () => disk.currentDrive?.kind === 'myshare' && !disk.currentShareId,
+)
+/** 目录下载失败明细：状态条上的悬浮提示 */
+const dirDownloadFailures = computed(() =>
+  (disk.dirDownload?.failures || []).map((f) => `${f.name}：${f.error}`).join('\n'),
 )
 /** 共享给我 / 我的共享没有 pan 文档索引，不提供服务端搜索 */
 const canServerSearch = computed(
@@ -592,6 +629,10 @@ async function onOpenShare(s: PanShareItem) {
 
 async function onDownloadShare(s: PanShareItem) {
   await disk.downloadShare(s)
+}
+
+async function onDownloadShareDir(s: PanShareItem) {
+  await disk.downloadShareDir(s)
 }
 
 async function onPreviewShare(s: PanShareItem) {
@@ -874,6 +915,10 @@ async function onDownload(f: DiskFile) {
   await disk.download(f)
 }
 
+async function onDownloadDir(f: DiskFile) {
+  await disk.downloadDir(f)
+}
+
 async function onOnlineEdit(f: DiskFile) {
   await disk.onlineEdit(f)
 }
@@ -1027,6 +1072,18 @@ function fmtExpire(t?: number | string | null): string {
   padding: 10px 20px; background: var(--bg-subtle); border-bottom: 1px solid var(--border);
   display: flex; gap: 8px;
 }
+
+/* 目录下载进度：与上传提示同一条视觉层级 */
+.dir-download-bar {
+  padding: 8px 20px; background: var(--bg-subtle); border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; gap: 10px;
+  font-size: 12px; color: var(--text-muted);
+}
+.dir-download-bar span { min-width: 0; }
+.dir-download-current {
+  flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dir-download-failed { color: var(--danger); }
 
 .error { margin: 12px 20px; padding: 8px 12px; background: var(--danger-soft); color: var(--danger); border-radius: 6px; }
 .notice {

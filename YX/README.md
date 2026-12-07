@@ -148,6 +148,7 @@ sudo launchctl bootout system/com.legendsec.trustdservice
 - 目录内即时筛选（按名称/扩展名过滤文档与子目录，不区分大小写），并显示条目总数及目录/文件数量
 - 云盘搜索（`panIndexServerUri /v2/search`，支持文件名/全文、整个云盘/当前文件夹；结果显示所在位置、支持加载更多，目录可打开，文件和目录都能定位到所在文件夹）
 - 文件下载（`/openapi/stream/download`，302 到 S3 签名地址）
+- 目录下载：递归列出目录树后逐文件保存到本机「下载目录/YX/<目录名>/…」（pan 没有打包下载接口，不生成 zip），带进度、取消、失败计数，完成后可打开落地文件夹；共享给我里的目录同样支持
 - 在线编辑（优先 `panDocUri /v1/doc/open`；仅旧 openapi 的历史文件退回 `driveWpsUri /v1/api/file/wps3rd`）
 - 团队盘入口按 `taskUri /v1/group/formal/page` 列出全部正式团队群（分页拉全），进入后按 groupId 浏览；旧实现走 `/openapi/team/list?filter={"onlyMember":true}`，只返回单独创建的云盘团队，团队数量远少于原版
 - 部门盘入口按 `panServerUri /v1/principals/departments` 列出用户可见的部门链；旧 `/openapi/org/list` 加 `fileNotEmpty` 会漏掉仍有文档的上级部门
