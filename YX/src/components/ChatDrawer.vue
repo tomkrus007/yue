@@ -7,18 +7,18 @@
 
     <div class="drawer-tabs">
       <button
-        :class="['tab', { on: tab === 'task' }]"
-        @click="switchTab('task')"
-      >
-        团队任务
-        <i v-if="taskCount">{{ taskCount }}</i>
-      </button>
-      <button
         :class="['tab', { on: tab === 'doc' }]"
         @click="switchTab('doc')"
       >
         团队文档
         <i v-if="panItems.length">{{ panItems.length }}</i>
+      </button>
+      <button
+        :class="['tab', { on: tab === 'task' }]"
+        @click="switchTab('task')"
+      >
+        团队任务
+        <i v-if="taskCount">{{ taskCount }}</i>
       </button>
     </div>
 
@@ -70,6 +70,18 @@
         <input ref="uploadInput" type="file" multiple hidden @change="onUploadChange" />
       </div>
 
+      <div v-if="dirJob" class="dir-job">
+        <span class="dir-job-text" :title="dirJob.error">{{ dirJobText }}</span>
+        <button
+          v-if="dirJob.phase === 'scanning' || dirJob.phase === 'downloading'"
+          class="pan-btn"
+          @click="cancelDirDownload"
+        >
+          取消
+        </button>
+        <button v-else class="pan-btn" @click="dirJob = null">关闭</button>
+      </div>
+
       <div v-if="panLoading" class="d-empty">加载中…</div>
       <div v-else-if="panError" class="d-empty err">{{ panError }}</div>
       <div v-else-if="!panItems.length" class="d-empty">这个文件夹是空的</div>
@@ -112,6 +124,14 @@
               <button class="pan-btn" @click="panAction(item, 'preview')">浏览</button>
             </template>
             <button
+              v-else
+              class="pan-btn"
+              :disabled="dirJob?.phase === 'scanning' || dirJob?.phase === 'downloading'"
+              @click="downloadDir(item)"
+            >
+              下载
+            </button>
+            <button
               v-if="item.permissions?.deleteable !== false"
               class="pan-btn danger"
               @click="pendingDeleteId = item.id"
@@ -143,13 +163,14 @@ import {
 } from '../services/pan-client'
 import { loadTeamTasks, type TaskGroup } from '../services/task-client'
 import { deleteItem } from '../services/disk-pan'
+import { downloadDiskTree } from '../services/disk-download'
 import { useUploadStore } from '../stores/uploads'
 import TaskNode from './TaskNode.vue'
 
 const props = defineProps<{ session: ChatSession | null }>()
 defineEmits<{ close: [] }>()
 
-const tab = ref<'task' | 'doc'>('task')
+const tab = ref<'task' | 'doc'>('doc')
 const taskGroups = ref<TaskGroup[]>([])
 const tasksLoading = ref(false)
 const tasksError = ref('')
@@ -164,6 +185,17 @@ const dragging = ref(false)
 const pendingDeleteId = ref('')
 const deleting = ref(false)
 const foot = ref('团队任务 · 只读')
+/** 目录下载：递归保存整棵树到本机下载目录 */
+interface DirJob {
+  name: string
+  phase: 'scanning' | 'downloading' | 'done' | 'failed' | 'cancelled'
+  done: number
+  total: number
+  failed: number
+  error: string
+}
+const dirJob = ref<DirJob | null>(null)
+let dirController: AbortController | null = null
 /** 目录请求序号：只接受最后一次请求的结果，避免慢响应覆盖当前目录。 */
 let panRequestId = 0
 
@@ -173,6 +205,19 @@ const taskCount = computed(() =>
 const crumb = computed(
   () => panStack.value.map((x) => x.name).join(' / ') || '团队文档',
 )
+const dirJobText = computed(() => {
+  const job = dirJob.value
+  if (!job) return ''
+  if (job.phase === 'scanning') return `正在统计「${job.name}」中的文件…`
+  if (job.phase === 'downloading') {
+    return `正在下载「${job.name}」：${job.done} / ${job.total} 个文件${job.failed ? `（${job.failed} 个失败）` : ''}`
+  }
+  if (job.phase === 'done') {
+    return `已下载「${job.name}」到下载目录（${job.done} 个文件${job.failed ? `，${job.failed} 个失败` : ''}）`
+  }
+  if (job.phase === 'cancelled') return `已取消「${job.name}」的下载`
+  return `下载「${job.name}」失败：${job.error}`
+})
 
 function reset() {
   // 作废在途请求：切会话后旧的目录结果不能落到新的抽屉上。
@@ -328,6 +373,57 @@ async function confirmDelete(item: PanItem) {
   }
 }
 
+async function downloadDir(item: PanItem) {
+  if (dirController) {
+    foot.value = '已有目录正在下载，请等待完成或先取消'
+    return
+  }
+  dirJob.value = { name: item.name, phase: 'scanning', done: 0, total: 0, failed: 0, error: '' }
+  const job = dirJob.value
+  const controller = new AbortController()
+  dirController = controller
+  try {
+    const result = await downloadDiskTree(
+      { id: item.id, name: item.name },
+      {
+        signal: controller.signal,
+        // 团队文档的文件只存在于 pan 服务，直接走签名下载地址。
+        resolveUrl: (fileId) => signDownload(fileId),
+        onFound: (total) => {
+          job.phase = 'downloading'
+          job.total = total
+        },
+        onProgress: (progress) => {
+          job.done = progress.done
+          job.failed = progress.failed
+        },
+      },
+    )
+    job.done = result.files
+    job.failed = result.failed.length
+    if (result.failed.length && !result.files) {
+      job.phase = 'failed'
+      job.error = result.failed[0]!.error
+    } else {
+      job.phase = 'done'
+    }
+  } catch (e: any) {
+    const message = String(e?.message || e)
+    if (controller.signal.aborted || message.includes('账号已切换')) {
+      job.phase = 'cancelled'
+    } else {
+      job.phase = 'failed'
+      job.error = message.replace(/https?:\/\/[^\s)]+/g, '[请求地址]')
+    }
+  } finally {
+    if (dirController === controller) dirController = null
+  }
+}
+
+function cancelDirDownload() {
+  dirController?.abort()
+}
+
 watch(
   () => props.session?.id,
   () => {
@@ -429,6 +525,23 @@ watch(
 .tree-empty { color: var(--text-muted); font-size: 12px; padding: 6px; }
 
 .pan-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.dir-job {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.dir-job-text {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .pan-crumb {
   flex: 1;
   font-size: 12px;
