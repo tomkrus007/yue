@@ -127,10 +127,52 @@ async function request<T>(
   return json.data as T
 }
 
+const LIST_PAGE_SIZE = 100
+const LIST_SORT_FIELD = 'name asc'
+
+/**
+ * 逐页拉完目录。
+ *
+ * `/items` 不带 `offset/limit` 时服务端只回 20 条（原版按 `offset`/`limit`
+ * 翻页，并用响应里的 `total` 判断是否取完），不翻页会丢条目。这里取到
+ * `total` 或遇到空页/重复页为止。
+ */
+async function listDirPaged(
+  dirId: string,
+  headers?: Record<string, string>,
+): Promise<PanDiskItem[]> {
+  const out: PanDiskItem[] = []
+  const seen = new Set<string>()
+  let offset = 0
+  // 上限只是防服务端忽略 offset 时死循环；正常目录远小于此。
+  for (let page = 0; page < 500; page += 1) {
+    const json = await requestRaw(
+      'GET',
+      `/v1/directories/${encodeURIComponent(dirId)}/items?offset=${offset}` +
+        `&limit=${LIST_PAGE_SIZE}&sortField=${encodeURIComponent(LIST_SORT_FIELD)}`,
+      undefined,
+      headers,
+    )
+    const items: PanDiskItem[] = Array.isArray(json.data) ? json.data : []
+    let added = 0
+    for (const it of items) {
+      const id = String(it && it.id)
+      if (seen.has(id)) continue
+      seen.add(id)
+      out.push(it)
+      added += 1
+    }
+    if (!items.length || added === 0) break
+    const total = Number(json.total) || 0
+    if (total > 0 && out.length >= total) break
+    offset += items.length
+  }
+  return out
+}
+
 /** 列出目录内容 */
 export async function listDir(dirId: string): Promise<PanDiskItem[]> {
-  const data = await request<PanDiskItem[]>('GET', `/v1/directories/${encodeURIComponent(dirId)}/items`)
-  return Array.isArray(data) ? data : []
+  return listDirPaged(dirId)
 }
 
 export interface PanSearchOptions {
@@ -654,13 +696,7 @@ export async function listSharedDir(
   dirId: string,
   shareId: string,
 ): Promise<PanDiskItem[]> {
-  const data = await request<PanDiskItem[]>(
-    'GET',
-    `/v1/directories/${encodeURIComponent(dirId)}/items`,
-    undefined,
-    shareHeaders(shareId),
-  )
-  return Array.isArray(data) ? data : []
+  return listDirPaged(dirId, shareHeaders(shareId))
 }
 
 /** 下载分享里的文件（下载地址同样要带 x-share-id） */
