@@ -455,8 +455,6 @@
       @confirm="confirmMeetingInvitees"
     />
 
-    <ImageGallery v-if="previewUrl" :images="galleryImages" :initial-index="galleryIndex" :initial-url="previewUrl" :initial-name="previewName" @close="previewUrl = ''" />
-
     <!-- 应用日志：协议 + 登录 + console + 未捕获异常 -->
     <aside v-if="showLogs" class="log-panel">
       <div class="panel-header">
@@ -516,9 +514,8 @@ import PaneResizer from '../components/PaneResizer.vue'
 import ChatDrawer from '../components/ChatDrawer.vue'
 import MessageBubble from '../components/MessageBubble.vue'
 import ContactAvatar from '../components/ContactAvatar.vue'
-import ImageGallery from '../components/ImageGallery.vue'
 import { OFFICIAL_FACES } from '../services/im/official-face'
-import { appLog, clearLogs } from '../services/app-log'
+import { appLog, clearLogs, logEvent } from '../services/app-log'
 import ReplyThread from '../components/ReplyThread.vue'
 import FavoritesModal from '../components/FavoritesModal.vue'
 import type { FavoriteMessageLocation } from '../services/im/favorites'
@@ -535,6 +532,7 @@ import type { PickedMember } from '../components/MemberPicker.vue'
 import { groupService } from '../services/group-client'
 import { FromType } from '../services/im/types'
 import { useWeMeetStore } from '../stores/wemeet'
+import { openImagePreviewWindow } from '../services/previewWindow'
 
 const auth = useAuthStore()
 const im = useImStore()
@@ -1020,8 +1018,11 @@ function onGroupChatCreated(group: { id: string; name: string }) {
   im.openChat(group.id, group.name, FromType.GROUP)
   im.loadContacts()
 }
-const previewUrl = ref('')
-const previewName = ref('')
+/** 预览窗口标题跟当前会话走，多窗口时一眼能认出来源。 */
+const previewWindowTitle = computed(() => {
+  const s = im.currentSession
+  return s ? `${s.name} · 图片预览` : '图片预览'
+})
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 
 /**
@@ -1464,8 +1465,6 @@ function loadRecent() {
   im.loadHistory(s.id).catch(() => {})
 }
 
-const galleryImages = ref<ImageMeta[]>([])
-const galleryIndex = ref(0)
 function openPreview(payload: { url: string; name: string; image?: ImageMeta }) {
   const images: ImageMeta[] = []
   function collect(type: number, content: unknown, depth = 0) {
@@ -1477,13 +1476,14 @@ function openPreview(payload: { url: string; name: string; image?: ImageMeta }) 
   for (const message of allVisibleMessages.value) if (!protectedMessage(message)) collect(Number(message.msg_type), message.content)
   let index = payload.image ? images.findIndex(image => image.downloadUrl === payload.image!.downloadUrl && image.fileName === payload.image!.fileName) : -1
   if (index < 0) {
-    images.unshift(payload.image || { fileName: payload.name, downloadUrl: payload.url, extension: '', size: 0 })
+    if (!payload.image) return
+    images.unshift(payload.image)
     index = 0
   }
-  galleryImages.value = images
-  galleryIndex.value = index
-  previewUrl.value = payload.url
-  previewName.value = payload.name
+  // 预览放在独立窗口里，主窗口的 blob URL 不能跨窗口用，所以只交元数据由窗口自己取图。
+  void openImagePreviewWindow(previewWindowTitle.value, { images, index }).catch((e: any) => {
+    logEvent('预览窗口', `打开图片预览失败：${e?.message || e}`, 'error')
+  })
 }
 </script>
 
