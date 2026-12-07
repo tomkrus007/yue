@@ -26,11 +26,16 @@
         <div class="more">
           <button
             class="secondary small"
-            :disabled="im.loadingHistory || im.olderHistoryComplete(session?.id || '')"
+            :disabled="im.loadingHistory || !!scan?.running || im.olderHistoryComplete(session?.id || '')"
             @click="loadOlder"
           >
             {{ im.loadingHistory ? '加载中…' : '加载更早的消息' }}
           </button>
+          <button v-if="!scan?.running" class="secondary small" :disabled="im.loadingHistory || !!scan?.complete" title="从服务端最早一条往回拉取，可随时停止" @click="pullAll">{{ scan?.complete ? '历史已全部加载' : '加载全部历史' }}</button>
+          <button v-else class="secondary small" @click="stopPull">停止</button>
+          <span v-if="scan" class="muted" role="status">
+            {{ scan.running ? `已补全 ${scan.scanned} 条，正在往前扫…` : scan.complete ? `已到服务端最早的历史（本次补全 ${scan.scanned} 条）` : scan.error ? `上次中断：${scan.error}` : '' }}
+          </span>
           <span v-if="loadHint" class="muted" role="status">{{ loadHint }}</span>
         </div>
         <p v-if="loadError" class="load-error" role="alert">{{ loadError }}</p>
@@ -96,6 +101,8 @@ const loadHint = ref('')
 
 const session = computed(() => im.currentSession)
 const messages = computed(() => im.currentMessages)
+/** 当前会话的整段历史扫描进度（与回复补全共用）。 */
+const scan = computed(() => im.historyProgress[session.value?.id || ''])
 const kindTypes: Record<string, number[]> = {
   text: [1, 96, 99],
   image: [2],
@@ -153,6 +160,23 @@ async function loadOlder() {
     if (session.value?.id !== sessionId) return
     loadError.value = '加载历史失败：' + (error instanceof Error ? error.message : '未知错误').replace(/https?:\/\/[^\s)]+/g, '[请求地址]')
   }
+}
+
+/** 一次拉到服务端最早：本地优先，数据量大时可随时停止。 */
+async function pullAll() {
+  if (!session.value) return
+  const sessionId = session.value.id
+  loadError.value = ''
+  loadHint.value = ''
+  try {
+    await im.pullAllHistory(sessionId)
+  } catch (error) {
+    if (session.value?.id !== sessionId) return
+    loadError.value = '加载全部历史失败：' + (error instanceof Error ? error.message : '未知错误').replace(/https?:\/\/[^\s)]+/g, '[请求地址]')
+  }
+}
+function stopPull() {
+  if (session.value) im.cancelHistoryScan(session.value.id)
 }
 
 watch(() => session.value?.id, () => {

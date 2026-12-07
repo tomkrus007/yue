@@ -29,6 +29,7 @@ import {
   deleteState,
   getState,
   loadMessagesAround,
+  loadMessagesBefore,
   loadRecentMessages,
   loadSessionMessages,
   putState,
@@ -1279,19 +1280,44 @@ export const useImStore = defineStore('im', () => {
     }
   }
 
-  /** 在固定时间上界下按 skip 翻页，重复缓存页不等于历史结束。 */
+  /** 某会话当前内存里最早一条消息的时间（毫秒），没有则 Infinity。 */
+  function sessionEarliest(sessionId: string): number {
+    return Math.min(
+      ...messages.value
+        .filter(message => message.sessionId === sessionId)
+        .map(message => Number(message.send_time))
+        .filter(time => time > 0),
+    )
+  }
+
+  /** 补更早的消息：先读本地库里窗口外的已落库消息，本地翻完才回源服务端。 */
   async function loadOlderHistory(sessionId: string): Promise<number> {
     const session = sessions.value.find(item => item.id === sessionId)
     if (!session) return 0
-    let pager = olderPagers.get(sessionId)
-    if (!pager) {
-      const earliest = Math.min(...messages.value.filter(message => message.sessionId === sessionId).map(message => Number(message.send_time)).filter(time => time > 0))
-      pager = new HistoryPager(session.id, session.type, Number.isFinite(earliest) ? earliest + 1 : Date.now())
-      olderPagers.set(sessionId, pager)
-    }
     const generation = historyGeneration
+    const account = accountId()
+    const earliest = sessionEarliest(sessionId)
     loadingHistory.value = ++historyLoads > 0
     try {
+      if (account && Number.isFinite(earliest)) {
+        const cached = await loadMessagesBefore(account, sessionId, earliest, SESSION_MESSAGE_WINDOW)
+        if (generation !== historyGeneration || account !== accountId()) return 0
+        if (cached.length) {
+          const added = mergeLoadedMessages(cached)
+          if (added) {
+            for (const message of cached) applyRecall(message)
+            await loadInteractionState(cached.map(message => message.msg_id))
+            if (generation !== historyGeneration) return 0
+            return added
+          }
+          // 本地这一页全在内存里（同一毫秒跨页），继续回源服务端拿更早的。
+        }
+      }
+      let pager = olderPagers.get(sessionId)
+      if (!pager) {
+        pager = new HistoryPager(session.id, session.type, Number.isFinite(earliest) ? earliest + 1 : Date.now())
+        olderPagers.set(sessionId, pager)
+      }
       const page = await pager.next(100)
       if (generation !== historyGeneration) return 0
       await preloadPageInteractions(page.messages)
@@ -1300,6 +1326,42 @@ export const useImStore = defineStore('im', () => {
       for (const message of page.messages) if (mergeHistoryMessage(message, session)) added++
       return added
     } finally { if (generation === historyGeneration) loadingHistory.value = --historyLoads > 0 }
+  }
+
+  /** 把本地库里窗口外、还没进内存的消息全部并入内存，为整段历史扫描准备起点。 */
+  async function mergeStoredHistory(sessionId: string): Promise<void> {
+    const account = accountId()
+    if (!account) return
+    const generation = historyGeneration
+    for (;;) {
+      const earliest = sessionEarliest(sessionId)
+      if (!Number.isFinite(earliest)) return
+      const cached = await loadMessagesBefore(account, sessionId, earliest, SESSION_MESSAGE_WINDOW)
+      if (generation !== historyGeneration || account !== accountId() || !cached.length) return
+      if (mergeLoadedMessages(cached)) {
+        for (const message of cached) applyRecall(message)
+        await loadInteractionState(cached.map(message => message.msg_id))
+        if (generation !== historyGeneration) return
+      }
+      const next = sessionEarliest(sessionId)
+      // 本地这一页没有更早的推进（同一毫秒跨页）时交给服务端兜底。
+      if (!Number.isFinite(next) || next >= earliest) return
+    }
+  }
+
+  /**
+   * 拉取某会话的全部历史：先把本地缓存放进内存，再从当前最早一条往回扫到
+   * 服务端最早。可中断，已拉取的部分照常落库，不设日期下限。
+   */
+  async function pullAllHistory(sessionId: string): Promise<void> {
+    const session = sessions.value.find(item => item.id === sessionId)
+    if (!session) throw new Error('会话不存在')
+    const running = scans.get(sessionId)
+    if (running && !running.cancelled) return running.promise
+    if (historyProgress.value[sessionId]?.complete) return
+    await mergeStoredHistory(sessionId)
+    const earliest = sessionEarliest(sessionId)
+    return completeReplyHistory(sessionId, false, Number.isFinite(earliest) ? earliest + 1 : Date.now())
   }
   function olderHistoryComplete(sessionId: string): boolean { return !!historyProgress.value[sessionId]?.complete || !!olderPagers.get(sessionId)?.complete }
 
@@ -1354,13 +1416,13 @@ export const useImStore = defineStore('im', () => {
     if (job) { job.cancelled = true; job.pager.cancel() }
   }
 
-  async function completeReplyHistory(sessionId: string, refresh = false): Promise<void> {
+  async function completeReplyHistory(sessionId: string, refresh = false, from = Date.now()): Promise<void> {
     const session = sessions.value.find(item => item.id === sessionId)
     if (!session) throw new Error('会话不存在')
     const running = scans.get(sessionId)
     if (running && !running.cancelled) return running.promise
     if (historyProgress.value[sessionId]?.complete && !refresh) return
-    const pager = !refresh && scanPagers.get(sessionId) || new HistoryPager(session.id, session.type)
+    const pager = !refresh && scanPagers.get(sessionId) || new HistoryPager(session.id, session.type, from)
     scanPagers.set(sessionId, pager)
     const job = { pager, cancelled: false, promise: undefined as Promise<void> | undefined }
     scans.set(sessionId, job)
@@ -2433,6 +2495,7 @@ export const useImStore = defineStore('im', () => {
     cancelBackfillAllHistory,
     lookupProgress,
     completeReplyHistory,
+    pullAllHistory,
     cancelHistoryScan,
     cancelMessageLookup,
     interactions,

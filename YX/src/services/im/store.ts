@@ -125,6 +125,23 @@ export async function loadSessionMessages(
   return parseMessages(result)
 }
 
+/** 某会话在 `before`（毫秒，不含）之前的一页消息，按时间升序返回。 */
+export async function loadMessagesBefore(
+  accountId: string,
+  sessionId: string,
+  before: number,
+  limit = 300,
+): Promise<PersistedMessage[]> {
+  if (!accountId || !sessionId || !Number.isFinite(before)) return []
+  const result = await call<string[]>('读取更早消息', 'im_messages_before', {
+    accountId,
+    sessionId,
+    before,
+    limit,
+  })
+  return parseMessages(result)
+}
+
 export async function loadMessagesAround(
   accountId: string,
   sessionId: string,
