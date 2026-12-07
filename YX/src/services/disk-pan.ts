@@ -16,6 +16,9 @@
  *   取消共享 GET  /v1/share/{id}/delete?way=
  *   共享详情 GET  /v1/share/{id}/info
  *   转存     POST /v1/share/transfer      {shareLinkId,shareResources,whole,targetDirId}
+ *   历史版本 GET  /v1/files/{fileId}/versions?isLoadDownloadUrl=&offset=&limit=
+ *   版本下载 GET  /v1/file/version/{versionId}/download?fileId=
+ *   版本还原 POST /v1/file/version/{versionId}/restore  {versionId,fileId}
  *
  * 目录 id 规则：个人盘 = CurrentUserId，团队盘 = teamId，部门盘 = orgId，公开文档 = classId。
  * 浏览别人分享给我的目录时必须带分享头（原版目录/转存接口用 `xShareId`，下载签名用
@@ -748,6 +751,113 @@ export function moveItem(item: PanDiskItem, targetParentId: string): Promise<unk
 /** 下载地址（302 前的签名 URL） */
 export function downloadUrl(fileId: string): Promise<string> {
   return request<string>('GET', '/v1/sign/download?fileId=' + encodeURIComponent(fileId))
+}
+
+/* ============ 历史版本 ============ */
+
+/**
+ * 历史版本（新文档模块 `link-module-document` 的实现）：
+ *   列表 GET  /v1/files/{fileId}/versions?isLoadDownloadUrl=&offset=&limit=
+ *   下载 GET  /v1/file/version/{versionId}/download?fileId=   → data.downloadSign
+ *   还原 POST /v1/file/version/{versionId}/restore            {versionId, fileId}
+ *
+ * 每行都带着文件 id（`id`）和版本记录 id（`versionId`），下载/还原按 `versionId` 定位；
+ * 列表第一行即当前版本。旧 openapi 的 `/file/version/*` 同功能，但写接口已被服务端
+ * 以 `app.ex.666` 退役，这里只用 pan。
+ */
+export interface PanFileVersion {
+  /** 版本记录 id，下载/还原按它定位 */
+  versionId: string
+  /** 文件 id（服务端每行都会重复返回） */
+  fileId: string
+  /** 版本号，用于显示 V1/V2… */
+  version: number
+  size?: number
+  updatedAt?: number | null
+  /** 版本产生方式，如「上传」「编辑」 */
+  operateName?: string
+  /** 操作人 */
+  operator?: string
+  remark?: string
+  permissions?: Record<string, boolean>
+}
+
+export interface PanFileVersionList {
+  items: PanFileVersion[]
+  total: number
+}
+
+function normalizeVersion(row: any, fileId: string): PanFileVersion {
+  return {
+    versionId: String(row?.versionId ?? ''),
+    fileId: String(row?.id || fileId),
+    version: Number(row?.version) || 0,
+    size: typeof row?.size === 'number' ? row.size : undefined,
+    updatedAt:
+      typeof row?.updatedAt === 'number'
+        ? row.updatedAt
+        : row?.updatedAt
+          ? Date.parse(String(row.updatedAt).replace(' ', 'T'))
+          : null,
+    operateName: row?.operateName ? String(row.operateName) : undefined,
+    operator: row?.creator?.name ? String(row.creator.name) : undefined,
+    remark: row?.remark ? String(row.remark) : undefined,
+    permissions: row?.permissions,
+  }
+}
+
+/** 拉一页历史版本；offset 为绝对偏移，用 total 收敛 */
+export async function listFileVersions(
+  fileId: string,
+  offset: number = 0,
+  limit: number = 20,
+): Promise<PanFileVersionList> {
+  const q = new URLSearchParams({
+    isLoadDownloadUrl: 'false',
+    offset: String(Math.max(0, Math.floor(offset))),
+    limit: String(Math.max(1, Math.floor(limit))),
+  })
+  const json = await requestRaw(
+    'GET',
+    `/v1/files/${encodeURIComponent(fileId)}/versions?` + q.toString(),
+  )
+  const rows: any[] = Array.isArray(json.data) ? json.data : []
+  return {
+    items: rows
+      .map((row) => normalizeVersion(row, fileId))
+      .filter((item) => !!item.versionId),
+    total: Number(json.total) || rows.length,
+  }
+}
+
+/** 历史版本下载地址（服务端返回签名地址 downloadSign） */
+export async function versionDownloadUrl(
+  fileId: string,
+  versionId: string,
+): Promise<string> {
+  const data = await request<any>(
+    'GET',
+    `/v1/file/version/${encodeURIComponent(versionId)}/download?fileId=` +
+      encodeURIComponent(fileId),
+  )
+  const url =
+    typeof data === 'string'
+      ? data
+      : data?.downloadSign || data?.downloadUrl || data?.url
+  if (!url) throw new Error('服务端未返回历史版本下载地址')
+  return String(url)
+}
+
+/** 把某个历史版本还原为当前版本 */
+export function restoreFileVersion(
+  fileId: string,
+  versionId: string,
+): Promise<unknown> {
+  return request(
+    'POST',
+    `/v1/file/version/${encodeURIComponent(versionId)}/restore`,
+    { versionId, fileId },
+  )
 }
 
 /** 预览地址 */

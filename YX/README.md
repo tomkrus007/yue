@@ -148,6 +148,7 @@ sudo launchctl bootout system/com.legendsec.trustdservice
 - 目录内即时筛选（按名称/扩展名过滤文档与子目录，不区分大小写），并显示条目总数及目录/文件数量
 - 云盘搜索（`panIndexServerUri /v2/search`，支持文件名/全文、整个云盘/当前文件夹；结果显示所在位置、支持加载更多，目录可打开，文件和目录都能定位到所在文件夹）
 - 文件下载（`/openapi/stream/download`，302 到 S3 签名地址）
+- 历史版本：文件行内「历史版本」按 `panServerUri /v1/files/{fileId}/versions` 分页列出（版本号、操作、操作人、时间、大小、备注，首行为当前版本），可下载任意历史版本；「还原」二次确认后调 `/v1/file/version/{versionId}/restore` 覆盖当前版本并刷新列表
 - 目录下载：递归列出目录树后逐文件保存到本机「下载目录/YX/<目录名>/…」（pan 没有打包下载接口，不生成 zip），带进度、取消、失败计数，完成后可打开落地文件夹；共享给我里的目录同样支持
 - 在线编辑（优先 `panDocUri /v1/doc/open`；仅旧 openapi 的历史文件退回 `driveWpsUri /v1/api/file/wps3rd`）
 - 团队盘入口按 `taskUri /v1/group/formal/page` 列出全部正式团队群（分页拉全），进入后按 groupId 浏览；旧实现走 `/openapi/team/list?filter={"onlyMember":true}`，只返回单独创建的云盘团队，团队数量远少于原版
@@ -298,7 +299,7 @@ pnpm tauri build  # 打包
 - 在线更新在 ad-hoc 签名下理论可用（updater 校验的是更新包自己的 ed25519 签名，不校验 Apple 代码签名），但「替换 → 重启 → 新包可启动」全链路仍需真实设备验证；首次发版前需先把 `TAURI_SIGNING_PRIVATE_KEY` 配成 GitHub Secret
 - 网盘旧的 `/openapi/file/*` 写接口已被服务端以 `app.ex.666` 退役，目录与写操作统一走 `panServerUri /pan/v1`
 - 上传走对象存储 `store/putFile` + `v2/{id}/share/document`（与聊天附件保存到云盘一致），写入文档服务；盘根会合并 `/openapi/file/list` 展示历史文件
-- 回收站、分享、文件属性/版本/标签等入口尚未实现
+- 回收站、文件属性/标签等入口尚未实现；历史版本只做了查看/下载/还原（删除单个版本、版本备注、保留版本数设置未接）
 - 群管理已实现（见上文「核心能力」）；已知边界：审批入群无 REST 列表接口（官方经 IM 系统消息卡片审批），群机器人的机器人/模板/工作区归档能力未做，公告附件（resources）未做
 - 团队任务/文档依赖配置中心下发对应地址；部分账号可能没有权限
 - 零信任需要本机已安装官方客户端（`/Applications/TrustAgentLauncher.app`），不需要它常驻；未登录时 SDK 报 `offline`
