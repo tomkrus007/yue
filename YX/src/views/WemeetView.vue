@@ -178,6 +178,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { open } from '@tauri-apps/plugin-dialog'
 import SideNav from '../components/SideNav.vue'
 import MemberPicker from '../components/MemberPicker.vue'
@@ -187,6 +188,8 @@ import { authService } from '../services/auth'
 import { settingsGetAll, settingsSet } from '../services/settings'
 
 const wemeet = useWeMeetStore()
+const route = useRoute()
+const router = useRouter()
 const busy = ref(false)
 const meetingCode = ref('')
 const pickerOpen = ref(false)
@@ -204,6 +207,13 @@ onMounted(async () => {
     savedComponentUrl.value = componentUrl.value
   } catch {
     // 库不可用时不影响页面其它功能
+  }
+  // 从「我的应用」等入口带会议号进来时直接入会（`/wemeet?code=…`）
+  const code = String(route.query.code || '').trim()
+  if (code) {
+    void router.replace({ path: '/wemeet' })
+    meetingCode.value = code
+    join()
   }
 })
 

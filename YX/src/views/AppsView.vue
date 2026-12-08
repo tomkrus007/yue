@@ -125,14 +125,16 @@
               :key="c.id"
               :class="['all-cat', { active: c.id === activeCategory }]"
               @click="pickCategory(c.id)"
-            >{{ c.name }}<span v-if="c.count" class="cat-count">{{ c.count }}</span></button>
+            >{{ c.name }}</button>
           </nav>
           <div class="all-list">
             <div v-if="allLoading" class="hint">加载中…</div>
-            <div v-else-if="!allApps.length" class="hint">没有应用</div>
+            <div v-else-if="!visibleAllApps.length" class="hint">
+              {{ allKeyword.trim() ? '没有匹配的应用' : '没有应用' }}
+            </div>
             <div v-else class="app-grid">
               <div
-                v-for="a in allApps"
+                v-for="a in visibleAllApps"
                 :key="a.id"
                 :class="['app-tile', { added: appIsAdded(a), busy: appBusy(a) }]"
                 title="点击打开应用"
@@ -144,13 +146,13 @@
                 </div>
                 <div class="app-name">{{ a.name }}</div>
                 <span
-                  v-if="appIsAdded(a)"
+                  v-if="activeDeskId && appIsAdded(a)"
                   class="app-badge"
                   title="点击从桌面移除"
                   @click.stop="toggleDeskApp(a)"
                 >已添加</span>
                 <button
-                  v-else
+                  v-else-if="activeDeskId"
                   class="app-add"
                   title="添加到桌面"
                   @click.stop="toggleDeskApp(a)"
@@ -171,16 +173,15 @@ import { openUrl } from '@tauri-apps/plugin-opener'
 import SideNav from '../components/SideNav.vue'
 import {
   addDeskApp,
-  addFavoriteApp,
   DEFAULT_FOLDER,
-  loadAuthorizedApps,
-  loadAuthorizedCategories,
+  loadCategories,
+  loadCategoryApps,
   loadDeskDetails,
   loadDesks,
-  loadFavoriteApps,
+  meetingCodeOf,
   openDeskApp,
   removeDeskApp,
-  removeFavoriteApp,
+  searchApps,
   type AppCategory,
   type Desk,
   type DeskApp,
@@ -211,16 +212,14 @@ const icons = reactive<Record<string, string>>({})
 const showAll = ref(false)
 const categories = ref<AppCategory[]>([])
 const activeCategory = ref('')
-/** 原版「全部应用」的授权应用（terminalType=1，已过滤 isHidden）。 */
-const authorizedApps = ref<DeskApp[]>([])
-/** 同一应用的 PC 版本（terminalType=4），用于添加到桌面和桌面端打开。 */
-const pcApps = ref<DeskApp[]>([])
-/** 移动端「我的应用」收藏，用于没有 PC 版本的应用。 */
-const mobileFavorites = ref<DeskApp[]>([])
+/** 当前分类下的 PC 应用（原版 `escategory/{id}/appItem`）。 */
+const allApps = ref<DeskApp[]>([])
+/** 「全部应用」的服务端搜索结果（原版 `escategory/{关键词}/search`）。 */
+const searchResults = ref<DeskApp[]>([])
 const allLoading = ref(false)
 const allKeyword = ref('')
 const adding = ref('')
-let favoritesLoaded = false
+let searchTimer: number | null = null
 
 function errorText(value: unknown): string {
   return value instanceof Error ? value.message : String(value)
@@ -234,66 +233,23 @@ function warn(text: string) {
   notice.value = { text, kind: 'error' }
 }
 
-/** 桌面上的 PC 应用 + 没有 PC 版本的移动端收藏（按名称去重后并入默认文件夹）。 */
-const desktopFolders = computed(() => {
-  const list = folders.value.map((f) => ({ ...f, apps: [...f.apps] }))
-  const seen = new Set(list.flatMap((f) => f.apps.map((a) => a.name.trim())))
-  const pcNames = new Set(pcApps.value.map((a) => a.name.trim()))
-  const extra: DeskApp[] = []
-  for (const app of mobileFavorites.value) {
-    const name = app.name.trim()
-    if (pcNames.has(name) || seen.has(name)) continue
-    seen.add(name)
-    extra.push(app)
-  }
-  if (!extra.length) return list
-  const target = list.find((f) => f.id === DEFAULT_FOLDER) ?? list[0]
-  if (target) target.apps.push(...extra)
-  else list.push({ id: DEFAULT_FOLDER, name: '常用应用', position: '', apps: extra })
-  return list
-})
-
-const deskApps = computed(() => desktopFolders.value.flatMap((f) => f.apps))
+const deskApps = computed(() => folders.value.flatMap((f) => f.apps))
 const addedIds = computed(() => new Set(deskApps.value.map((a) => a.id)))
 
-/** PC 版本按名称索引：同一应用在移动端和桌面端的 id 不同，只能靠名称对应。 */
-const pcByName = computed(() => {
-  const map = new Map<string, DeskApp>()
-  for (const app of pcApps.value) map.set(app.name.trim(), app)
-  return map
-})
-
-function pcAppOf(app: DeskApp): DeskApp | undefined {
-  return pcByName.value.get(app.name.trim())
-}
-
-function favoriteOf(app: DeskApp): DeskApp | undefined {
-  return mobileFavorites.value.find((f) => f.id === app.id)
-}
-
-function isMobileFavorite(app: DeskApp): boolean {
-  return !!favoriteOf(app)
-}
-
 function appIsAdded(app: DeskApp): boolean {
-  const pc = pcAppOf(app)
-  if (pc) return addedIds.value.has(pc.id)
-  return !!favoriteOf(app)
+  return addedIds.value.has(app.id)
 }
 
 function appBusy(app: DeskApp): boolean {
-  const pc = pcAppOf(app)
-  return adding.value === (pc?.id || app.id)
+  return adding.value === app.id
 }
 
-/** 未搜索时只显示当前分类；搜索时跨分类匹配（与原版「全部应用」一致）。 */
-const allApps = computed(() => {
+/** 搜索时优先用服务端跨分类结果，没结果/未返回前退回当前分类的本地过滤。 */
+const visibleAllApps = computed(() => {
   const q = allKeyword.value.trim().toLowerCase()
-  const list = q
-    ? authorizedApps.value
-    : authorizedApps.value.filter((a) => a.categoryId === activeCategory.value)
-  if (!q) return list
-  return list.filter(
+  if (!q) return allApps.value
+  if (searchResults.value.length) return searchResults.value
+  return allApps.value.filter(
     (a) => a.name.toLowerCase().includes(q) || a.code.toLowerCase().includes(q),
   )
 })
@@ -305,7 +261,7 @@ function matches(name: string, code = ''): boolean {
 }
 
 const visibleFolders = computed(() =>
-  desktopFolders.value
+  folders.value
     .map((f) => ({ ...f, apps: f.apps.filter((a) => matches(a.name)) }))
     .filter((f) => f.apps.length > 0),
 )
@@ -355,21 +311,6 @@ async function loadIcons(keys: string[]) {
   await Promise.all(Array.from({ length: 4 }, worker))
 }
 
-async function loadFavorites() {
-  try {
-    const [favorites, pc] = await Promise.all([
-      loadFavoriteApps(1),
-      loadAuthorizedApps(4).catch(() => [] as DeskApp[]),
-    ])
-    if (pc.length) pcApps.value = pc
-    mobileFavorites.value = favorites
-    favoritesLoaded = true
-    void loadIcons([...favorites, ...pc].map((a) => a.icon))
-  } catch {
-    mobileFavorites.value = []
-  }
-}
-
 async function loadDesk(deskId: string) {
   folders.value = await loadDeskDetails(deskId)
   void loadIcons(deskApps.value.map((a) => a.icon))
@@ -378,6 +319,10 @@ async function loadDesk(deskId: string) {
 async function reload() {
   loading.value = true
   error.value = ''
+  categories.value = []
+  allApps.value = []
+  searchResults.value = []
+  activeCategory.value = ''
   try {
     const list = await loadDesks()
     if (!list.length) throw new Error('当前账号没有应用桌面')
@@ -387,7 +332,6 @@ async function reload() {
       activeDeskId.value = list[0].deskId
     }
     await loadDesk(activeDeskId.value)
-    await loadFavorites()
   } catch (e) {
     await useFallback(e)
   } finally {
@@ -428,8 +372,9 @@ async function selectDesk(desk: Desk) {
 }
 
 async function openApp(app: DeskApp) {
-  if (isMobileFavorite(app) && !app.href) {
-    warn('该应用仅支持移动端打开')
+  const meetingCode = meetingCodeOf(app)
+  if (meetingCode !== null) {
+    await openMeeting(meetingCode)
     return
   }
   try {
@@ -437,6 +382,12 @@ async function openApp(app: DeskApp) {
   } catch (e) {
     warn(errorText(e))
   }
+}
+
+/** 会议是原生模块，不经过 WebView：带会议号就直接入会，否则打开会前主页。 */
+async function openMeeting(code: string) {
+  showAll.value = false
+  await router.push({ path: '/wemeet', query: code ? { code } : {} })
 }
 
 async function openFallbackApp(app: AppEntry) {
@@ -452,15 +403,6 @@ async function openFallbackApp(app: AppEntry) {
 }
 
 async function removeFromDesk(app: DeskApp, folderId: string) {
-  if (isMobileFavorite(app)) {
-    try {
-      await removeFavoriteApp(app.id)
-      mobileFavorites.value = mobileFavorites.value.filter((item) => item.id !== app.id)
-    } catch (e) {
-      warn('移除失败：' + errorText(e))
-    }
-    return
-  }
   if (!activeDeskId.value) return
   try {
     await removeDeskApp(activeDeskId.value, app.id, folderId)
@@ -474,17 +416,12 @@ async function removeFromDesk(app: DeskApp, folderId: string) {
   }
 }
 
-async function loadAllApps() {
-  if (authorizedApps.value.length) return
+/** 打开分类：按当前桌面取分类应用（`deskId` 让服务端标记已添加）。 */
+async function loadCategoryAppsFor(categoryId: string) {
   allLoading.value = true
   try {
-    const [all, pc] = await Promise.all([
-      loadAuthorizedApps(1),
-      loadAuthorizedApps(4).catch(() => [] as DeskApp[]),
-    ])
-    authorizedApps.value = all
-    pcApps.value = pc
-    void loadIcons([...all, ...pc].map((a) => a.icon))
+    allApps.value = await loadCategoryApps(categoryId, activeDeskId.value)
+    void loadIcons(allApps.value.map((a) => a.icon))
   } catch (e) {
     warn('读取应用失败：' + errorText(e))
   } finally {
@@ -494,73 +431,76 @@ async function loadAllApps() {
 
 async function openAllApps() {
   showAll.value = true
-  if (!categories.value.length) {
-    try {
-      categories.value = await loadAuthorizedCategories()
-    } catch (e) {
-      warn('读取应用分类失败：' + errorText(e))
-      return
+  allLoading.value = true
+  try {
+    if (!categories.value.length) {
+      categories.value = await loadCategories()
     }
-  }
-  await loadAllApps()
-  if (!favoritesLoaded) await loadFavorites()
-  if (!activeCategory.value && categories.value[0]) {
-    activeCategory.value = categories.value[0].id
+    if (!activeCategory.value && categories.value[0]) {
+      activeCategory.value = categories.value[0].id
+    }
+    if (activeCategory.value && !allApps.value.length) {
+      await loadCategoryAppsFor(activeCategory.value)
+    }
+    if (allKeyword.value.trim() && !searchResults.value.length) {
+      await runSearch(allKeyword.value.trim())
+    }
+  } catch (e) {
+    warn('读取应用分类失败：' + errorText(e))
+  } finally {
+    allLoading.value = false
   }
 }
 
 function pickCategory(categoryId: string) {
-  if (!categoryId) return
+  if (!categoryId || categoryId === activeCategory.value) return
   activeCategory.value = categoryId
   allKeyword.value = ''
+  searchResults.value = []
+  void loadCategoryAppsFor(categoryId)
 }
 
-async function openAllApp(app: DeskApp) {
-  const pc = pcAppOf(app)
-  if (!pc && !app.href) {
-    warn('该应用仅支持移动端打开')
+async function runSearch(text: string) {
+  try {
+    const list = await searchApps(text)
+    if (allKeyword.value.trim() !== text) return
+    searchResults.value = list
+    void loadIcons(list.map((a) => a.icon))
+  } catch {
+    /* 搜索失败退回当前分类的本地过滤 */
+  }
+}
+
+/** 原版「全部应用」的搜索是服务端接口，能跨分类命中；输入停顿 300ms 再请求。 */
+watch(allKeyword, (value) => {
+  if (searchTimer !== null) window.clearTimeout(searchTimer)
+  const text = value.trim()
+  if (!text) {
+    searchResults.value = []
     return
   }
-  try {
-    // 有 PC 版本时优先打开 PC 地址；移动端专属应用（如越秀资本OA）只能用授权列表里的地址。
-    await openDeskApp(pc || app, prefs.appOpenInBrowser ? 'browser' : 'embedded')
-  } catch (e) {
-    warn(errorText(e))
-  }
+  searchTimer = window.setTimeout(() => {
+    searchTimer = null
+    void runSearch(text)
+  }, 300)
+})
+
+async function openAllApp(app: DeskApp) {
+  await openApp(app)
 }
 
 async function toggleDeskApp(app: DeskApp) {
-  if (adding.value) return
-  const pc = pcAppOf(app)
-  if (!pc) {
-    const added = !!favoriteOf(app)
-    adding.value = app.id
-    try {
-      if (added) {
-        await removeFavoriteApp(app.id)
-        mobileFavorites.value = mobileFavorites.value.filter((item) => item.id !== app.id)
-      } else {
-        await addFavoriteApp(app.id)
-        if (!favoriteOf(app)) mobileFavorites.value = [...mobileFavorites.value, app]
-      }
-    } catch (e) {
-      warn((added ? '移除失败：' : '添加失败：') + errorText(e))
-    } finally {
-      adding.value = ''
-    }
-    return
-  }
-  if (!activeDeskId.value) return
+  if (adding.value || !activeDeskId.value) return
   const deskId = activeDeskId.value
-  const added = addedIds.value.has(pc.id)
-  const owner = folders.value.find((f) => f.apps.some((item) => item.id === pc.id))
-  adding.value = pc.id
+  const added = addedIds.value.has(app.id)
+  const owner = folders.value.find((f) => f.apps.some((item) => item.id === app.id))
+  adding.value = app.id
   try {
     if (added) {
-      await removeDeskApp(deskId, pc.id, owner?.id)
+      await removeDeskApp(deskId, app.id, owner?.id)
     } else {
       // 不指定 folderId：服务端会放进桌面自带的默认文件夹，多文件夹桌面里也不会猜错
-      await addDeskApp(deskId, pc.id)
+      await addDeskApp(deskId, app.id)
     }
     if (deskId !== activeDeskId.value) return
     await loadDesk(deskId)
@@ -575,17 +515,12 @@ function onKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape' && showAll.value) showAll.value = false
 }
 
-/** 全局搜索深链：/apps?app=<id> 直接按授权列表里的 id 打开应用。 */
+/** 全局搜索深链：/apps?app=<id> 直接按应用 id 打开。 */
 async function applyAppDeepLink(): Promise<void> {
   const id = String(route.query.app || '')
   if (!id) return
   void router.replace({ path: '/apps' })
-  const known = [
-    ...desktopFolders.value.flatMap((folder) => folder.apps),
-    ...authorizedApps.value,
-    ...pcApps.value,
-    ...mobileFavorites.value,
-  ].find((app) => app.id === id)
+  const known = [...deskApps.value, ...allApps.value].find((app) => app.id === id)
   if (known) {
     await openApp(known)
     return
@@ -594,6 +529,11 @@ async function applyAppDeepLink(): Promise<void> {
     fallback.value.find((app) => app.id === id) ||
     (await loadApps().catch(() => [] as AppEntry[])).find((app) => app.id === id)
   if (fallbackApp) {
+    // 会议在授权目录里没有 PC 地址（`[OpenApp] appCode=linkMeeting`），按编码兜底到会议页
+    if (!fallbackApp.url && fallbackApp.code === 'linkMeeting') {
+      await openMeeting('')
+      return
+    }
     await openFallbackApp(fallbackApp)
     return
   }
@@ -615,6 +555,7 @@ watch(
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
+  if (searchTimer !== null) window.clearTimeout(searchTimer)
 })
 </script>
 
@@ -797,7 +738,5 @@ onUnmounted(() => {
 }
 .all-cat:hover { background: var(--hover); }
 .all-cat.active { background: var(--primary-soft); color: var(--primary-soft-text); }
-.cat-count { margin-left: 4px; font-size: 11px; color: var(--text-muted); }
-.all-cat.active .cat-count { color: inherit; opacity: 0.7; }
 .all-list { overflow-y: auto; padding: 16px 20px 24px; }
 </style>

@@ -5,9 +5,11 @@
  *   GET {appApiUri}/v2/desk/list            → 桌面列表（含 layout）
  *   GET {appApiUri}/v2/desk/{deskId}/details → 桌面上的文件夹与应用
  * 应用条目的 `href` 往往为空，真实地址在 `deployTemplateDescription` 里，
- * 需要按 `getFormatHref` 解析；「全部应用」抽屉走移动/网页端的授权列表
- * `GET {appApiUri}/v2/es/authorized?terminalType=1`（过滤 `isHidden`），
- * 分类走 `GET {appApiUri}/v2/escategory/with/escount?terminalType=1`。
+ * 需要按 `getFormatHref` 解析。「全部应用」抽屉与原版一致，读 PC 应用目录：
+ *   GET {appApiUri}/escategory/get                          → 分类
+ *   GET {appApiUri}/escategory/{categoryId}/appItem?deskId=… → 分类下的 PC 应用
+ * 不要换成 `/v2/es/authorized?terminalType=1`：那是移动端授权列表，会议这类
+ * 「客户端动作」应用在那边没有 PC 地址，会被误判成「仅支持移动端打开」。
  *
  * 打开方式只保留两种：内嵌窗口（默认）与系统浏览器。内嵌窗口先用
  * `oauth2/authorize?response_type=create_session` 取应用会话 Cookie，交给 Rust
@@ -22,8 +24,8 @@ import { fetch } from '@tauri-apps/plugin-http'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { authService } from './auth'
 import { getServerPaths } from './config'
-import { httpJson, postForm } from './http'
-import { actionUrl, instructionParams } from './im/card-actions'
+import { httpJson } from './http'
+import { instructionParams, planCardActions } from './im/card-actions'
 
 /** 桌面 / 分类里的应用条目（字段与官方接口一致，只列用到的）。 */
 export interface DeskApp {
@@ -38,9 +40,6 @@ export interface DeskApp {
   renderType: number
   winStatus: number
   deployTemplateDescription: string
-  /** 「全部应用」授权列表里的分类 id / 名称（escategory 条目没有）。 */
-  categoryId?: string
-  categoryName?: string
 }
 
 export interface DeskFolder {
@@ -60,8 +59,6 @@ export interface Desk {
 export interface AppCategory {
   id: string
   name: string
-  /** `/v2/escategory/with/escount` 返回的分类应用数。 */
-  count?: number
 }
 
 /** 'embedded' = 新窗口内嵌打开（默认）；'browser' = 系统浏览器。 */
@@ -149,129 +146,89 @@ export async function loadDeskDetails(deskId: string): Promise<DeskFolder[]> {
     }))
 }
 
-/** `/v2/es/authorized` 的 `params` 可能是对象，也可能被序列化成字符串。 */
-function authorizedParams(raw: any): Record<string, any> {
-  const value = raw?.params
-  if (value && typeof value === 'object') return value
-  if (typeof value === 'string') {
-    try {
-      const parsed = JSON.parse(value)
-      return parsed && typeof parsed === 'object' ? parsed : {}
-    } catch {
-      return {}
-    }
-  }
-  return {}
-}
-
-/**
- * 授权应用的真实地址。
- *
- * `escategory` 条目把地址放在 `deployTemplateDescription`，而 `/v2/es/authorized`
- * 放在 `params.urlParams`（PC）或 `params.otherParams` / `actionParams`（移动端指令）。
- * 这里先按原版指令解析出 URL，再交给 `formatAppHref` 做占位符替换。
- */
-function authorizedHref(raw: any): string {
-  const params = authorizedParams(raw)
-  const candidate =
-    (typeof params.urlParams === 'string' && params.urlParams) ||
-    (typeof params.otherParams === 'string' && params.otherParams) ||
-    (typeof raw?.actionParams === 'string' && raw.actionParams) ||
-    ''
-  if (!candidate) return ''
-  const text = /[\r\n]/.test(candidate) ? candidate : candidate.replace(/\\n/g, '\n')
-  const map = instructionParams(text)
-  const url =
-    map.pcHomeUrl ||
-    map.url ||
-    (/^https?:\/\//i.test(text.trim()) ? text.trim() : '')
-  if (!url) return ''
-  try {
-    return actionUrl(url, getServerPaths())
-  } catch {
-    return url
-  }
-}
-
-function normalizeAuthorizedApp(raw: any): DeskApp {
-  const href = authorizedHref(raw)
-  return {
-    id: String(raw?.id || raw?.appId || ''),
-    name: String(raw?.name || ''),
-    icon: String(raw?.icon || '').split('||')[0],
-    href,
-    code: String(raw?.code || href),
-    openMode: Number(raw?.openMode) || 0,
-    authType: Number(raw?.authType) || 0,
-    renderType: Number(raw?.renderType) || 1,
-    winStatus: Number(raw?.winStatus) || 0,
-    deployTemplateDescription: '',
-    categoryId: String(raw?.category || ''),
-    categoryName: String(raw?.categoryName || ''),
-  }
-}
-
-/**
- * 原版「全部应用」的授权列表（`/v2/es/authorized?terminalType=1`）。
- *
- * 与 `escategory` 的桌面应用集不同，这里包含移动/网页端应用（如越秀资本OA），
- * 并带 `isHidden` 标记；原版只展示未隐藏的条目。
- */
-export async function loadAuthorizedApps(
-  terminalType: 1 | 4 = 1,
-): Promise<DeskApp[]> {
+/** 原版「全部应用」左侧分类（`GET {appApiUri}/escategory/get`）。 */
+export async function loadCategories(): Promise<AppCategory[]> {
   const base = appBase()
   if (!base) return []
-  const data = dataOf<any[]>(
-    await httpJson<any>(base + '/v2/es/authorized?terminalType=' + terminalType),
-  )
-  return (Array.isArray(data) ? data : [])
-    .filter((item) => item && item.isHidden !== true)
-    .map(normalizeAuthorizedApp)
-    .filter((app) => app.id && app.name)
-}
-
-/** 原版「全部应用」左侧分类（`/v2/escategory/with/escount?terminalType=1`）。 */
-export async function loadAuthorizedCategories(): Promise<AppCategory[]> {
-  const base = appBase()
-  if (!base) return []
-  const data = dataOf<any[]>(
-    await httpJson<any>(base + '/v2/escategory/with/escount?terminalType=1'),
-  )
+  const data = dataOf<any[]>(await httpJson<any>(base + '/escategory/get'))
   return (Array.isArray(data) ? data : [])
     .filter((item) => item && item.id && item.name)
-    .map((item) => ({
-      id: String(item.id),
-      name: String(item.name),
-      count: Number(item.serviceCount) || 0,
-    }))
+    .map((item) => ({ id: String(item.id), name: String(item.name) }))
 }
 
-/** 移动端「我的应用」的收藏列表（`/v2/es/favorited?terminalType=1`）。 */
-export async function loadFavoriteApps(terminalType: 1 | 4 = 1): Promise<DeskApp[]> {
+/**
+ * 分类下的 PC 应用（`GET {appApiUri}/escategory/{categoryId}/appItem?deskId=`）。
+ *
+ * 与原版一致带上当前桌面 id：服务端会顺带标记哪些应用已经在桌面上。
+ */
+export async function loadCategoryApps(
+  categoryId: string,
+  deskId?: string,
+): Promise<DeskApp[]> {
   const base = appBase()
-  if (!base) return []
+  if (!base || !categoryId) return []
+  const url =
+    base +
+    '/escategory/' +
+    encodeURIComponent(categoryId) +
+    '/appItem' +
+    (deskId ? '?deskId=' + encodeURIComponent(deskId) : '')
+  return normalizeApps(dataOf<any[]>(await httpJson<any>(url)))
+}
+
+/** 原版「全部应用」搜索（`GET {appApiUri}/escategory/{关键词}/search`，跨分类）。 */
+export async function searchApps(keyword: string): Promise<DeskApp[]> {
+  const base = appBase()
+  const text = keyword.trim()
+  if (!base || !text) return []
   const data = dataOf<any[]>(
-    await httpJson<any>(base + '/v2/es/favorited?terminalType=' + terminalType),
+    await httpJson<any>(base + '/escategory/' + encodeURIComponent(text) + '/search'),
   )
-  return (Array.isArray(data) ? data : [])
-    .filter((item) => item && item.isHidden !== true)
-    .map(normalizeAuthorizedApp)
-    .filter((app) => app.id && app.name)
+  return normalizeApps(data)
 }
 
-/** 移动端把应用加入「我的应用」（原版 plus 按钮）。 */
-export async function addFavoriteApp(esId: string): Promise<void> {
-  const base = appBase()
-  if (!base) throw new Error('缺少应用服务地址')
-  await postForm(base + '/esfavorite/add', { esId })
+/** 应用的客户端动作（href 以 `[` 开头，如 `[OpenApp]`、`[JoinWeMeet]`）。 */
+function appAction(
+  href: string,
+): { command: string; params: Record<string, string> } | null {
+  const text = href.trim()
+  if (!text.startsWith('[')) return null
+  const command = /^\[([A-Za-z][A-Za-z0-9]*)\]/.exec(text)?.[1] || ''
+  if (!command) return null
+  const normalized = /[\r\n]/.test(text) ? text : text.replace(/\\n/g, '\n')
+  return { command, params: instructionParams(normalized.replace(/^\[[^\]]+\]/, '\n')) }
 }
 
-/** 移动端把应用从「我的应用」移除。 */
-export async function removeFavoriteApp(esId: string): Promise<void> {
+/**
+ * 会议应用：原版「会议」条目的地址是 `[OpenApp] appCode=linkMeeting`（或
+ * `[StartWeMeet]` / `[JoinWeMeet]`），打开动作由客户端会议模块承担。
+ *
+ * 返回 `null` 表示不是会议，空串表示打开会前主页。
+ */
+export function meetingCodeOf(app: DeskApp): string | null {
+  const action = appAction(formatAppHref(app))
+  if (!action) return null
+  const code = (action.params.meetingCode || '').trim()
+  if (action.command === 'StartWeMeet') return ''
+  if (action.command === 'JoinWeMeet') return code
+  if (action.command === 'OpenApp' && action.params.appCode === 'linkMeeting') return code
+  return null
+}
+
+/** 原版 `getEsApp`：按应用编码取 PC 地址（`esapp?terminalCode=1&code=`）。 */
+async function appUrlByCode(app: DeskApp, code: string): Promise<string> {
   const base = appBase()
-  if (!base) throw new Error('缺少应用服务地址')
-  await postForm(base + '/esfavorite/cancel', { esId })
+  if (!base || !code) return ''
+  try {
+    const json = await httpJson<any>(
+      base + '/esapp?terminalCode=1&code=' + encodeURIComponent(code),
+    )
+    const raw = json?.data?.appUrl
+    if (typeof raw !== 'string' || !raw.trim()) return ''
+    return formatAppHref({ ...app, href: raw, deployTemplateDescription: '' })
+  } catch {
+    return ''
+  }
 }
 
 async function mutateDeskApp(body: Record<string, unknown>): Promise<void> {
@@ -669,7 +626,20 @@ export async function openDeskApp(
     throw new Error('该应用需要在「云盘」中打开，暂不支持从应用桌面直接打开')
   }
   if (url.startsWith('[')) {
-    throw new Error('该应用是客户端专属动作，暂不支持直接打开')
+    // 原版 `openComplexAction`：`[OpenApp]` 优先用自带的 `pcHomeUrl`，没有就按
+    // `appCode` 回查 `esapp`（如 linkMeeting 之外的客户端应用）；两者都没有才是
+    // 真正的客户端专属动作。会议在 `meetingCodeOf` 里由页面直接跳转。
+    const [plan] = planCardActions(url, {}, getServerPaths() as Record<string, unknown>)
+    if (plan?.kind === 'url') url = plan.url
+    else if (plan?.kind === 'app') url = await appUrlByCode(app, plan.code)
+    else url = ''
+    if (!url) {
+      throw new Error(
+        meetingCodeOf(app) !== null
+          ? '会议请在「会议」页打开'
+          : '该应用是客户端专属动作，暂不支持直接打开',
+      )
+    }
   }
 
   const useBrowser = target === 'browser' || app.openMode === 1
