@@ -1685,7 +1685,19 @@ pub async fn mail_body(
     let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
         // 正文已经缓存过就直接返回：查看邮件（尤其是带大附件的）不该每次都重下整封。
-        if let Some(cached) = db.body(&account.email, &mailbox, uid).ok().flatten() {
+        if let Some(mut cached) = db.body(&account.email, &mailbox, uid).ok().flatten() {
+            // 旧缓存里的会议邀请提示没有 href（升级前写入的），按 UID 从日程库补上，
+            // 否则邮件详情里的「查看日程」不会出现。
+            if let Some(note) = cached.calendar.as_mut() {
+                if note.href.is_empty() && !note.uid.is_empty() {
+                    if let Some(event) = calendar_db.event_by_uid(&account.email, &note.uid)? {
+                        note.href = event.href;
+                        note.collection = event.collection;
+                        note.start_at = event.start_at;
+                        let _ = db.save_body(&account.email, &mailbox, &cached);
+                    }
+                }
+            }
             return Ok(cached);
         }
         let mut session = pool.session(&account, &password)?;
@@ -2527,6 +2539,9 @@ fn ingest_calendar(
                 summary: String::new(),
                 action: "error".into(),
                 detail: format!("日程处理失败：{error}"),
+                href: String::new(),
+                collection: String::new(),
+                start_at: 0,
             }),
         }
     })

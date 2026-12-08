@@ -292,8 +292,19 @@
           </template>
           <button class="ghost danger" :disabled="operating" @click="requestDelete([`${selectedMailbox}:${selected.uid}`])" title="删除" aria-label="删除"><AppIcon name="trash" /></button>
         </div>
-        <div v-if="selected.calendar" class="mail-calendar-note" :class="{ error: selected.calendar.action === 'error' }">
-          {{ selected.calendar.detail }}
+        <div
+          v-if="selected.calendar"
+          class="mail-calendar-note"
+          :class="{ error: selected.calendar.action === 'error', link: calendarNote }"
+          :role="calendarNote ? 'button' : undefined"
+          :tabindex="calendarNote ? 0 : undefined"
+          :title="calendarNote ? '查看本地日程' : undefined"
+          @click="openCalendarNote"
+          @keydown.enter.prevent="openCalendarNote"
+          @keydown.space.prevent="openCalendarNote"
+        >
+          <span class="note-text">{{ selected.calendar.detail }}</span>
+          <span v-if="calendarNote" class="note-link">查看日程 ›</span>
         </div>
         <div v-if="selected.attachments.length" class="attach-bar">
           <button
@@ -521,6 +532,30 @@ const canArchiveSelected = computed(
 )
 /** 当前正文的已读状态（`MailBody` 不带 flags，打开时记下）。 */
 const selectedSeen = ref(true)
+/** 会议邀请提示里能跳转的本地日程；只有已回写/已导入/本地已有的动作才有对应事件。 */
+const calendarNote = computed(() => {
+  const note = selected.value?.calendar
+  if (!note) return null
+  if (!['applied', 'imported', 'existing'].includes(note.action)) return null
+  if (!note.href && !note.uid) return null
+  return note
+})
+
+/** 点提示条跳到日历页并选中对应事件（与全局搜索共用 `/calendar?event=` 深链）。 */
+function openCalendarNote(): void {
+  const note = calendarNote.value
+  if (!note) return
+  const query: Record<string, string> = { start: String(note.startAt || 0) }
+  // 旧缓存没有 href 时按 UID 兜底；日历页也支持按 uid 匹配。
+  const href = note.href || (note.uid ? `imip:${note.uid}` : '')
+  if (href) query.event = href
+  if (note.uid) query.uid = note.uid
+  // iMIP 临时副本不在任何真实日历集合里，传了反而会让日历页切不到集合。
+  if (note.collection && !note.collection.startsWith('imip:')) {
+    query.collection = note.collection
+  }
+  void router.push({ path: '/calendar', query })
+}
 /** 移动目标与操作互斥标记。 */
 const moveTarget = ref('')
 const operating = ref(false)
@@ -2404,7 +2439,19 @@ onUnmounted(() => {
   margin: 8px 16px 0; padding: 7px 10px; border-radius: 8px;
   background: var(--hover); border: 1px solid var(--border);
   font-size: 12px; color: var(--text);
+  display: flex; align-items: center; gap: 8px;
 }
+.mail-calendar-note .note-text { flex: 1; min-width: 0; }
+.mail-calendar-note.link { cursor: pointer; }
+.mail-calendar-note.link .note-text {
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.mail-calendar-note.link:hover { border-color: var(--link); background: var(--surface); }
+.mail-calendar-note.link:hover .note-text { text-decoration-thickness: 2px; }
+.mail-calendar-note.link:focus-visible { outline: 2px solid var(--link); outline-offset: 1px; }
+.mail-calendar-note .note-link { flex-shrink: 0; color: var(--link); font-weight: 600; }
 .mail-calendar-note.error { border-color: #c0392b; color: #c0392b; }
 .attach-bar {
   display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 16px;

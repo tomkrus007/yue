@@ -56,6 +56,15 @@ pub struct MailCalendar {
     /// `ignored`（无需处理）/ `error`（解析或写库失败）。
     pub action: String,
     pub detail: String,
+    /// 本地日程的 href；空串表示本地没有可跳转的事件（前端据此决定是否给「查看日程」）。
+    #[serde(default)]
+    pub href: String,
+    /// 本地日程所属日历集合（多日历时用来切到正确的那一个）；空串表示未知。
+    #[serde(default)]
+    pub collection: String,
+    /// 本地日程开始时间（Unix 毫秒），用于深链定位到对应月份；0 表示未知。
+    #[serde(default)]
+    pub start_at: i64,
 }
 
 /// 撤销会议的结果。
@@ -103,6 +112,7 @@ impl CaldavClient {
     fn new(user: &str, password: &str) -> Result<Self, String> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(15))
             .timeout(REQUEST_TIMEOUT)
             .build()
             .map_err(|e| format!("初始化 CalDAV 客户端失败：{e}"))?;
@@ -160,31 +170,52 @@ impl CaldavClient {
         for _ in 0..8 {
             let verb = reqwest::Method::from_bytes(method.as_bytes())
                 .map_err(|e| format!("非法 CalDAV 方法 {method}：{e}"))?;
-            let mut req = self
-                .http
-                .request(verb, &current)
-                .basic_auth(&self.user, Some(&self.password));
-            if let Some(depth) = depth {
-                req = req.header("Depth", depth.to_string());
-            }
-            for (key, value) in extra {
-                req = req.header(*key, value);
-            }
-            if let Some(cookie) = self.cookie_header() {
-                req = req.header("Cookie", cookie);
-            }
-            if let Some(payload) = body {
-                req = req.body(payload.to_string());
-                if !has_content_type {
-                    req = req.header(
-                        "Content-Type",
-                        content_type.unwrap_or("application/xml; charset=utf-8"),
-                    );
+            // 国内网络下 TLS 握手有概率被中途掐断，reqwest 只会报
+            // 「error sending request」；幂等方法重试几次基本都能恢复。
+            // PUT 可能已经写进服务端，不重试，避免重复创建或 412。
+            let attempts: u64 = if is_idempotent(&method) { 3 } else { 1 };
+            let mut last_error = String::new();
+            let mut sent: Option<reqwest::Response> = None;
+            for attempt in 0..attempts {
+                let mut req = self
+                    .http
+                    .request(verb.clone(), &current)
+                    .basic_auth(&self.user, Some(&self.password));
+                if let Some(depth) = depth {
+                    req = req.header("Depth", depth.to_string());
+                }
+                for (key, value) in extra {
+                    req = req.header(*key, value);
+                }
+                if let Some(cookie) = self.cookie_header() {
+                    req = req.header("Cookie", cookie);
+                }
+                if let Some(payload) = body {
+                    req = req.body(payload.to_string());
+                    if !has_content_type {
+                        req = req.header(
+                            "Content-Type",
+                            content_type.unwrap_or("application/xml; charset=utf-8"),
+                        );
+                    }
+                }
+                match req.send().await {
+                    Ok(response) => {
+                        sent = Some(response);
+                        break;
+                    }
+                    Err(e) => {
+                        last_error = error_chain(&e);
+                        if attempt + 1 < attempts {
+                            let backoff = Duration::from_millis(400 * (attempt + 1));
+                            tokio::time::sleep(backoff).await;
+                        }
+                    }
                 }
             }
-            let response = req.send().await.map_err(|e| {
-                format!("访问 CalDAV 失败：{e}")
-            })?;
+            let Some(response) = sent else {
+                return Err(format!("访问 CalDAV 失败：{last_error}"));
+            };
             self.absorb_cookies(response.headers());
             let status = response.status();
             let location = response
@@ -235,6 +266,30 @@ impl CaldavClient {
 
 fn local_tag(name: &str) -> &str {
     name.rsplit(':').next().unwrap_or(name)
+}
+
+/// 幂等的 DAV 方法：传输层失败可以安全重试（PUT 不在内，可能已写入服务端）。
+fn is_idempotent(method: &str) -> bool {
+    matches!(
+        method,
+        "PROPFIND" | "REPORT" | "GET" | "HEAD" | "OPTIONS" | "DELETE"
+    )
+}
+
+/// reqwest 的 `Display` 只给「error sending request」，真正原因（TLS 被掐断、
+/// DNS、超时等）在 source 链里；拼进错误文案才有排查价值。
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(err) = source {
+        let detail = err.to_string();
+        if !text.contains(&detail) {
+            text.push_str("：");
+            text.push_str(&detail);
+        }
+        source = err.source();
+    }
+    text
 }
 
 fn child_href(node: roxmltree::Node<'_, '_>) -> Option<String> {
@@ -1075,12 +1130,16 @@ pub fn ingest_imip(
             } else {
                 "收到会议回复，但本地没有对应的日程（可能尚未同步）".to_string()
             };
+            let local = db.event_by_uid(account, &uid)?;
             Ok(Some(MailCalendar {
                 method,
                 uid,
                 summary,
                 action: if changed > 0 { "applied" } else { "ignored" }.into(),
                 detail,
+                href: local.as_ref().map(|item| item.href.clone()).unwrap_or_default(),
+                collection: local.as_ref().map(|item| item.collection.clone()).unwrap_or_default(),
+                start_at: local.as_ref().map(|item| item.start_at).unwrap_or(0),
             }))
         }
         "CANCEL" => {
@@ -1093,12 +1152,16 @@ pub fn ingest_imip(
             } else {
                 "收到会议取消通知，但本地没有对应的日程".to_string()
             };
+            let local = db.event_by_uid(account, &uid)?;
             Ok(Some(MailCalendar {
                 method,
                 uid,
                 summary,
                 action: if changed > 0 { "applied" } else { "ignored" }.into(),
                 detail,
+                href: local.as_ref().map(|item| item.href.clone()).unwrap_or_default(),
+                collection: local.as_ref().map(|item| item.collection.clone()).unwrap_or_default(),
+                start_at: local.as_ref().map(|item| item.start_at).unwrap_or(0),
             }))
         }
         "REQUEST" => {
@@ -1116,15 +1179,21 @@ pub fn ingest_imip(
                     summary: event.summary.clone(),
                     action: "ignored".into(),
                     detail: "这是你自己发出的会议邀请".into(),
+                    href: String::new(),
+                    collection: String::new(),
+                    start_at: 0,
                 }));
             }
-            if db.event_by_uid(account, &event.uid)?.is_some() {
+            if let Some(existing) = db.event_by_uid(account, &event.uid)? {
                 return Ok(Some(MailCalendar {
                     method,
                     uid: event.uid.clone(),
                     summary: event.summary.clone(),
                     action: "existing".into(),
                     detail: format!("「{}」已在本地日程中", event.summary),
+                    href: existing.href,
+                    collection: existing.collection,
+                    start_at: existing.start_at,
                 }));
             }
             let row = CalendarEvent {
@@ -1155,6 +1224,9 @@ pub fn ingest_imip(
                 summary: event.summary.clone(),
                 action: "imported".into(),
                 detail: format!("已把会议邀请「{}」加入日程", event.summary),
+                href: row.href,
+                collection: row.collection,
+                start_at: row.start_at,
             }))
         }
         _ => Ok(None),
@@ -2391,6 +2463,9 @@ END:VCALENDAR\r\n";
         assert_eq!(outcome.action, "applied");
         let stored = db.event_by_uid(account, "series@example.com").unwrap().unwrap();
         assert_eq!(stored.attendees[0].partstat, "ACCEPTED");
+        // 邮件提示要能跳回本地日程。
+        assert_eq!(outcome.href, stored.href);
+        assert_eq!(outcome.start_at, stored.start_at);
 
         let cancel = "BEGIN:VCALENDAR\r\nMETHOD:CANCEL\r\nBEGIN:VEVENT\r\nUID:series@example.com\r\nDTSTART:20260105T010000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let outcome = ingest_imip(&db, account, cancel).unwrap().unwrap();
@@ -2409,6 +2484,10 @@ END:VCALENDAR\r\n";
         let stored = db.event_by_uid(account, "invite-1@example.com").unwrap().unwrap();
         assert_eq!(stored.href, "imip:invite-1@example.com");
         assert_eq!(stored.summary, "外部评审");
+        // 新导入的临时副本也要能直接跳转。
+        assert_eq!(outcome.href, "imip:invite-1@example.com");
+        assert_eq!(outcome.collection, "imip:");
+        assert_eq!(outcome.start_at, stored.start_at);
 
         // CalDAV 同步拿到真实 href 后，临时副本应被清掉。
         let mut remote = stored.clone();

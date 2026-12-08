@@ -96,6 +96,12 @@ export interface MailCalendar {
   /** applied / imported / existing / ignored / error */
   action: string
   detail: string
+  /** 本地日程 href；空串表示没有可跳转的事件 */
+  href?: string
+  /** 本地日程所属日历集合（多日历时用于切换） */
+  collection?: string
+  /** 本地日程开始时间（Unix 毫秒），用于深链定位月份 */
+  startAt?: number
 }
 
 export interface VerifyResult {
