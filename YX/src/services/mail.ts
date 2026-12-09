@@ -473,6 +473,25 @@ export function mailArchiveAttachment(
   return call('保存归档附件', 'mail_archive_attachment', { accountId, id, index, path })
 }
 
+/** 归档附件的图片预览：返回 base64 内容，前端拼成 `data:` URL。 */
+export function mailArchiveAttachmentPreview(
+  accountId: string,
+  id: number,
+  index: number,
+): Promise<string> {
+  return call('读取归档附件', 'mail_archive_attachment_preview', { accountId, id, index })
+}
+
+/** 用系统默认程序打开归档附件：Rust 先落到缓存目录再打开，返回落盘路径。 */
+export function mailArchiveAttachmentOpen(
+  accountId: string,
+  id: number,
+  index: number,
+  name: string,
+): Promise<string> {
+  return call('打开归档附件', 'mail_archive_attachment_open', { accountId, id, index, name })
+}
+
 /** 从本地归档删除（服务端早已删除，不走 IMAP）。 */
 export function mailArchiveDelete(accountId: string, ids: number[]): Promise<number> {
   return call('删除归档', 'mail_archive_delete', { accountId, ids })
@@ -626,6 +645,40 @@ export function mailAttachmentSave(
     uid,
     index,
     path,
+    password: null,
+  })
+}
+
+/** 图片附件预览：返回 base64 内容，前端拼成 `data:` URL 交给预览窗口。 */
+export function mailAttachmentPreview(
+  account: MailAccount,
+  mailbox: string,
+  uid: number,
+  index: number,
+): Promise<string> {
+  return call('读取附件', 'mail_attachment_preview', {
+    account,
+    mailbox,
+    uid,
+    index,
+    password: null,
+  })
+}
+
+/** 用系统默认程序打开附件：Rust 先落到缓存目录再打开，返回落盘路径。 */
+export function mailAttachmentOpen(
+  account: MailAccount,
+  mailbox: string,
+  uid: number,
+  index: number,
+  name: string,
+): Promise<string> {
+  return call('打开附件', 'mail_attachment_open', {
+    account,
+    mailbox,
+    uid,
+    index,
+    name,
     password: null,
   })
 }

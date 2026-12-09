@@ -426,3 +426,12 @@
   `oab:autoMatch` 回源，本地 `contacts.db` 始终要查；否则第一次远程失败后，后面再输入就完全
   不出联想。另外中文输入法合成阶段（拼音）的 `input` 事件不能触发查询，要等
   `compositionend` 后按上屏文本查一次，否则每个拼音字母都会过滤一遍。
+- **读信正文的链接不能在宿主里挂监听**：`<iframe sandbox srcdoc>` 里，宿主对
+  `contentDocument` 调 `addEventListener` 是无效的——WKWebView 在「脚本被沙箱禁用」的文档里
+  不会执行任何 JS 监听器（实测 `contentDocument` 能拿到、`<a>` 也能拿到，但 click/contextmenu
+  一次都不触发，`sandbox="allow-same-origin"` 也一样）。邮件正文必须用 `sandbox="allow-scripts"`
+  （不给 `allow-same-origin`，保持不透明源、拿不到宿主 DOM），在正文里注入自己的桥脚本，用
+  `postMessage` 把链接点击/右键坐标回传给宿主；宿主用每次渲染随机生成的 token 校验来源。
+  注入桥脚本前必须净化邮件 HTML（`src/services/mailReader.ts`），否则等于执行邮件里的脚本。
+  另外，沙箱里不做 `allow-popups` 时 `target=_blank` 和原生右键「Open Link in New Window」
+  都不会有反应，宿主只能自己接管点击与右键菜单。
