@@ -307,24 +307,41 @@
           <span v-if="calendarNote" class="note-link">查看日程 ›</span>
         </div>
         <div v-if="selected.attachments.length" class="attach-bar">
-          <button
+          <div
             v-for="attachment in selected.attachments"
             :key="attachment.index"
             class="attach-chip"
-            :title="`${attachment.mime} · ${formatSize(attachment.size)}`"
-            @click="saveAttachment(attachment)"
           >
-            <AppIcon name="paperclip" />
-            <span class="attach-name">{{ attachment.name }}</span>
-            <span class="attach-size">{{ formatSize(attachment.size) }}</span>
-          </button>
+            <button
+              class="attach-main"
+              :title="attachmentHint(attachment)"
+              :disabled="attachmentBusy !== null"
+              @click="openAttachment(attachment)"
+            >
+              <AppIcon :name="isImageAttachment(attachment) ? 'image' : 'paperclip'" />
+              <span class="attach-name">{{ attachment.name }}</span>
+              <span class="attach-size">
+                {{ attachmentBusy === attachment.index ? '处理中…' : formatSize(attachment.size) }}
+              </span>
+            </button>
+            <button
+              class="attach-save"
+              title="另存为…"
+              aria-label="保存附件"
+              :disabled="attachmentBusy !== null"
+              @click="saveAttachment(attachment)"
+            >
+              <AppIcon name="save" />
+            </button>
+          </div>
         </div>
         <iframe
-          v-if="selected.html"
+          v-if="reader.html"
+          ref="mailFrame"
           class="mail-html"
-          sandbox=""
+          sandbox="allow-scripts"
           referrerpolicy="no-referrer"
-          :srcdoc="selected.html"
+          :srcdoc="reader.html"
         ></iframe>
         <pre v-else class="mail-text">{{ selected.text || '（无正文）' }}</pre>
       </article>
@@ -412,6 +429,22 @@
       @close="rulesDialog.open = false"
       @replayed="onRulesReplayed"
     />
+
+    <!-- 邮件正文里的链接：原生右键菜单的“打开链接”在沙箱 iframe 里不生效，用自绘菜单兜住 -->
+    <div
+      v-if="linkMenu.open"
+      class="menu-mask"
+      @click="closeLinkMenu"
+      @contextmenu.prevent="closeLinkMenu"
+    ></div>
+    <div
+      v-if="linkMenu.open"
+      class="link-menu"
+      :style="{ left: `${linkMenu.x}px`, top: `${linkMenu.y}px` }"
+    >
+      <button @click="openLinkMenuTarget">在浏览器中打开</button>
+      <button @click="copyLinkMenuTarget">复制链接</button>
+    </div>
   </div>
 </template>
 
@@ -419,6 +452,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { save } from '@tauri-apps/plugin-dialog'
+import { openUrl } from '@tauri-apps/plugin-opener'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import SideNav from '../components/SideNav.vue'
 import SignatureEditor from '../components/SignatureEditor.vue'
@@ -432,9 +466,13 @@ import {
   loadAccount,
   mailArchive,
   mailArchiveAttachment,
+  mailArchiveAttachmentOpen,
+  mailArchiveAttachmentPreview,
   mailArchiveBody,
   mailArchiveDelete,
   mailArchivePage,
+  mailAttachmentOpen,
+  mailAttachmentPreview,
   mailAttachmentSave,
   mailBody,
   mailCachedBody,
@@ -471,6 +509,12 @@ import {
   type OutboxItem,
 } from '../services/mail'
 import { sanitizeMailHtml, textToHtml } from '../services/mailHtml'
+import { openImagePreviewWindow } from '../services/previewWindow'
+import {
+  MAIL_LINK_SOURCE,
+  prepareReaderHtml,
+  type MailLinkMessage,
+} from '../services/mailReader'
 import { loadCreds } from '../services/credentials'
 import { splitAddressList } from '../services/mailAddressBook'
 import {
@@ -532,6 +576,12 @@ const canArchiveSelected = computed(
 )
 /** 当前正文的已读状态（`MailBody` 不带 flags，打开时记下）。 */
 const selectedSeen = ref(true)
+/** 邮件正文 iframe：正文是外部 HTML，靠沙箱隔离；链接点击由正文里的桥脚本回传。 */
+const mailFrame = ref<HTMLIFrameElement | null>(null)
+/** 读信正文：净化后的 HTML + 本次渲染的 postMessage token。 */
+const reader = ref({ html: '', token: '' })
+/** 正文链接的右键菜单（原生菜单的打开动作在沙箱 iframe 里不生效）。 */
+const linkMenu = reactive({ open: false, x: 0, y: 0, href: '' })
 /** 会议邀请提示里能跳转的本地日程；只有已回写/已导入/本地已有的动作才有对应事件。 */
 const calendarNote = computed(() => {
   const note = selected.value?.calendar
@@ -1467,6 +1517,87 @@ async function openMessage(item: MailSummary) {
   }
 }
 
+/** 每次渲染正文都换一个 token：只有当前这封邮件的桥脚本能发回被接受的消息。 */
+function randomToken(): string {
+  try {
+    return crypto.randomUUID()
+  } catch {
+    return `${Date.now()}-${Math.random().toString(36).slice(2)}`
+  }
+}
+
+/**
+ * 读信正文只在换邮件时重新净化，避免每次渲染都解析一遍外部 HTML。
+ * 正文 iframe 是 `allow-scripts` 的沙箱（没有 `allow-same-origin`），
+ * 链接点击/右键由正文里的桥脚本 postMessage 回来。
+ */
+watch(
+  selected,
+  (body) => {
+    closeLinkMenu()
+    if (!body?.html) {
+      reader.value = { html: '', token: '' }
+      return
+    }
+    const token = randomToken()
+    reader.value = { html: prepareReaderHtml(body.html, token), token }
+  },
+  { immediate: true },
+)
+
+async function openMailLink(href: string) {
+  clearTips()
+  try {
+    await openUrl(href)
+  } catch {
+    error.value = '打开链接失败，请重试'
+  }
+}
+
+/** 正文 iframe 发回的链接事件：点击直接开浏览器，右键弹自绘菜单。 */
+function onMailFrameMessage(event: MessageEvent) {
+  const data = event.data as MailLinkMessage | null
+  if (!data || data.source !== MAIL_LINK_SOURCE) return
+  if (!reader.value.token || data.token !== reader.value.token) return
+  const href = typeof data.href === 'string' ? data.href.trim() : ''
+  if (!href || !/^(?:https?:|mailto:)/i.test(href)) return
+  if (data.action === 'menu') {
+    const rect = mailFrame.value?.getBoundingClientRect()
+    const x = typeof data.x === 'number' ? data.x : 0
+    const y = typeof data.y === 'number' ? data.y : 0
+    linkMenu.open = true
+    linkMenu.href = href
+    linkMenu.x = Math.min((rect?.left ?? 0) + x, window.innerWidth - 200)
+    linkMenu.y = Math.min((rect?.top ?? 0) + y, window.innerHeight - 84)
+    return
+  }
+  if (data.action === 'open') void openMailLink(href)
+}
+
+function closeLinkMenu() {
+  linkMenu.open = false
+  linkMenu.href = ''
+}
+
+function openLinkMenuTarget() {
+  const href = linkMenu.href
+  closeLinkMenu()
+  if (href) void openMailLink(href)
+}
+
+async function copyLinkMenuTarget() {
+  const href = linkMenu.href
+  closeLinkMenu()
+  if (!href) return
+  clearTips()
+  try {
+    await navigator.clipboard.writeText(href)
+    notice.value = '链接已复制'
+  } catch {
+    error.value = '复制链接失败'
+  }
+}
+
 /** 可移动到的文件夹：排除当前文件夹与不可选中的虚拟节点。 */
 const moveTargets = computed(() =>
   folders.value.filter(
@@ -1950,14 +2081,96 @@ function extractEmail(value: string): string {
   return (match ? match[1] : value).trim()
 }
 
+/** 正在预览/打开的附件序号；同一时间只处理一个，避免重复下载整封邮件。 */
+const attachmentBusy = ref<number | null>(null)
+
+/** 应用内能直接渲染的图片后缀（WebView 不支持的格式仍可「另存为」后打开）。 */
+const PREVIEW_IMAGE_EXTENSIONS = new Set([
+  'png', 'jpg', 'jpeg', 'gif', 'bmp', 'webp', 'avif', 'svg', 'tif', 'tiff', 'heic', 'heif',
+])
+
+function attachmentExtension(attachment: MailAttachment): string {
+  return (attachment.name.split('.').pop() || '').toLowerCase()
+}
+
+/** 图片走应用内预览，其它格式交给系统默认程序。 */
+function isImageAttachment(attachment: MailAttachment): boolean {
+  if (attachment.mime.toLowerCase().startsWith('image/')) return true
+  return PREVIEW_IMAGE_EXTENSIONS.has(attachmentExtension(attachment))
+}
+
+function attachmentHint(attachment: MailAttachment): string {
+  const action = isImageAttachment(attachment) ? '点击预览' : '点击用系统程序打开'
+  return `${attachment.mime || '未知类型'} · ${formatSize(attachment.size)} · ${action}`
+}
+
+/** 点击附件：图片开预览窗口，其它格式交给系统默认程序。 */
+async function openAttachment(attachment: MailAttachment) {
+  if (!account.value || !selected.value || attachmentBusy.value !== null) return
+  const seq = bodySeq
+  const body = selected.value
+  // 归档邮件的附件从 `mail.db` 里的原文取，不走 IMAP。
+  const archived = readingArchive.value
+  attachmentBusy.value = attachment.index
+  clearTips()
+  try {
+    if (isImageAttachment(attachment)) {
+      const base64 = archived
+        ? await mailArchiveAttachmentPreview(account.value.email, body.uid, attachment.index)
+        : await mailAttachmentPreview(
+            account.value,
+            selectedMailbox.value,
+            body.uid,
+            attachment.index,
+          )
+      if (seq !== bodySeq || selected.value !== body) return
+      const extension = attachmentExtension(attachment)
+      const mime = attachment.mime || `image/${extension === 'jpg' ? 'jpeg' : extension || 'png'}`
+      await openImagePreviewWindow(`${attachment.name} · 附件预览`, {
+        images: [
+          {
+            downloadUrl: '',
+            extension,
+            size: attachment.size,
+            fileName: attachment.name,
+            dataUrl: `data:${mime};base64,${base64}`,
+          },
+        ],
+        index: 0,
+      })
+      return
+    }
+    const path = archived
+      ? await mailArchiveAttachmentOpen(
+          account.value.email,
+          body.uid,
+          attachment.index,
+          attachment.name,
+        )
+      : await mailAttachmentOpen(
+          account.value,
+          selectedMailbox.value,
+          body.uid,
+          attachment.index,
+          attachment.name,
+        )
+    if (seq !== bodySeq || selected.value !== body) return
+    notice.value = `已用系统程序打开：${path}`
+  } catch (e) {
+    error.value = messageOf(e)
+  } finally {
+    attachmentBusy.value = null
+  }
+}
+
 async function saveAttachment(attachment: MailAttachment) {
-  if (!account.value || !selected.value) return
+  if (!account.value || !selected.value || attachmentBusy.value !== null) return
   const seq = bodySeq
   const body = selected.value
   const path = await save({ defaultPath: attachment.name })
   if (seq !== bodySeq || selected.value !== body) return
   if (!path) return
-  loading.value = true
+  attachmentBusy.value = attachment.index
   clearTips()
   // 归档邮件的附件从 `mail.db` 里的原文取，不走 IMAP。
   const archived = readingArchive.value
@@ -1975,7 +2188,7 @@ async function saveAttachment(attachment: MailAttachment) {
   } catch (e) {
     error.value = messageOf(e)
   } finally {
-    loading.value = false
+    attachmentBusy.value = null
   }
 }
 
@@ -2152,6 +2365,7 @@ watch(mailbox, (name) => setMailInboxActive(name.toUpperCase() === 'INBOX'))
 watch(mailAutoReplayRevision, () => void onRulesReplayed())
 
 onMounted(async () => {
+  window.addEventListener('message', onMailFrameMessage)
   startPolling()
   // 写信窗口关窗/发信/存待发送后回传结果，这里刷新草稿与待发送
   unlistenCompose = await listen<ComposeResult>(COMPOSE_RESULT_EVENT, (event) => {
@@ -2212,6 +2426,7 @@ watch(
 )
 
 onUnmounted(() => {
+  window.removeEventListener('message', onMailFrameMessage)
   flushSignatureSave()
   setMailInboxActive(false)
   if (pollTimer) clearInterval(pollTimer)
@@ -2458,14 +2673,39 @@ onUnmounted(() => {
   border-bottom: 1px solid var(--divider); flex-shrink: 0;
 }
 .attach-chip {
-  display: flex; align-items: center; gap: 6px; max-width: 260px;
-  padding: 5px 10px; border: 1px solid var(--border); border-radius: 14px;
-  font-size: 12px; color: var(--text); background: var(--surface);
+  display: flex; align-items: center; max-width: 280px;
+  border: 1px solid var(--border); border-radius: 14px;
+  background: var(--surface); overflow: hidden;
 }
-.attach-chip:hover { background: var(--hover); }
+.attach-main {
+  display: flex; align-items: center; gap: 6px; min-width: 0;
+  padding: 5px 4px 5px 10px; border-radius: 14px 0 0 14px;
+  font-size: 12px; color: var(--text); background: transparent;
+}
+.attach-main:hover:not(:disabled) { background: var(--hover); }
+.attach-main:disabled { opacity: 0.55; }
+.attach-save {
+  flex: none; width: 26px; height: 26px; display: inline-flex; align-items: center; justify-content: center;
+  padding: 0; margin-right: 2px; border-radius: 50%; background: transparent; color: var(--text-muted);
+}
+.attach-save:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.attach-save:disabled { opacity: 0.45; }
 .attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attach-size { color: var(--text-muted); font-size: 11px; flex-shrink: 0; }
 .mail-html { flex: 1; min-height: 0; width: 100%; border: 0; background: #fff; }
+/* 正文链接右键菜单：原生菜单的“打开链接”在沙箱 iframe 里不生效，这里自绘一个。 */
+.menu-mask { position: fixed; inset: 0; z-index: 90; }
+.link-menu {
+  position: fixed; z-index: 91; min-width: 168px; padding: 4px;
+  display: flex; flex-direction: column; gap: 2px;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 8px; box-shadow: var(--shadow-2);
+}
+.link-menu button {
+  display: block; width: 100%; padding: 7px 10px; border-radius: 5px; text-align: left;
+  font-size: 12px; color: var(--text); background: transparent;
+}
+.link-menu button:hover { background: var(--hover); }
 .mail-text {
   flex: 1; min-height: 0; margin: 0; padding: 16px; overflow: auto;
   font: 13px/1.7 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif;

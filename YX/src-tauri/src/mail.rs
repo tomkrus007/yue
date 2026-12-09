@@ -26,7 +26,7 @@ use mail_parser::DateTime;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tauri::async_runtime::spawn_blocking;
-use tauri::State;
+use tauri::{Manager, State};
 use utf7_imap::{decode_utf7_imap, encode_utf7_imap};
 
 use crate::calendar::MailCalendar;
@@ -40,6 +40,8 @@ use crate::mail_transport::{smtp_transport, ImapPool, ImapSession};
 const MAX_EMBEDDED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// 取附件时允许整封原始邮件的大小（附件包含在原始邮件里）。
 const MAX_ATTACHMENT_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+/// 图片预览走 base64 塞进 IPC，过大的图会让 WebView 卡住，超过就只允许另存后查看。
+const MAX_PREVIEW_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2114,10 +2116,75 @@ fn embed_mail_images(html: &str, parsed: &mail_parser::Message) -> (String, Hash
     (html, rendered)
 }
 
-/// 保存附件到指定路径。索引与 `MailBody.attachments[].index` 一致。
+/// 从缓存正文里取附件元数据（名称/类型），用来和 `BODYSTRUCTURE` 对分片。
+fn cached_attachment(
+    db: &MailDb,
+    email: &str,
+    mailbox: &str,
+    uid: u32,
+    index: usize,
+) -> Option<MailAttachment> {
+    db.body(email, mailbox, uid)
+        .ok()
+        .flatten()
+        .and_then(|body| body.attachments.into_iter().find(|item| item.index == index))
+}
+
+/// 取在线邮件里的一个附件，保存 / 预览 / 打开共用。
 ///
 /// 优先按 `BODYSTRUCTURE` 定位分片，只下载这一个附件（`BODY.PEEK[<分片>]`），
 /// 这样整封很大时也能取附件；定位或下载失败再回落到整封下载。
+fn load_online_attachment(
+    session: &mut ImapSession,
+    db: &MailDb,
+    email: &str,
+    mailbox: &str,
+    uid: u32,
+    index: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(attachment) = cached_attachment(db, email, mailbox, uid, index) {
+        if let Some(bytes) = fetch_attachment_part(session, uid, &attachment) {
+            return Ok(bytes);
+        }
+    }
+
+    let messages = session
+        .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
+        .map_err(|e| format!("读取邮件失败：{e}"))?;
+    let raw = match messages.iter().find_map(|message| message.body()) {
+        Some(raw) => raw,
+        None => {
+            let _ = db.remove_messages(email, mailbox, &[uid]);
+            return Err("这封邮件已不在服务器上（可能已被移动或删除），已从本地列表移除".into());
+        }
+    };
+    if raw.len() > MAX_ATTACHMENT_MESSAGE_BYTES {
+        return Err(format!(
+            "邮件过大（{:.1} MB），暂不支持读取其中的附件",
+            raw.len() as f64 / 1024.0 / 1024.0
+        ));
+    }
+    let parsed =
+        mail_parser::MessageParser::default().parse(raw).ok_or_else(|| "邮件解析失败".to_string())?;
+    let part = parsed
+        .attachments()
+        .nth(index)
+        .ok_or_else(|| "附件不存在或已被删除".to_string())?;
+    Ok(part.decoded().into_owned())
+}
+
+/// 预览用的 base64：超大图片直接拒绝，避免几十 MB 的 data URL 卡死 WebView。
+fn preview_payload(bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() > MAX_PREVIEW_IMAGE_BYTES {
+        return Err(format!(
+            "附件过大（{:.1} MB），请保存后用系统程序查看",
+            bytes.len() as f64 / 1024.0 / 1024.0
+        ));
+    }
+    Ok(STANDARD.encode(bytes))
+}
+
+/// 保存附件到指定路径。索引与 `MailBody.attachments[].index` 一致。
 #[tauri::command]
 pub async fn mail_attachment_save(
     credentials: State<'_, Db>,
@@ -2138,47 +2205,75 @@ pub async fn mail_attachment_save(
         session
             .select(&mailbox)
             .map_err(|e| format!("打开文件夹失败：{e}"))?;
-
-        // 缓存的正文里已经有附件的名称/类型，可以拿来和 BODYSTRUCTURE 对分片。
-        let cached = db
-            .body(&account.email, &mailbox, uid)
-            .ok()
-            .flatten()
-            .and_then(|body| body.attachments.into_iter().find(|item| item.index == index));
-        if let Some(attachment) = cached.as_ref() {
-            if let Some(bytes) = fetch_attachment_part(&mut session, uid, attachment) {
-                return write_attachment(&path, &bytes);
-            }
-        }
-
-        let messages = session
-            .uid_fetch(uid.to_string(), "(BODY.PEEK[])")
-            .map_err(|e| format!("读取邮件失败：{e}"))?;
-        let raw = match messages.iter().find_map(|message| message.body()) {
-            Some(raw) => raw,
-            None => {
-                let _ = db.remove_messages(&account.email, &mailbox, &[uid]);
-                return Err("这封邮件已不在服务器上（可能已被移动或删除），已从本地列表移除".into());
-            }
-        };
-        if raw.len() > MAX_ATTACHMENT_MESSAGE_BYTES {
-            return Err(format!(
-                "邮件过大（{:.1} MB），暂不支持保存其中的附件",
-                raw.len() as f64 / 1024.0 / 1024.0
-            ));
-        }
-        let parsed =
-            mail_parser::MessageParser::default().parse(raw).ok_or_else(|| "邮件解析失败".to_string())?;
-
-        let part = parsed
-            .attachments()
-            .nth(index)
-            .ok_or_else(|| "附件不存在或已被删除".to_string())?;
-        let bytes = part.decoded();
-        write_attachment(&path, bytes.as_ref())
+        let bytes = load_online_attachment(&mut session, &db, &account.email, &mailbox, uid, index)?;
+        write_attachment(&path, &bytes)
     })
     .await
     .map_err(|e| format!("保存附件失败：{e}"))?
+}
+
+/// 图片附件预览：返回 base64 内容，前端拼成 `data:` URL 交给预览窗口。
+///
+/// 预览窗口是独立 WebView，主窗口的 blob URL 跨窗口无效，只能走 data URL
+/// （与头像预览同一套做法）。
+#[tauri::command]
+pub async fn mail_attachment_preview(
+    credentials: State<'_, Db>,
+    db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
+    account: MailAccount,
+    password: Option<String>,
+    mailbox: String,
+    uid: u32,
+    index: usize,
+) -> Result<String, String> {
+    let db = db.inner().clone();
+    let pool = pool.inner().clone();
+    let password = resolve_password(&credentials, &account.email, password)?;
+    spawn_blocking(move || {
+        let mut session = pool.session(&account, &password)?;
+        session
+            .select(&mailbox)
+            .map_err(|e| format!("打开文件夹失败：{e}"))?;
+        let bytes = load_online_attachment(&mut session, &db, &account.email, &mailbox, uid, index)?;
+        preview_payload(&bytes)
+    })
+    .await
+    .map_err(|e| format!("读取附件失败：{e}"))?
+}
+
+/// 用系统默认程序打开附件：先落到缓存目录，返回落盘路径。
+///
+/// 同一附件重复打开只覆盖同一个文件，不会在缓存目录里堆一堆副本。
+#[tauri::command]
+pub async fn mail_attachment_open(
+    app: tauri::AppHandle,
+    credentials: State<'_, Db>,
+    db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
+    account: MailAccount,
+    password: Option<String>,
+    mailbox: String,
+    uid: u32,
+    index: usize,
+    name: String,
+) -> Result<String, String> {
+    let db = db.inner().clone();
+    let pool = pool.inner().clone();
+    let password = resolve_password(&credentials, &account.email, password)?;
+    let target = attachment_cache_path(&app, &format!("{uid}-{index}"), &name)?;
+    spawn_blocking(move || {
+        let mut session = pool.session(&account, &password)?;
+        session
+            .select(&mailbox)
+            .map_err(|e| format!("打开文件夹失败：{e}"))?;
+        let bytes = load_online_attachment(&mut session, &db, &account.email, &mailbox, uid, index)?;
+        write_attachment(&target.to_string_lossy(), &bytes)?;
+        open_in_system(&app, &target)?;
+        Ok(target.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("打开附件失败：{e}"))?
 }
 
 /* ---------------- 本地归档 ---------------- */
@@ -2282,6 +2377,26 @@ pub async fn mail_archive_body(
     .map_err(|e| format!("读取归档邮件失败：{e}"))?
 }
 
+/// 归档邮件里的附件字节；保存 / 预览 / 打开共用（原文在 `mail.db`，不走 IMAP）。
+fn archive_attachment_bytes(
+    db: &MailDb,
+    account_id: &str,
+    id: u32,
+    index: usize,
+) -> Result<Vec<u8>, String> {
+    let raw = db
+        .archive_raw(account_id, id)?
+        .ok_or_else(|| "归档邮件不存在或已被删除".to_string())?;
+    let parsed = mail_parser::MessageParser::default()
+        .parse(raw.as_slice())
+        .ok_or_else(|| "归档邮件解析失败".to_string())?;
+    let part = parsed
+        .attachments()
+        .nth(index)
+        .ok_or_else(|| "附件不存在或已被删除".to_string())?;
+    Ok(part.decoded().into_owned())
+}
+
 /// 保存归档邮件里的附件；索引与 `MailBody.attachments[].index` 一致。
 #[tauri::command]
 pub async fn mail_archive_attachment(
@@ -2293,21 +2408,50 @@ pub async fn mail_archive_attachment(
 ) -> Result<u64, String> {
     let db = db.inner().clone();
     spawn_blocking(move || {
-        let raw = db
-            .archive_raw(&account_id, id)?
-            .ok_or_else(|| "归档邮件不存在或已被删除".to_string())?;
-        let parsed = mail_parser::MessageParser::default()
-            .parse(raw.as_slice())
-            .ok_or_else(|| "归档邮件解析失败".to_string())?;
-        let part = parsed
-            .attachments()
-            .nth(index)
-            .ok_or_else(|| "附件不存在或已被删除".to_string())?;
-        let bytes = part.decoded();
-        write_attachment(&path, bytes.as_ref())
+        let bytes = archive_attachment_bytes(&db, &account_id, id, index)?;
+        write_attachment(&path, &bytes)
     })
     .await
     .map_err(|e| format!("保存归档附件失败：{e}"))?
+}
+
+/// 归档附件的图片预览：返回 base64 内容，前端拼成 `data:` URL。
+#[tauri::command]
+pub async fn mail_archive_attachment_preview(
+    db: State<'_, MailDb>,
+    account_id: String,
+    id: u32,
+    index: usize,
+) -> Result<String, String> {
+    let db = db.inner().clone();
+    spawn_blocking(move || {
+        let bytes = archive_attachment_bytes(&db, &account_id, id, index)?;
+        preview_payload(&bytes)
+    })
+    .await
+    .map_err(|e| format!("读取归档附件失败：{e}"))?
+}
+
+/// 用系统默认程序打开归档邮件里的附件：先落到缓存目录，返回落盘路径。
+#[tauri::command]
+pub async fn mail_archive_attachment_open(
+    app: tauri::AppHandle,
+    db: State<'_, MailDb>,
+    account_id: String,
+    id: u32,
+    index: usize,
+    name: String,
+) -> Result<String, String> {
+    let db = db.inner().clone();
+    let target = attachment_cache_path(&app, &format!("archive-{id}-{index}"), &name)?;
+    spawn_blocking(move || {
+        let bytes = archive_attachment_bytes(&db, &account_id, id, index)?;
+        write_attachment(&target.to_string_lossy(), &bytes)?;
+        open_in_system(&app, &target)?;
+        Ok(target.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("打开归档附件失败：{e}"))?
 }
 
 fn write_attachment(path: &str, bytes: &[u8]) -> Result<u64, String> {
@@ -2317,6 +2461,38 @@ fn write_attachment(path: &str, bytes: &[u8]) -> Result<u64, String> {
     }
     std::fs::write(&target, bytes).map_err(|e| format!("写入附件失败：{e}"))?;
     Ok(bytes.len() as u64)
+}
+
+/// 预览 / 打开的临时落盘位置：`{app_cache_dir}/mail-preview/{key}-{文件名}`。
+fn attachment_cache_path(
+    app: &tauri::AppHandle,
+    key: &str,
+    name: &str,
+) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("无法定位缓存目录：{e}"))?
+        .join("mail-preview");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建缓存目录失败：{e}"))?;
+    Ok(dir.join(format!("{key}-{}", attachment_file_name(name))))
+}
+
+/// 附件名只保留文件名部分：名字里带路径分隔符时不能写到缓存目录之外。
+fn attachment_file_name(name: &str) -> &str {
+    std::path::Path::new(name)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("附件")
+}
+
+/// 交给系统默认程序（macOS 上是 `open`，Windows 是默认关联程序）。
+fn open_in_system(app: &tauri::AppHandle, path: &std::path::Path) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener()
+        .open_path(path.to_string_lossy(), None::<&str>)
+        .map_err(|_| "无法用系统程序打开该附件".to_string())
 }
 
 /// `BODYSTRUCTURE` 里的一个可下载叶子分片。
@@ -3115,6 +3291,15 @@ fn guess_mime(name: &str) -> &'static str {
 mod tests {
     use super::*;
     use crate::mail_transport::connect_imap;
+
+    #[test]
+    fn attachment_file_name_cannot_escape_cache_dir() {
+        assert_eq!(attachment_file_name("../../etc/passwd"), "passwd");
+        assert_eq!(attachment_file_name("/tmp/report.pdf"), "report.pdf");
+        assert_eq!(attachment_file_name("报告 2026.xlsx"), "报告 2026.xlsx");
+        assert_eq!(attachment_file_name(""), "附件");
+        assert_eq!(attachment_file_name(".."), "附件");
+    }
 
     #[test]
     fn previews_mail_before_fetching_large_attachment() {

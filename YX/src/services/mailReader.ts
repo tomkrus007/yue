@@ -1,0 +1,138 @@
+/**
+ * 读信正文的渲染准备。
+ *
+ * 邮件 HTML 来自外部，不能直接当页面渲染：这里先净化（去掉脚本、事件属性、
+ * 会加载别的文档的标签），再追加一段链接桥脚本，最后交给读信 iframe。
+ *
+ * iframe 只开 `allow-scripts`、不开 `allow-same-origin`：邮件内容拿不到宿主页面
+ * 的 DOM（不透明源），但链接点击/右键必须回到宿主处理——应用内导航会被 CSP
+ * 挡掉，`target=_blank` 在沙箱里也不生效——所以由桥脚本 postMessage 出来。
+ */
+
+import { textToHtml } from './mailHtml'
+
+/** 整体丢弃的标签：能执行代码、加载别的文档或改掉整篇文档的都不要。 */
+const DROP_TAGS = new Set([
+  'APPLET',
+  'BASE',
+  'EMBED',
+  'FRAME',
+  'FRAMESET',
+  'IFRAME',
+  'LINK',
+  'META',
+  'OBJECT',
+  'SCRIPT',
+  'TEMPLATE',
+])
+
+const UNSAFE_URL = /^\s*(?:javascript|vbscript|data:text\/html)/i
+
+/** 宿主用来校验消息来源的字段；正文里同一份 token 只注入一次。 */
+export const MAIL_LINK_SOURCE = 'yx-mail'
+
+export type MailLinkMessage = {
+  source?: string
+  token?: string
+  action?: string
+  href?: string
+  x?: number
+  y?: number
+}
+
+function linkBridge(token: string): string {
+  return `(function () {
+  var token = ${JSON.stringify(token)};
+  function anchorOf(node) {
+    while (node && node.nodeType === 1) {
+      var tag = node.tagName ? node.tagName.toUpperCase() : '';
+      if ((tag === 'A' || tag === 'AREA') &&
+          (node.hasAttribute('href') || node.hasAttribute('xlink:href'))) return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+  function hrefOf(node) {
+    var anchor = anchorOf(node);
+    if (!anchor) return '';
+    var href = anchor.getAttribute('href');
+    if (href == null) href = anchor.getAttribute('xlink:href');
+    return (href || '').trim();
+  }
+  function send(payload) {
+    payload.source = '${MAIL_LINK_SOURCE}';
+    payload.token = token;
+    try { parent.postMessage(payload, '*'); } catch (error) {}
+  }
+  document.addEventListener('click', function (event) {
+    var href = hrefOf(event.target);
+    if (!href || href.charAt(0) === '#') return;
+    event.preventDefault();
+    event.stopPropagation();
+    var selection = document.getSelection();
+    if (selection && !selection.isCollapsed) return;
+    send({ action: 'open', href: href });
+  }, true);
+  document.addEventListener('auxclick', function (event) {
+    if (event.button !== 1) return;
+    var href = hrefOf(event.target);
+    if (!href || href.charAt(0) === '#') return;
+    event.preventDefault();
+    send({ action: 'open', href: href });
+  }, true);
+  document.addEventListener('contextmenu', function (event) {
+    var href = hrefOf(event.target);
+    if (!/^(https?:|mailto:)/i.test(href)) return;
+    event.preventDefault();
+    send({ action: 'menu', href: href, x: event.clientX, y: event.clientY });
+  }, true);
+})();`
+}
+
+/** 去掉正文里能执行的东西；排版标签、`<style>` 和内嵌图片都保留，尽量不改观感。 */
+function stripUnsafe(doc: Document) {
+  for (const element of Array.from(doc.querySelectorAll('*'))) {
+    if (DROP_TAGS.has(element.tagName.toUpperCase())) {
+      element.remove()
+      continue
+    }
+    for (const attr of Array.from(element.attributes)) {
+      const name = attr.name.toLowerCase()
+      if (name.startsWith('on') || name === 'srcdoc') {
+        element.removeAttribute(attr.name)
+        continue
+      }
+      if (
+        (name === 'href' ||
+          name === 'src' ||
+          name === 'action' ||
+          name === 'formaction' ||
+          name === 'xlink:href') &&
+        UNSAFE_URL.test(attr.value)
+      ) {
+        element.removeAttribute(attr.name)
+      }
+    }
+  }
+}
+
+/**
+ * 准备读信正文：净化外部邮件 HTML，再追加链接桥脚本。
+ *
+ * `token` 由调用方每次渲染生成，用来校验 iframe 发回来的链接消息。
+ */
+export function prepareReaderHtml(html: string, token: string): string {
+  const bridge = linkBridge(token)
+  let doc: Document
+  try {
+    doc = new DOMParser().parseFromString(String(html), 'text/html')
+  } catch {
+    return `<!doctype html><html><body>${textToHtml(String(html))}<script>${bridge}</script></body></html>`
+  }
+  stripUnsafe(doc)
+  const body = doc.body ?? doc.documentElement
+  const script = doc.createElement('script')
+  script.textContent = bridge
+  body.appendChild(script)
+  return `<!doctype html>${doc.documentElement.outerHTML}`
+}
