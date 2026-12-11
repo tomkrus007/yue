@@ -44,17 +44,35 @@ export function unreadOf(mailbox: string): number {
   return perMailbox.value[mailbox] ?? 0
 }
 
-/** 只读本地库刷新计数；失败保持上一次的值，不打断界面。 */
-export async function refreshMailUnread(): Promise<void> {
-  if (!account) return
+/**
+ * 读库请求串行化。
+ *
+ * 后台轮询、页面同步、点开邮件后重算都会触发这里；并发读本地库时返回顺序不保证，
+ * 早发出的旧计数晚到就会把刚清掉的角标又写回去（表现为「看完新邮件角标不消失」）。
+ * 串成一条链后，最后一次读库的结果一定是最后落地的。
+ */
+let unreadQueue: Promise<void> = Promise.resolve()
+
+async function readUnread(): Promise<void> {
+  const current = account
+  if (!current) return
   try {
-    const rows = await mailUnread(account.email)
+    const rows = await mailUnread(current.email)
+    // 读库期间切换了账号：这份结果属于旧账号，丢弃。
+    if (account !== current) return
     const next: Record<string, number> = {}
     for (const row of rows) next[row.mailbox] = row.unread
     perMailbox.value = next
   } catch {
     // 本地库异常时保持原值
   }
+}
+
+/** 只读本地库刷新计数；失败保持上一次的值，不打断界面。 */
+export function refreshMailUnread(): Promise<void> {
+  const next = unreadQueue.then(readUnread, readUnread)
+  unreadQueue = next
+  return next
 }
 
 async function tick(): Promise<void> {
