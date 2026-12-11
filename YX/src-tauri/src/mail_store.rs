@@ -224,7 +224,9 @@ impl MailDb {
         })
     }
 
-    /// 串行执行邮件同步，避免后台轮询和手动补跑同时对同一封邮件执行规则。
+    /// 串行执行「读服务端旗标 → 写缓存」与「改服务端旗标 → 写缓存」两条链路：
+    /// 避免后台轮询和手动补跑同时对同一封邮件执行规则，也避免同步拿到的旧 FLAGS
+    /// 把用户刚点开/刚标记的已读状态覆盖回未读（角标清不掉）。
     pub(crate) fn lock_sync(&self) -> Result<std::sync::MutexGuard<'_, ()>, String> {
         self.sync_lock.lock().map_err(|_| "邮件同步不可用".to_string())
     }

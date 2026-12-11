@@ -1593,6 +1593,10 @@ async function openMessage(item: MailSummary) {
     selectedSeen.value = true
     // 交给全局未读统计重算，避免本地增减与服务端/库里的值漂移。
     void mailMarkSeen(current, mailboxName, item.uid)
+      .then(() => {
+        // 等待期间列表可能被同步用旧快照重画过，按成功结果再标一次，别让行又变回未读。
+        markLocalSeen(mailboxName, item.uid, true)
+      })
       .catch(() => {})
       .then(() => refreshMailUnread())
   }

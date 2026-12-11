@@ -763,6 +763,9 @@ pub async fn mail_list(
     let password = resolve_password(&credentials, &account.email, password)?;
     let limit = limit.clamp(1, 200);
     spawn_blocking(move || {
+        // 取 FLAGS 与写缓存必须和「标记已读/未读」互斥：翻页窗口会随新邮件整体后移，
+        // 这一页可能正好包含用户刚点开的那封，旧快照会把已读状态写回去。
+        let _sync = db.lock_sync()?;
         let mut session = pool.session(&account, &password)?;
         let (uidvalidity, page) = fetch_page(&mut session, &mailbox, offset, limit)?;
 
@@ -1121,6 +1124,10 @@ pub async fn mail_mark_seen(
     let pool = pool.inner().clone();
     let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
+        // 与 `mail_sync` / `mail_list` 的「取 FLAGS → 写缓存」互斥：否则同步在点开邮件
+        // 之前取到的旧旗标会在这条已读写入之后落库，把未读又写回来。增量同步只拉新
+        // UID，旧邮件的旗标不会回读，写错的未读会一直挂着，角标就永远清不掉。
+        let _sync = db.lock_sync()?;
         apply_seen(&pool, &account, &password, &mailbox, uid, true)?;
         db.mark_seen(&account.email, &mailbox, uid, true)
     })
@@ -1144,6 +1151,8 @@ pub async fn mail_set_seen(
     let pool = pool.inner().clone();
     let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
+        // 同 `mail_mark_seen`：标记未读也要和同步写缓存串行，否则旧快照会把刚标的未读改回已读。
+        let _sync = db.lock_sync()?;
         apply_seen(&pool, &account, &password, &mailbox, uid, seen)?;
         db.mark_seen(&account.email, &mailbox, uid, seen)
     })
@@ -1187,6 +1196,8 @@ pub async fn mail_mark_all_seen(
     let pool = pool.inner().clone();
     let password = resolve_password(&credentials, &account.email, password)?;
     spawn_blocking(move || {
+        // 同 `mail_mark_seen`：整箱已读也要和同步写缓存串行，避免旧快照把未读写回来。
+        let _sync = db.lock_sync()?;
         let mut session = pool.session(&account, &password)?;
         session
             .select(&mailbox)
