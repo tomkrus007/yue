@@ -383,6 +383,7 @@ pub fn run() {
             preview_window::image_preview_open,
             preview_window::image_preview_seed,
             preview_window::image_preview_close,
+            preview_window::save_data_url,
             calendar::calendar_verify,
             calendar::calendar_sync,
             calendar::calendar_events,

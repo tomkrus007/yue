@@ -103,6 +103,78 @@ pub fn image_preview_seed(state: State<'_, PreviewWindows>) -> Option<serde_json
     state.seed.lock().ok()?.clone()
 }
 
+/// 保存图片预览里的 data URL（头像等只有主窗口 blob 地址的图片）。
+/// 走系统另存为对话框，用户取消返回 `None`；网络图片不在这里走，统一落下载目录。
+#[tauri::command]
+pub async fn save_data_url(
+    app: tauri::AppHandle,
+    data_url: String,
+    name: String,
+) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    // 只认 base64 的 data URL：`data:image/png;base64,xxxx`
+    let (meta, payload) = data_url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(','))
+        .ok_or("图片数据格式无效")?;
+    if !meta.contains(";base64") {
+        return Err("图片数据格式无效".into());
+    }
+    let bytes = base64_decode(payload).ok_or("图片数据解码失败")?;
+    if bytes.is_empty() {
+        return Err("图片内容为空".into());
+    }
+    let extension = meta
+        .strip_suffix(";base64")
+        .and_then(|mime| mime.rsplit('/').next())
+        .filter(|ext| ext.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or("png");
+    let suggested = if name.trim().is_empty() {
+        format!("图片.{extension}")
+    } else {
+        name
+    };
+    let picked = app
+        .dialog()
+        .file()
+        .set_file_name(&suggested)
+        .blocking_save_file();
+    let Some(target) = picked else { return Ok(None) };
+    let path = target.into_path().map_err(|error| format!("保存路径无效：{error}"))?;
+    tokio::fs::write(&path, bytes)
+        .await
+        .map_err(|_| "无法写入文件".to_string())?;
+    Ok(Some(path.to_string_lossy().to_string()))
+}
+
+/// 标准字母表 base64 解码（不引入新依赖；data URL 不会带 url-safe 字符）。
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn value(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|c| !c.is_ascii_whitespace() && *c != b'=')
+        .collect();
+    let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);
+    for chunk in cleaned.chunks(4) {
+        let mut buffer = 0u32;
+        for (i, byte) in chunk.iter().enumerate() {
+            buffer |= u32::from(value(*byte)?) << (18 - 6 * i);
+        }
+        let decoded = [(buffer >> 16) as u8, (buffer >> 8) as u8, buffer as u8];
+        out.extend_from_slice(&decoded[..chunk.len() - 1]);
+    }
+    Some(out)
+}
+
 /// 关窗走 Rust：省掉 window 插件的 destroy 权限。同样用 async，避免在主线程上等销毁消息。
 #[tauri::command]
 pub async fn image_preview_close(window: tauri::WebviewWindow) -> Result<(), String> {
