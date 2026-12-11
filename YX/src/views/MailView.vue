@@ -133,7 +133,7 @@
         @pointerup="endMailSelection"
         @pointercancel="endMailSelection"
         @lostpointercapture="endMailSelection"
-        @click.capture="onListClick"
+        @click="onListClick"
       >
         <div v-if="isDraftsView && drafts.length" class="local-drafts">
           <div class="local-drafts-head">
@@ -159,7 +159,8 @@
             <div
               class="msg-row"
               :class="{ unread: groupHasUnread(group), active: isCurrentGroup(group), chosen: groupChosen(group), threaded: group.items.length > 1 }"
-              :data-mail-keys="JSON.stringify(latestSelectable(group) ? groupKeys(group) : [])"
+              :data-mail-keys="JSON.stringify(groupKeys(group))"
+              :title="group.items.length > 1 ? (isExpanded(group.key) ? '这条会话已展开，点开最新一封或点行尾箭头收起' : '展开这条会话并打开最新一封') : ''"
               @click="openGroup(group)"
             >
               <span class="dot" aria-hidden="true"></span>
@@ -181,7 +182,15 @@
                 :aria-label="group.items.length > 1 ? '删除当前文件夹中的会话邮件' : '删除邮件'"
                 @click.stop="requestDelete(groupKeys(group))"
               ><AppIcon name="trash" /></button>
-              <span v-if="group.items.length > 1" class="chevron" :class="{ open: isExpanded(group.key) }">›</span>
+              <button
+                v-if="group.items.length > 1"
+                class="chevron"
+                :class="{ open: isExpanded(group.key) }"
+                :title="isExpanded(group.key) ? '收起会话' : '展开会话（' + group.items.length + ' 封）'"
+                :aria-label="isExpanded(group.key) ? '收起会话' : '展开会话'"
+                :aria-expanded="isExpanded(group.key)"
+                @click.stop="toggleThread(group.key)"
+              >›</button>
             </div>
             <ul v-if="group.items.length > 1 && isExpanded(group.key)" class="thread-items">
               <li
@@ -896,23 +905,23 @@ function endMailSelection(event: PointerEvent) {
   if (mailDrag?.pointer === event.pointerId) mailDrag = undefined
 }
 
+/**
+ * 列表内点击只做两件事，**绝不拦事件**：
+ * - 落在行上：同步单选（Shift/Cmd 仍交给行自己的逻辑前先算好，行上的 @click 随后照常打开邮件）；
+ * - 落在空白处：清空选择。
+ * 拖选松手后的那一下 click 只负责把拖选结果留在 selection 里。
+ */
 function onListClick(event: MouseEvent) {
-  // 拖选在 pointerup 后还会跟一个 click：先取走拖选结果，再按落点行决定是否再排他选中。
-  const dragKeys = draggedMail ? dragPointer.mapKeys : []
-  draggedMail = false
-  const fromDrag = event.detail > 0
-  if (fromDrag) event.stopPropagation()
   const row = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-mail-keys]') : null
-  const keys = row ? rowMailKeys(row) : []
-  // 落点行必须和拖选过的行一致才算拖选：松开时列表可能已经重排，不能凭新坐标改选另一封。
-  const dragLanded = dragKeys.length > 0 &&
-    (row ? dragKeys.includes((row.dataset.mailKeys ?? '').trim()) : false)
-  if (dragLanded) {
-    selection.value = new Set(event.metaKey ? [...selection.value, ...dragPointer.keys] : dragPointer.keys)
-    return
+  if (draggedMail) {
+    // 拖选结束时浏览器还会补一个 click；这里不改选，避免覆盖拖选范围。
+    draggedMail = false
+    if (row) return
   }
-  if (!row) return
+  if (event.target instanceof Element && event.target.closest('button')) return
   if (event.shiftKey || event.metaKey) {
+    if (!row) return
+    const keys = rowMailKeys(row)
     if (!keys.length || operating.value) return
     if (event.shiftKey) {
       const rows = [...(listWrap.value?.querySelectorAll<HTMLElement>('[data-mail-keys]') ?? [])]
@@ -923,8 +932,6 @@ function onListClick(event: MouseEvent) {
       selection.value = new Set(event.metaKey ? [...selection.value, ...range] : range)
       if (start < 0) mailSelectionAnchor = row
     } else {
-      // 不可选中的行（空键）既不加选也不要抢锚点，否则整段范围选择会从它开始。
-      if (!keys.length) return
       const next = new Set(selection.value)
       const remove = keys.every((key) => next.has(key))
       for (const key of keys) {
@@ -936,9 +943,9 @@ function onListClick(event: MouseEvent) {
     }
     return
   }
-  // 非拖选的空点击（点列表空白）保持原有行为：清空选择。
-  mailSelectionAnchor = keys.length ? row : null
-  selection.value = new Set(keys)
+  // 普通点击：行上单选该行，空白处清空。行自身的 @click（打开邮件/展开会话）照常执行。
+  mailSelectionAnchor = row
+  selection.value = new Set(row ? rowMailKeys(row) : [])
 }
 
 function onListKeydown(event: KeyboardEvent) {
@@ -1012,18 +1019,18 @@ function toggleThread(key: string) {
 }
 
 /**
- * 点击会话行：单封直接打开；折叠的会话展开并顺带打开最新一封，
- * 免得用户还要在展开后的列表里再点一次。已展开的会话只负责收起。
- * 最新一封在别的文件夹或已不在本地时只展开，不能拿它当会话行去打开。
+ * 点击会话行：
+ * - 单封邮件：直接打开；
+ * - 会话且未展开：展开并打开最新那一封（省一次点击）；
+ * - 会话且已展开：按最新那一封打开（内层列表里能逐封点开），**不再收起**——
+ *   收起交给行尾箭头或双击，否则点一下最新一封会被整体折叠，看起来像"打不开"。
  */
 function openGroup(group: MailThread) {
   if (group.items.length === 1) {
     void openMessage(group.items[0])
     return
   }
-  const expanded = isExpanded(group.key)
-  toggleThread(group.key)
-  if (expanded) return
+  if (!isExpanded(group.key)) toggleThread(group.key)
   const latest = latestOf(group)
   if (latestSelectable(group) && !isCurrentItem(latest)) void openMessage(latest)
 }
@@ -2690,9 +2697,12 @@ onUnmounted(() => {
   font-size: 10px; vertical-align: 1px;
 }
 .chevron {
-  align-self: center; flex-shrink: 0; color: var(--text-muted);
-  font-size: 15px; transition: transform 0.15s;
+  align-self: center; flex-shrink: 0;
+  width: 22px; height: 22px; padding: 0; line-height: 1;
+  background: transparent; color: var(--text-muted);
+  font-size: 15px; transition: transform 0.15s, background 0.15s;
 }
+.chevron:hover { background: var(--hover); color: var(--text); }
 .chevron.open { transform: rotate(90deg); }
 .dot { width: 6px; height: 6px; border-radius: 50%; margin-top: 7px; flex-shrink: 0; background: transparent; }
 .msg-row.unread .dot, .thread-items li.unread .dot { background: var(--primary); }
