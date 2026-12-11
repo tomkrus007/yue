@@ -435,3 +435,7 @@
   注入桥脚本前必须净化邮件 HTML（`src/services/mailReader.ts`），否则等于执行邮件里的脚本。
   另外，沙箱里不做 `allow-popups` 时 `target=_blank` 和原生右键「Open Link in New Window」
   都不会有反应，宿主只能自己接管点击与右键菜单。
+- **独立窗口里的右键菜单必须自绘**：图片预览窗口（`image-preview`）没有系统菜单栏，
+  WebView 自带的右键菜单（复制/存储图片等）在这里不可靠，⌘C 之类的快捷键也没人转发。
+  凡是开在独立窗口里的页面，右键菜单一律用前端 DOM 菜单实现（配遮罩层防穿透），并在
+  `keydown` 里自己补 ⌘C / ⌘S，不要依赖原生菜单。
