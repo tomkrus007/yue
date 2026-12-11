@@ -198,8 +198,17 @@
       <template v-if="im.currentSession">
         <header class="chat-header" data-tauri-drag-region="deep">
           <div class="chat-title">
-            <h3>{{ im.currentSession.name }}</h3>
-            <span class="muted">{{ im.sessionTypeLabel(im.currentSession.type) }}</span>
+            <h3
+              v-if="sessionDetailKind(im.currentSession)"
+              class="chat-title-button"
+              role="button"
+              tabindex="0"
+              :title="im.currentSession.type === 2 ? '群设置' : '查看联系人详情'"
+              @click="onTitleClick"
+              @keydown.enter.prevent="onTitleClick"
+              @keydown.space.prevent="onTitleClick"
+            >{{ im.currentSession.name }}</h3>
+            <h3 v-else>{{ im.currentSession.name }}</h3>
           </div>
         </header>
 
@@ -355,10 +364,6 @@
                 </template>
               </div>
               <button class="composer-tool" title="添加图片 / 文件" aria-label="添加图片或文件" :disabled="submitting || im.sending || !im.authed || composerBlocked" @click="fileInput?.click()"><AppIcon name="paperclip" /></button>
-              <button
-                v-if="im.currentSession.type === 2"
-                class="composer-tool"
-                @click="groupSettingsOpen = true" title="群设置" aria-label="群设置"><AppIcon name="settings" /></button>
               <button v-if="im.currentSession.type === 1" class="composer-tool" @click="groupChatOpen = true" title="群聊" aria-label="群聊"><AppIcon name="users" /></button>
               <button class="composer-tool" @click="historyOpen = true" title="历史" aria-label="历史"><AppIcon name="history" /></button>
               <button
@@ -427,6 +432,28 @@
 
     <ForwardModal v-if="forwardOpen" :messages="forwardMessages" :combine="forwardCombine" @close="forwardOpen = false" @sent="finishForward" />
 
+    <!-- 联系人/群详情弹窗（点会话标题或更多菜单里的「查看联系人详情」） -->
+    <div v-if="detailModal" class="contact-modal-mask" @click.self="detailModal = null">
+      <section class="contact-modal" role="dialog" aria-modal="true" :aria-label="detailModal.name + ' 的详情'">
+        <header>
+          <h4>{{ detailModal.kind === 'group' ? '群资料' : detailModal.kind === 'serviceno' ? '服务号资料' : '联系人详情' }}</h4>
+          <button class="secondary small" title="关闭" aria-label="关闭" @click="detailModal = null"><AppIcon name="close" /></button>
+        </header>
+        <div class="contact-modal-body">
+          <ContactDetailPanel
+            :key="detailModal.kind + ':' + detailModal.id"
+            modal
+            :kind="detailModal.kind"
+            :id="detailModal.id"
+            :name="detailModal.name"
+            @chat="chatFromDetail"
+            @group-left="onDetailGroupLeft"
+            @close="detailModal = null"
+          />
+        </div>
+      </section>
+    </div>
+
     <!-- 群设置（仅群会话） -->
     <GroupSettingsModal
       v-if="groupSettingsOpen && im.currentSession"
@@ -435,6 +462,7 @@
       :group-name="im.currentSession.name"
       @close="onGroupSettingsClose"
       @left="onGroupLeft"
+      @updated="onGroupSettingsUpdated"
     />
 
     <!-- 单聊拉群：当前对象 + 选择其他联系人建群 -->
@@ -515,6 +543,7 @@ import PaneResizer from '../components/PaneResizer.vue'
 import ChatDrawer from '../components/ChatDrawer.vue'
 import MessageBubble from '../components/MessageBubble.vue'
 import ContactAvatar from '../components/ContactAvatar.vue'
+import ContactDetailPanel from '../components/ContactDetailPanel.vue'
 import { OFFICIAL_FACES } from '../services/im/official-face'
 import { appLog, clearLogs, logEvent } from '../services/app-log'
 import ReplyThread from '../components/ReplyThread.vue'
@@ -1130,6 +1159,13 @@ function onGroupLeft() {
   if (s?.type === 2) im.markLeftGroup(s.id)
 }
 
+/** 群设置里改了群名/群主等资料：会话名跟着更新，群详情缓存交给面板自己刷新。 */
+function onGroupSettingsUpdated(payload: { name?: string }) {
+  const s = im.currentSession
+  if (s?.type !== 2) return
+  if (payload?.name) im.renameSession(s.id, payload.name)
+}
+
 const emptyHint = computed(() => {
   if (im.sessionTab === 'all') return '还没有会话'
   return '没有折叠的会话'
@@ -1137,6 +1173,18 @@ const emptyHint = computed(() => {
 
 // 折叠/展开、移除收进「更多」菜单，避免会话行里按钮过多导致误触。
 const sessionMenu = ref<{ session: ChatSession; left: number; top: number } | null>(null)
+
+/** 联系人详情弹窗：从会话标题或「更多」菜单打开，不再跳走整页。 */
+const detailModal = ref<{ kind: string; id: string; name: string } | null>(null)
+
+/** Esc 关闭详情弹窗；其它弹窗开着时（它们自己处理键盘）不动。 */
+function onDetailEscape(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || !detailModal.value) return
+  if (groupSettingsOpen.value || historyOpen.value || mentionsOpen.value) return
+  detailModal.value = null
+}
+onMounted(() => window.addEventListener('keydown', onDetailEscape))
+onUnmounted(() => window.removeEventListener('keydown', onDetailEscape))
 function openSessionMenu(session: ChatSession, event: MouseEvent) {
   if (sessionMenu.value?.session.id === session.id) {
     closeSessionMenu()
@@ -1338,10 +1386,16 @@ async function scrollSearchActive() {
 }
 
 function openDetail(c: ContactEntry) {
-  router.push({
-    path: `/contact/${c.kind}/${encodeURIComponent(c.id)}`,
-    query: { name: c.name, desc: c.desc || '' },
-  })
+  // 搜索结果的「详情」同样走弹窗，不打断当前聊天（部门没有详情面板，仍去整页）。
+  if (c.kind === 'org') {
+    router.push({ path: `/contact/org/${encodeURIComponent(c.id)}`, query: { name: c.name } })
+    return
+  }
+  detailModal.value = {
+    kind: c.kind === 'group' ? 'group' : c.kind === 'serviceno' ? 'serviceno' : 'user',
+    id: c.id,
+    name: c.name,
+  }
 }
 
 /** 会话对应的联系人详情类型：单聊/群聊/服务号才有详情页。 */
@@ -1356,10 +1410,41 @@ function openSessionDetail(session: ChatSession) {
   const kind = sessionDetailKind(session)
   closeSessionMenu()
   if (!kind) return
-  router.push({
-    path: `/contact/${kind}/${encodeURIComponent(session.id)}`,
-    query: { name: session.name },
-  })
+  // 改成弹窗：不再跳走整页，聊天状态不丢。
+  detailModal.value = { kind, id: session.id, name: session.name }
+}
+
+/** 点击会话标题：群会话进群设置，单聊/服务号进联系人详情弹窗。 */
+function onTitleClick() {
+  const s = im.currentSession
+  if (!s) return
+  if (s.type === 2) {
+    groupSettingsOpen.value = true
+    return
+  }
+  if (!sessionDetailKind(s)) return
+  detailModal.value = { kind: sessionDetailKind(s), id: s.id, name: s.name }
+}
+
+/** 详情弹窗里点「发消息」：切到对应会话并关掉弹窗。 */
+function chatFromDetail(name: string) {
+  const target = detailModal.value
+  detailModal.value = null
+  if (!target) return
+  const type = target.kind === 'group' ? FromType.GROUP : target.kind === 'serviceno' ? FromType.PUBLICACCOUNT : FromType.USER
+  const already = im.currentSessionId === target.id && Number(im.currentSession?.type) === type
+  if (already) return
+  im.openChat(target.id, name || target.name, type)
+  im.bumpSessionToTop(target.id)
+  keyword.value = ''
+  im.searchResults = []
+}
+
+/** 详情弹窗里的群设置退群/解散：摘掉会话，弹窗一并关掉。 */
+function onDetailGroupLeft() {
+  const target = detailModal.value
+  detailModal.value = null
+  if (target?.kind === 'group') im.markLeftGroup(target.id)
 }
 
 /** 消息发送人可查看联系人详情：他人的用户消息（撤回/控制消息除外）。 */
@@ -1733,7 +1818,27 @@ function openPreview(payload: { url: string; name: string; image?: ImageMeta }) 
 }
 .chat-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .chat-title h3 { font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.muted { color: var(--text-muted); font-size: 12px; }
+.chat-title h3.chat-title-button { cursor: pointer; border-radius: 6px; padding: 2px 6px; margin: -2px -6px; transition: background 0.15s, color 0.15s; }
+.chat-title h3.chat-title-button:hover { background: var(--hover); color: var(--primary); }
+.chat-title h3.chat-title-button:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+
+/* 联系人详情弹窗 */
+.contact-modal-mask {
+  position: fixed; inset: 0; z-index: 84; background: var(--overlay);
+  display: flex; align-items: center; justify-content: center;
+}
+.contact-modal {
+  width: min(520px, 94vw); max-height: min(720px, 88vh);
+  background: var(--surface); border-radius: 10px;
+  display: flex; flex-direction: column; overflow: hidden;
+}
+.contact-modal > header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 16px; border-bottom: 1px solid var(--border);
+}
+.contact-modal > header h4 { margin: 0; font-size: 14px; }
+.contact-modal > header .small { padding: 4px 10px; font-size: 12px; }
+.contact-modal-body { flex: 1; overflow-y: auto; min-height: 0; }
 
 .msg-area { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .msg-list { flex: 1; overflow-y: auto; padding: 16px 20px; }

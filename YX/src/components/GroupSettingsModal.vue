@@ -1,15 +1,71 @@
 <template>
   <div v-if="open" class="gs-mask" @click.self="close">
     <section class="gs" role="dialog" aria-modal="true" aria-label="群设置">
+      <!-- 头部：群名称直接改名（群主/管理员），右侧是退群/解散 -->
       <header>
-        <h3>群设置</h3>
-        <button class="secondary small" :disabled="busyLeave" @click="close" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
+        <div class="head-main">
+          <ContactAvatar class="head-avatar" :id="groupId" :type="2" :name="displayName" />
+          <div class="head-text">
+            <input
+              v-if="canEditInfo"
+              v-model="nameDraft"
+              class="name-input"
+              maxlength="64"
+              aria-label="群名称"
+              title="点击修改群名称"
+              @blur="saveName"
+              @keydown.enter="($event.target as HTMLInputElement).blur()"
+            />
+            <h3 v-else class="head-name">{{ displayName }}</h3>
+            <div class="head-meta">
+              <span>{{ memberCountText }}</span>
+              <span v-if="ownerName !== '-'">群主 {{ ownerName }}</span>
+              <span v-if="role === -1" class="warn">未加入</span>
+              <span v-if="detail?.groupJieSan" class="warn">已解散</span>
+            </div>
+          </div>
+        </div>
+        <div class="head-ops">
+          <button
+            v-if="isMember"
+            class="danger small"
+            :disabled="busy || busyLeave"
+            :title="ownerRole ? '解散后群聊和历史都会被删除' : '退出后不再接收该群消息'"
+            @click="askLeave"
+          >
+            {{ ownerRole ? '解散群组' : '退出群组' }}
+          </button>
+          <button class="secondary small" :disabled="busyLeave" @click="close" title="关闭" aria-label="关闭"><AppIcon name="close" /></button>
+        </div>
       </header>
 
       <div v-if="detailError" class="state error">{{ detailError }}</div>
       <div v-else-if="!detail" class="state">加载中…</div>
 
       <template v-else>
+        <!-- 我的名片：群内昵称、公开群二维码 -->
+        <div v-if="isMember && (canSetNick || canShowQr)" class="card">
+          <div v-if="canSetNick" class="card-row">
+            <label class="card-label" for="gs-nick">我的群内昵称</label>
+            <input
+              id="gs-nick"
+              v-model="nickDraft"
+              class="inline-input"
+              placeholder="展示在群里的名字，留空则用本名"
+              maxlength="32"
+              @blur="saveNick"
+              @keydown.enter="($event.target as HTMLInputElement).blur()"
+            />
+          </div>
+          <div v-if="canShowQr" class="card-row">
+            <span class="card-label">群二维码</span>
+            <div class="qr-line">
+              <span class="mono ellipsis" :title="qrcodeText">{{ qrcodeText }}</span>
+              <button class="mini" @click="copyText(qrcodeText)">复制</button>
+            </div>
+          </div>
+        </div>
+
         <nav class="tabs">
           <button
             v-for="t in tabs"
@@ -21,398 +77,302 @@
           </button>
         </nav>
 
-        <!-- ============ 群资料 ============ -->
-        <div v-show="tab === 'profile'" class="panel">
-          <div class="hero">
-            <ContactAvatar class="big-avatar" :id="groupId" :type="2" :name="detail.name" />
-            <div class="hero-info">
-              <input
-                v-if="canEditInfo"
-                v-model="nameDraft"
-                class="name-input"
-                maxlength="64"
-                aria-label="群名称"
-                @blur="saveName"
-                @keydown.enter="($event.target as HTMLInputElement).blur()"
-              />
-              <h2 v-else>{{ detail.name || '未命名群组' }}</h2>
-              <div class="sub">
-                <span class="tag">{{ typeLabel }}</span>
-                <span v-if="role === -1" class="tag warn">未加入</span>
-                <span v-if="role === 2" class="tag">群主</span>
-                <span v-else-if="role === 1" class="tag">管理员</span>
-                <span v-if="detail.groupJieSan" class="tag warn">已解散</span>
-              </div>
+        <div class="panel">
+          <!-- ============ 成员 ============ -->
+          <div v-show="tab === 'members'">
+            <!-- 主操作区：加人、邀请、转让，以及群主能改的入群相关开关 -->
+            <div class="quick">
+              <button v-if="canAddMember" class="quick-btn" :disabled="busy" @click="pickerFor = 'add'">
+                <span class="plus">＋</span> 添加成员
+              </button>
+              <button v-if="role > 0 && !forbidEditInfo" class="quick-btn" :disabled="busy" @click="pickerFor = 'invite'">
+                邀请入群
+              </button>
+              <button v-if="ownerRole" class="quick-btn" :disabled="busy" @click="pickerFor = 'transfer'">
+                转让群组
+              </button>
+              <button v-if="canMuteTab" class="quick-btn" @click="switchTab('mute')">
+                群禁言
+              </button>
             </div>
-          </div>
 
-          <dl class="rows">
-            <div class="row">
-              <dt>群主</dt>
-              <dd>{{ ownerName }}</dd>
-            </div>
-            <div class="row">
-              <dt>群人数</dt>
-              <dd>{{ detail.memberCount ?? '-' }}</dd>
-            </div>
-            <div v-if="isMember && !forbidEditInfo" class="row">
-              <dt>我的群内昵称</dt>
-              <dd class="grow">
+            <div v-if="canEditInfo" class="opts">
+              <label class="opt">
                 <input
-                  v-model="nickDraft"
-                  class="inline-input"
-                  placeholder="展示在群里的名字"
-                  maxlength="32"
-                  @blur="saveNick"
-                  @keydown.enter="($event.target as HTMLInputElement).blur()"
+                  type="checkbox"
+                  :checked="isPublic"
+                  :disabled="busy"
+                  @change="setPublic(($event.target as HTMLInputElement).checked)"
                 />
-              </dd>
-            </div>
-            <div class="row">
-              <dt>群介绍</dt>
-              <dd class="grow">
-                <textarea
-                  v-if="canEditInfo"
-                  v-model="notesDraft"
-                  rows="3"
-                  placeholder="添加群介绍"
-                  @blur="saveNotes"
-                ></textarea>
-                <span v-else class="text">{{ detail.notes || '-' }}</span>
-              </dd>
-            </div>
-            <div v-if="canEditInfo" class="row">
-              <dt>公开群</dt>
-              <dd class="grow right">
-                <label class="switch">
-                  <input
-                    type="checkbox"
-                    :checked="isPublic"
-                    :disabled="!canEditInfo"
-                    @change="setPublic(($event.target as HTMLInputElement).checked)"
-                  />
-                  <span>{{ isPublic ? '公开' : '私密' }}</span>
-                </label>
-              </dd>
-            </div>
-            <div v-if="ownerRole" class="row">
-              <dt>邀请/申请入群确认</dt>
-              <dd class="grow right">
-                <label class="switch">
-                  <input
-                    type="checkbox"
-                    :checked="joinModeOn"
-                    @change="setJoinMode(($event.target as HTMLInputElement).checked)"
-                  />
-                  <span>{{ joinModeOn ? '已开启' : '已关闭' }}</span>
-                </label>
-              </dd>
-            </div>
-            <div v-if="ownerRole" class="row">
-              <dt>允许成员邀请入群</dt>
-              <dd class="grow right">
-                <label class="switch">
-                  <input
-                    type="checkbox"
-                    :checked="!!detail.isAllowMemInvite"
-                    @change="setAllowInvite(($event.target as HTMLInputElement).checked)"
-                  />
-                  <span>{{ detail.isAllowMemInvite ? '已开启' : '已关闭' }}</span>
-                </label>
-              </dd>
-            </div>
-            <div class="row">
-              <dt>群 ID</dt>
-              <dd class="mono">{{ groupId }}</dd>
-            </div>
-          </dl>
-
-          <p v-if="role === -1" class="tip warn">你不是该群成员，无法发送消息</p>
-          <div v-if="role === -1 && !detail.groupJieSan" class="apply-box">
-            <textarea
-              v-model="applyReason"
-              rows="2"
-              placeholder="描述申请入群原因（可选）"
-            ></textarea>
-            <input
-              v-if="joinModeOn"
-              v-model="applyCode"
-              class="inline-input code"
-              maxlength="4"
-              placeholder="4位入群密码"
-            />
-            <button :disabled="busyApply" @click="doApply">
-              {{ busyApply ? '申请中…' : '申请入群' }}
-            </button>
-          </div>
-        </div>
-
-        <!-- ============ 群成员 ============ -->
-        <div v-show="tab === 'members'" class="panel">
-          <div class="mm-head">
-            <input v-model="memberKw" placeholder="搜索群成员" aria-label="搜索群成员" />
-            <span class="mm-total">{{ membersTotal }} 人</span>
-          </div>
-          <div class="mm-actions">
-            <button v-if="canAddMember" class="secondary" :disabled="busy" @click="pickerFor = 'add'">
-              添加成员
-            </button>
-            <button
-              v-if="role > 0 && !forbidEditInfo"
-              class="secondary"
-              :disabled="busy"
-              @click="pickerFor = 'invite'"
-            >
-              邀请入群
-            </button>
-            <button
-              v-if="ownerRole"
-              class="secondary"
-              :disabled="busy"
-              @click="pickerFor = 'transfer'"
-            >
-              转让群组
-            </button>
-          </div>
-
-          <p v-if="membersError" class="state error" role="alert">{{ membersError }}</p>
-          <p v-else-if="membersLoading" class="state">加载成员中…</p>
-          <ul v-else class="mm-list">
-            <li
-              v-for="m in filteredMembers"
-              :key="m.userId"
-              class="mm-row"
-              :class="{ me: m.userId === selfId }"
-            >
-              <ContactAvatar class="avatar" :id="m.userId" :type="1" :name="showName(m)" />
-              <span class="mm-info">
-                <span class="mm-name">
-                  {{ showName(m) }}{{ m.userId === selfId ? '（我）' : '' }}
-                  <i v-if="m.memberRole === 2" class="badge owner">群主</i>
-                  <i v-else-if="m.memberRole === 1" class="badge admin">管理员</i>
-                  <i v-if="isSelfMuted(m)" class="badge muted">已禁言</i>
+                <span>
+                  <b>公开群</b>
+                  <small>{{ isPublic ? '可通过二维码/公开链接加入' : '只能被邀请或用入群密码加入' }}</small>
                 </span>
-                <small v-if="m.nickName && m.nickName !== m.name" class="mm-nick">
-                  群内昵称：{{ m.nickName }}
-                </small>
-              </span>
-              <span class="mm-ops" @click.stop>
-                <button
-                  v-if="ownerRole && m.memberRole !== 2"
-                  class="mini"
+              </label>
+              <label v-if="ownerRole" class="opt">
+                <input
+                  type="checkbox"
+                  :checked="joinModeOn"
                   :disabled="busy"
-                  @click="askSetAdmin(m)"
-                >
-                  {{ m.memberRole === 1 ? '取消管理员' : '设为管理员' }}
-                </button>
-                <button
-                  v-if="canRemove(m)"
-                  class="mini danger"
+                  @change="setJoinMode(($event.target as HTMLInputElement).checked)"
+                />
+                <span>
+                  <b>邀请/申请入群需确认</b>
+                  <small>{{ joinModeOn ? '邀请与申请都要群主或管理员同意' : '邀请直接生效，不需要审批' }}</small>
+                </span>
+              </label>
+              <label v-if="ownerRole" class="opt">
+                <input
+                  type="checkbox"
+                  :checked="!!detail.isAllowMemInvite"
                   :disabled="busy"
-                  @click="askRemove(m)"
-                >
-                  移除
+                  @change="setAllowInvite(($event.target as HTMLInputElement).checked)"
+                />
+                <span>
+                  <b>允许成员邀请入群</b>
+                  <small>{{ detail.isAllowMemInvite ? '普通成员也可以拉人进群' : '只有管理员能加人/邀请' }}</small>
+                </span>
+              </label>
+              <!-- 私密群 + 群主：入群密码放在开关区右下角 -->
+              <div v-if="ownerRole && !isPublic" class="join-code">
+                <span class="code-label">入群密码</span>
+                <span v-if="joinCode" class="code-value">{{ joinCode }}</span>
+                <span v-else class="code-empty">未生成</span>
+                <button v-if="joinCode" class="mini" :disabled="busy" @click="copyText(joinCode)">复制</button>
+                <button class="mini" :disabled="busy" @click="genJoinCode">
+                  {{ busy ? '生成中…' : joinCode ? '重新生成' : '生成' }}
                 </button>
-              </span>
-            </li>
-            <li v-if="!filteredMembers.length" class="state">
-              {{ memberKw.trim() ? '没有匹配的成员' : '群里还没有其他成员' }}
-            </li>
-          </ul>
-
-          <!-- 邀请入群：选择后填原因 -->
-          <div v-if="inviteOpen" class="invite-box">
-            <div class="invite-head">
-              <span>邀请 {{ invitedItems.length }} 人入群</span>
-              <button class="link" @click="inviteOpen = false">清除</button>
+                <small v-if="joinCode && joinCodeExpire" class="code-tip">{{ joinCodeExpire }} 失效</small>
+              </div>
             </div>
-            <p v-if="joinModeOn" class="tip">
-              群主已启用“邀请/申请入群确认”，邀请成员入群可向群主或群管理员描述原因
-            </p>
-            <textarea v-model="inviteReason" rows="2" placeholder="描述邀请原因（可选）"></textarea>
-            <div class="invite-foot">
-              <button class="secondary" @click="inviteOpen = false">取消</button>
-              <button :disabled="busy" @click="confirmInvite">
-                {{ busy ? '发送中…' : '发送邀请' }}
-              </button>
+            <div class="mm-head">
+              <input v-model="memberKw" placeholder="搜索群成员" aria-label="搜索群成员" />
+              <span class="mm-total">{{ membersTotal }} 人</span>
             </div>
-          </div>
-        </div>
 
-        <!-- ============ 群公告 ============ -->
-        <div v-show="tab === 'bulletin'" class="panel">
-          <p v-if="!isMember" class="state">你不是该群成员，无法查看群公告</p>
-          <template v-else>
-            <div class="bn-actions">
-              <button
-                v-if="canEditInfo"
-                :disabled="busy"
-                @click="openEditor(null)"
+            <p v-if="membersError" class="state error" role="alert">{{ membersError }}</p>
+            <p v-else-if="membersLoading" class="state">加载成员中…</p>
+            <ul v-else class="mm-list">
+              <li
+                v-for="m in filteredMembers"
+                :key="m.userId"
+                class="mm-row"
+                :class="{ me: m.userId === selfId }"
               >
-                发布公告
-              </button>
-              <span v-else class="muted">公告由群主或管理员发布</span>
-            </div>
+                <ContactAvatar class="avatar" :id="m.userId" :type="1" :name="showName(m)" />
+                <span class="mm-info">
+                  <span class="mm-name">
+                    {{ showName(m) }}{{ m.userId === selfId ? '（我）' : '' }}
+                    <i v-if="m.memberRole === 2" class="badge owner">群主</i>
+                    <i v-else-if="m.memberRole === 1" class="badge admin">管理员</i>
+                    <i v-if="isSelfMuted(m)" class="badge muted">已禁言</i>
+                  </span>
+                  <small v-if="m.nickName && m.nickName !== m.name" class="mm-nick">
+                    群内昵称：{{ m.nickName }}
+                  </small>
+                </span>
+                <span class="mm-ops" @click.stop>
+                  <button
+                    v-if="ownerRole && m.memberRole !== 2"
+                    class="mini"
+                    :disabled="busy"
+                    @click="askSetAdmin(m)"
+                  >
+                    {{ m.memberRole === 1 ? '取消管理员' : '设为管理员' }}
+                  </button>
+                  <button
+                    v-if="canRemove(m)"
+                    class="mini danger"
+                    :disabled="busy"
+                    @click="askRemove(m)"
+                  >
+                    移除
+                  </button>
+                </span>
+              </li>
+              <li v-if="!filteredMembers.length" class="state">
+                {{ memberKw.trim() ? '没有匹配的成员' : '群里还没有其他成员' }}
+              </li>
+            </ul>
 
-            <!-- 编辑器 -->
-            <div v-if="editorOpen" class="editor">
-              <input
-                v-model="bTitle"
-                class="inline-input"
-                maxlength="50"
-                placeholder="标题（必填），最多50字"
-              />
-              <textarea v-model="bContent" rows="6" placeholder="正文（必填），最多500字"></textarea>
-              <label class="chk">
-                <input v-model="bImportant" type="checkbox" /> 设为重要公告（置顶）
-              </label>
-              <label v-if="editing" class="chk">
-                <input v-model="bSendMessage" type="checkbox" /> 同时向群里发一条公告消息
-              </label>
-              <p v-if="bError" class="state error" role="alert">{{ bError }}</p>
+            <!-- 邀请入群：选择后填原因 -->
+            <div v-if="inviteOpen" class="invite-box">
+              <div class="invite-head">
+                <span>邀请 {{ invitedItems.length }} 人入群</span>
+                <button class="link" @click="inviteOpen = false">清除</button>
+              </div>
+              <p v-if="joinModeOn" class="tip">
+                群主已启用“邀请/申请入群确认”，邀请成员入群可向群主或群管理员描述原因
+              </p>
+              <textarea v-model="inviteReason" rows="2" placeholder="描述邀请原因（可选）"></textarea>
               <div class="invite-foot">
-                <button class="secondary" :disabled="busy" @click="editorOpen = false">取消</button>
-                <button :disabled="busy" @click="saveBulletin">
-                  {{ busy ? '发布中…' : editing ? '保存' : '发布' }}
+                <button class="secondary" @click="inviteOpen = false">取消</button>
+                <button :disabled="busy" @click="confirmInvite">
+                  {{ busy ? '发送中…' : '发送邀请' }}
                 </button>
               </div>
             </div>
 
-            <template v-else>
-              <p v-if="bulletinsError" class="state error" role="alert">{{ bulletinsError }}</p>
-              <p v-else-if="bulletinsLoading && !bulletins.length" class="state">加载中…</p>
-              <ul v-else class="bn-list">
-                <li v-for="b in bulletins" :key="b.bulletinId" class="bn-item">
-                  <div class="bn-title">
-                    <span v-if="b.isImportant" class="star" title="重要公告">★</span>
-                    {{ b.title || '（无标题）' }}
-                  </div>
-                  <div class="bn-content">{{ b.content }}</div>
-                  <div class="bn-meta">
-                    {{ b.createName || b.creatorName || '' }}{{ fmtTime(Number(b.createTime)) ? ' · ' + fmtTime(Number(b.createTime)) : '' }}
-                  </div>
-                  <div v-if="canEditInfo" class="bn-ops">
-                    <button class="mini" :disabled="busy" @click="openEditor(b)">编辑</button>
-                    <button class="mini" :disabled="busy" @click="askImportant(b)">
-                      {{ b.isImportant ? '取消重要' : '设为重要' }}
-                    </button>
-                    <button class="mini danger" :disabled="busy" @click="askDeleteBulletin(b)">删除</button>
-                  </div>
-                </li>
-                <li v-if="!bulletins.length" class="state">
-                  {{ joinModeOn ? '' : '' }}还没有公告
-                </li>
-              </ul>
-              <div v-if="bulletinCursor" class="more-row">
-                <button class="secondary" :disabled="bulletinsLoading" @click="loadBulletins(true)">
-                  {{ bulletinsLoading ? '加载中…' : '加载更多' }}
+            <!-- 非成员：申请入群放在成员区底部，不再单独占一个 tab -->
+            <template v-if="role === -1 && !detail.groupJieSan">
+              <p class="tip warn">你不是该群成员，无法发送消息</p>
+              <div class="apply-box">
+                <textarea v-model="applyReason" rows="2" placeholder="描述申请入群原因（可选）"></textarea>
+                <input
+                  v-if="joinModeOn"
+                  v-model="applyCode"
+                  class="inline-input code"
+                  maxlength="4"
+                  placeholder="4位入群密码"
+                />
+                <button :disabled="busyApply" @click="doApply">
+                  {{ busyApply ? '申请中…' : '申请入群' }}
                 </button>
               </div>
             </template>
-          </template>
-        </div>
-
-        <!-- ============ 群禁言（群主 + 配置中心开关） ============ -->
-        <div v-show="tab === 'mute'" class="panel">
-          <p class="tip">全员禁言启用后，只允许群主、管理员及添加的成员发言</p>
-          <div class="row">
-            <dt>全员禁言</dt>
-            <dd class="grow right">
-              <label class="switch">
-                <input
-                  type="checkbox"
-                  :checked="isSilentOn"
-                  :disabled="busy"
-                  @change="toggleMuteAll(($event.target as HTMLInputElement).checked)"
-                />
-                <span>{{ isSilentOn ? '已开启' : '已关闭' }}</span>
-              </label>
-            </dd>
           </div>
 
-          <h4 class="sub-h">
-            被禁言的成员（{{ mutedList.length }}）
-            <button class="mini" :disabled="busy || !isSilentOn" @click="pickerFor = 'mute'">添加</button>
-          </h4>
-          <ul class="mm-list slim">
-            <li v-for="m in mutedList" :key="'s' + m.userId" class="mm-row">
-              <span class="mm-info">
-                <span class="mm-name">{{ m.userName || m.name || m.userId }}</span>
-                <small v-if="m.silentExpireIn" class="mm-nick">{{ silentExpireTip(m.silentExpireIn) }}</small>
-              </span>
-              <span class="mm-ops" @click.stop>
-                <button class="mini" :disabled="busy" @click="unmuteMuted(m)">解除</button>
-              </span>
-            </li>
-            <li v-if="!mutedList.length" class="state">暂无</li>
-          </ul>
+          <!-- ============ 公告（含群介绍） ============ -->
+          <div v-show="tab === 'bulletin'">
+            <template v-if="!isMember">
+              <p class="state">你不是该群成员，无法查看群公告</p>
+            </template>
+            <template v-else>
+              <!-- 群介绍：与公告同一页，可编辑时直接改 -->
+              <div class="intro">
+                <div class="intro-head">
+                  <span class="intro-label">群介绍</span>
+                  <span v-if="!canEditInfo" class="muted">{{ groupNotes || '暂无群介绍' }}</span>
+                  <span v-else-if="notesSaving" class="muted">保存中…</span>
+                </div>
+                <textarea
+                  v-if="canEditInfo"
+                  v-model="notesDraft"
+                  class="intro-input"
+                  rows="3"
+                  maxlength="500"
+                  placeholder="介绍这个群（什么人适合加入、主要聊什么），成员打开群设置就能看到"
+                  @blur="saveNotes"
+                ></textarea>
+              </div>
 
-          <h4 class="sub-h">
-            允许发言的成员（{{ whitelist.length }}）
-            <button class="mini" :disabled="busy || !isSilentOn" @click="pickerFor = 'whitelist'">添加</button>
-          </h4>
-          <ul class="mm-list slim">
-            <li v-for="m in whitelist" :key="'w' + m.userId" class="mm-row">
-              <span class="mm-info">
-                <span class="mm-name">{{ m.userName || m.name || m.userId }}</span>
-              </span>
-              <span class="mm-ops" @click.stop>
-                <button class="mini" :disabled="busy" @click="removeWhitelist(m)">移除</button>
-              </span>
-            </li>
-            <li v-if="!whitelist.length" class="state">暂无</li>
-          </ul>
-        </div>
+              <div class="bn-actions">
+                <button
+                  v-if="canEditInfo"
+                  :disabled="busy"
+                  @click="openEditor(null)"
+                >
+                  发布公告
+                </button>
+                <span v-else class="muted">公告由群主或管理员发布</span>
+              </div>
 
-        <!-- ============ 更多 ============ -->
-        <div v-show="tab === 'more'" class="panel">
-          <template v-if="ownerRole">
-            <div class="row">
-              <dt>入群密码</dt>
-              <dd class="grow">
-                <template v-if="isPublic">
-                  <span class="muted">公开群可主动加入，无需入群密码</span>
-                </template>
-                <template v-else>
-                  <div v-if="joinCode" class="code-box">
-                    <span v-for="(c, i) in joinCode.split('')" :key="i" class="code-digit">{{ c }}</span>
-                    <button class="mini" @click="copyText(joinCode)">复制</button>
-                  </div>
-                  <p v-if="joinCodeExpire" class="tip">密码将在 {{ joinCodeExpire }} 后失效，请在时效范围内根据密码入群</p>
-                  <button class="secondary" :disabled="busy" @click="genJoinCode">
-                    {{ busy ? '生成中…' : '随机生成4位入群密码' }}
+              <!-- 编辑器 -->
+              <div v-if="editorOpen" class="editor">
+                <input
+                  v-model="bTitle"
+                  class="inline-input"
+                  maxlength="50"
+                  placeholder="标题（必填），最多50字"
+                />
+                <textarea v-model="bContent" rows="6" placeholder="正文（必填），最多500字"></textarea>
+                <label class="chk">
+                  <input v-model="bImportant" type="checkbox" /> 设为重要公告（置顶）
+                </label>
+                <label v-if="editing" class="chk">
+                  <input v-model="bSendMessage" type="checkbox" /> 同时向群里发一条公告消息
+                </label>
+                <p v-if="bError" class="state error" role="alert">{{ bError }}</p>
+                <div class="invite-foot">
+                  <button class="secondary" :disabled="busy" @click="editorOpen = false">取消</button>
+                  <button :disabled="busy" @click="saveBulletin">
+                    {{ busy ? '发布中…' : editing ? '保存' : '发布' }}
                   </button>
-                </template>
+                </div>
+              </div>
+
+              <template v-else>
+                <p v-if="bulletinsError" class="state error" role="alert">{{ bulletinsError }}</p>
+                <p v-else-if="bulletinsLoading && !bulletins.length" class="state">加载中…</p>
+                <ul v-else class="bn-list">
+                  <li v-for="b in bulletins" :key="b.bulletinId" class="bn-item">
+                    <div class="bn-title">
+                      <span v-if="b.isImportant" class="star" title="重要公告">★</span>
+                      {{ b.title || '（无标题）' }}
+                    </div>
+                    <div class="bn-content">{{ b.content }}</div>
+                    <div class="bn-meta">
+                      {{ b.createName || b.creatorName || '' }}{{ fmtTime(Number(b.createTime)) ? ' · ' + fmtTime(Number(b.createTime)) : '' }}
+                    </div>
+                    <div v-if="canEditInfo" class="bn-ops">
+                      <button class="mini" :disabled="busy" @click="openEditor(b)">编辑</button>
+                      <button class="mini" :disabled="busy" @click="askImportant(b)">
+                        {{ b.isImportant ? '取消重要' : '设为重要' }}
+                      </button>
+                      <button class="mini danger" :disabled="busy" @click="askDeleteBulletin(b)">删除</button>
+                    </div>
+                  </li>
+                  <li v-if="!bulletins.length" class="state">还没有公告</li>
+                </ul>
+                <div v-if="bulletinCursor" class="more-row">
+                  <button class="secondary" :disabled="bulletinsLoading" @click="loadBulletins(true)">
+                    {{ bulletinsLoading ? '加载中…' : '加载更多' }}
+                  </button>
+                </div>
+              </template>
+            </template>
+          </div>
+
+          <!-- ============ 群禁言（群主 + 配置中心开关） ============ -->
+          <div v-show="tab === 'mute'">
+            <p class="tip">全员禁言启用后，只允许群主、管理员及添加的成员发言</p>
+            <div class="row">
+              <dt>全员禁言</dt>
+              <dd class="grow right">
+                <label class="switch">
+                  <input
+                    type="checkbox"
+                    :checked="isSilentOn"
+                    :disabled="busy"
+                    @change="toggleMuteAll(($event.target as HTMLInputElement).checked)"
+                  />
+                  <span>{{ isSilentOn ? '已开启' : '已关闭' }}</span>
+                </label>
               </dd>
             </div>
-          </template>
 
-          <div class="row">
-            <dt>群二维码</dt>
-            <dd class="grow">
-              <template v-if="isPublic">
-                <p class="tip">扫一扫上面的二维码入群</p>
-                <pre class="qr-text">{{ qrcodeText }}</pre>
-                <button class="secondary" @click="copyText(qrcodeText)">复制二维码内容</button>
-              </template>
-              <span v-else class="muted">私密群不支持扫码入群，请用入群密码或管理员邀请</span>
-            </dd>
-          </div>
+            <h4 class="sub-h">
+              被禁言的成员（{{ mutedList.length }}）
+              <button class="mini" :disabled="busy || !isSilentOn" @click="pickerFor = 'mute'">添加</button>
+            </h4>
+            <ul class="mm-list slim">
+              <li v-for="m in mutedList" :key="'s' + m.userId" class="mm-row">
+                <span class="mm-info">
+                  <span class="mm-name">{{ m.userName || m.name || m.userId }}</span>
+                  <small v-if="m.silentExpireIn" class="mm-nick">{{ silentExpireTip(m.silentExpireIn) }}</small>
+                </span>
+                <span class="mm-ops" @click.stop>
+                  <button class="mini" :disabled="busy" @click="unmuteMuted(m)">解除</button>
+                </span>
+              </li>
+              <li v-if="!mutedList.length" class="state">暂无</li>
+            </ul>
 
-          <div v-if="ownerRole && !isMeetingTemplate" class="row">
-            <dt>转让群组</dt>
-            <dd class="grow right">
-              <button class="secondary" :disabled="busy" @click="pickerFor = 'transfer'">选择新群主</button>
-            </dd>
-          </div>
-
-          <div class="row danger-row">
-            <dt>{{ ownerRole ? '解散群组' : '退出群组' }}</dt>
-            <dd class="grow right">
-              <button class="danger" :disabled="busy || busyLeave" @click="askLeave">
-                {{ ownerRole ? '解散群组' : '退出群组' }}
-              </button>
-            </dd>
+            <h4 class="sub-h">
+              允许发言的成员（{{ whitelist.length }}）
+              <button class="mini" :disabled="busy || !isSilentOn" @click="pickerFor = 'whitelist'">添加</button>
+            </h4>
+            <ul class="mm-list slim">
+              <li v-for="m in whitelist" :key="'w' + m.userId" class="mm-row">
+                <span class="mm-info">
+                  <span class="mm-name">{{ m.userName || m.name || m.userId }}</span>
+                </span>
+                <span class="mm-ops" @click.stop>
+                  <button class="mini" :disabled="busy" @click="removeWhitelist(m)">移除</button>
+                </span>
+              </li>
+              <li v-if="!whitelist.length" class="state">暂无</li>
+            </ul>
           </div>
         </div>
       </template>
@@ -460,8 +420,11 @@
 
 <script setup lang="ts">
 /**
- * 群设置（对齐官方 groupSetting 弹窗）：
- * 群资料 / 群成员 / 群公告 / 群禁言 / 更多（入群码、二维码、转让、退群解散）
+ * 群设置（对齐官方 groupSetting 弹窗，但只保留高频操作）：
+ * - 头部：群名称（群主/管理员可直接改）、人数/群主、退群/解散；
+ * - 名片区：我的群内昵称（可设时）、公开群二维码；
+ * - 快捷区：添加成员 / 邀请 / 转让 / 群禁言；
+ * - tab：成员（含非成员的申请入群）、公告、（群主且配置开启时的）群禁言。
  * 权限口径见 services/group-client.ts 头部注释。
  */
 import { computed, ref, watch } from 'vue'
@@ -489,6 +452,8 @@ const emit = defineEmits<{
   close: []
   /** 退群/解散成功后通知父级清理会话 */
   left: [kind: 'quit' | 'dismiss']
+  /** 群资料变化（群名称等），父级据此同步会话名 */
+  updated: [payload: { name?: string }]
 }>()
 
 const im = useImStore()
@@ -496,7 +461,7 @@ const selfId = authService.getCurrentUserId()
 
 /* ---------------- 基础状态 ---------------- */
 
-const tab = ref<'profile' | 'members' | 'bulletin' | 'mute' | 'more'>('profile')
+const tab = ref<'members' | 'bulletin' | 'mute'>('members')
 const detail = ref<GroupDetail | null>(null)
 const detailError = ref('')
 
@@ -515,11 +480,13 @@ const bulletinsError = ref('')
 const mutedList = ref<GroupMember[]>([])
 const whitelist = ref<GroupMember[]>([])
 
+/** 私密群的入群密码（群主可生成/复制）与失效时间文案。 */
 const joinCode = ref('')
 const joinCodeExpire = ref('')
 
 const nameDraft = ref('')
 const notesDraft = ref('')
+const notesSaving = ref(false)
 const nickDraft = ref('')
 const applyReason = ref('')
 const applyCode = ref('')
@@ -571,7 +538,6 @@ const ownerRole = computed(() => role.value === 2)
 /** 项目群禁止编辑群资料 */
 const forbidEditInfo = computed(() => Number(detail.value?.type) === 3)
 const canEditInfo = computed(() => canEdit.value && !forbidEditInfo.value)
-const isMeetingTemplate = computed(() => detail.value?.templateCode === 'meetingGroupDefault')
 const isPublic = computed(() => groupService.isPublicGroup(detail.value))
 const joinModeOn = computed(() => groupService.isJoinModeOn(detail.value))
 const isSilentOn = computed(() => groupService.isSilentOn(detail.value))
@@ -579,31 +545,32 @@ const canAddMember = computed(
   () => role.value > 0 || !!detail.value?.isAllowMemInvite,
 )
 const canMuteTab = computed(() => ownerRole.value && groupService.isGroupSilentEnabled())
+/** 群内昵称：成员且没被禁止编辑（项目群） */
+const canSetNick = computed(() => isMember.value && !forbidEditInfo.value)
+/** 只有公开群支持扫码入群 */
+const canShowQr = computed(() => isMember.value && isPublic.value)
+/** 群介绍只读展示（原「群资料」tab 唯一还有用的信息）。 */
+const groupNotes = computed(() => (detail.value?.notes || '').trim())
 
 const tabs = computed(() =>
   [
-    { id: 'profile' as const, label: '群资料' },
-    { id: 'members' as const, label: '群成员' },
-    { id: 'bulletin' as const, label: '群公告' },
+    { id: 'members' as const, label: '成员' },
+    { id: 'bulletin' as const, label: '公告' },
     ...(canMuteTab.value ? [{ id: 'mute' as const, label: '群禁言' }] : []),
-    { id: 'more' as const, label: '更多' },
   ],
 )
+
+const displayName = computed(() => detail.value?.name || props.groupName || '群聊')
+const memberCountText = computed(() => {
+  const count = Number(detail.value?.memberCount ?? membersTotal.value ?? 0)
+  return count > 0 ? `${count} 人` : ''
+})
 
 const myMember = computed(() => members.value.find((m) => m.userId === selfId) || null)
 const ownerMember = computed(() => members.value.find((m) => m.memberRole === 2) || null)
 const ownerName = computed(
   () => ownerMember.value ? showName(ownerMember.value) : (detail.value?.ownerId ? `ID: ${detail.value.ownerId}` : '-'),
 )
-const typeLabel = computed(() => {
-  switch (Number(detail.value?.type)) {
-    case 1: return '普通群'
-    case 2: return '讨论组'
-    case 3: return '项目群'
-    case 4: return '工作群'
-    default: return '群组'
-  }
-})
 
 const filteredMembers = computed(() => {
   const kw = memberKw.value.trim().toLowerCase()
@@ -642,7 +609,7 @@ function fmtTime(ts: number): string {
 /* ---------------- 加载 ---------------- */
 
 function resetAll() {
-  tab.value = 'profile'
+  tab.value = 'members'
   detail.value = null
   detailError.value = ''
   members.value = []
@@ -655,10 +622,11 @@ function resetAll() {
   bulletinsError.value = ''
   mutedList.value = []
   whitelist.value = []
-  joinCode.value = ''
-  joinCodeExpire.value = ''
   nameDraft.value = props.groupName || ''
   notesDraft.value = ''
+  joinCode.value = ''
+  joinCodeExpire.value = ''
+  notesSaving.value = false
   nickDraft.value = ''
   applyReason.value = ''
   applyCode.value = ''
@@ -680,11 +648,11 @@ watch(
       if (!detail.value) throw new Error('获取群信息失败：接口未返回群资料')
       if (!nameDraft.value) nameDraft.value = detail.value.name || props.groupName || ''
       notesDraft.value = detail.value.notes || ''
+      joinCode.value = String(detail.value.joinCode || '')
+      joinCodeExpire.value = fmtTime(Number(detail.value.expireDate))
       if (myMember.value) {
         nickDraft.value = myMember.value.nickName || myMember.value.name || ''
       }
-      joinCode.value = String(detail.value.joinCode || '')
-      joinCodeExpire.value = fmtTime(Number(detail.value.expireDate))
     } catch (e: any) {
       detailError.value = e?.message || '获取群信息失败'
     }
@@ -763,16 +731,21 @@ async function loadMuteLists() {
   }
 }
 
-/* ---------------- 群资料 ---------------- */
+/* ---------------- 头部：群名称 / 我的昵称 ---------------- */
 
 async function saveName() {
   const v = nameDraft.value.trim()
-  if (!v || v === (detail.value?.name || '')) return
+  if (!v || v === (detail.value?.name || '')) {
+    // 空名字不保存，回填原名称，避免头部留下空白
+    nameDraft.value = detail.value?.name || props.groupName || ''
+    return
+  }
   const prev = detail.value?.name
   detail.value && (detail.value.name = v)
   try {
     await groupService.updateGroup(props.groupId, { name: v })
     im.renameSession(props.groupId, v)
+    emit('updated', { name: v })
     showToast('修改成功')
   } catch (e: any) {
     if (prev && detail.value) detail.value.name = prev
@@ -781,18 +754,23 @@ async function saveName() {
   }
 }
 
+/** 群介绍失焦保存；与原值相同或空值不变时不发请求。 */
 async function saveNotes() {
+  if (!detail.value) return
   const v = notesDraft.value
-  if (v === (detail.value?.notes || '')) return
-  const prev = detail.value?.notes
-  detail.value && (detail.value.notes = v)
+  if (v === (detail.value.notes || '')) return
+  const prev = detail.value.notes || ''
+  notesSaving.value = true
   try {
     await groupService.updateGroup(props.groupId, { notes: v })
-    showToast('修改成功')
+    detail.value.notes = v
+    showToast('群介绍已保存')
+    emit('updated', {})
   } catch (e: any) {
-    if (detail.value) detail.value.notes = prev
-    notesDraft.value = prev || ''
+    notesDraft.value = prev
     showToast(e?.message || '修改群介绍失败')
+  } finally {
+    notesSaving.value = false
   }
 }
 
@@ -805,9 +783,12 @@ async function saveNick() {
     if (myMember.value) myMember.value.nickName = v || undefined
     showToast('修改成功')
   } catch (e: any) {
+    nickDraft.value = cur || ''
     showToast(e?.message || '修改群内昵称失败')
   }
 }
+
+/* ---------------- 入群相关开关（与添加成员放一起） ---------------- */
 
 async function setPublic(on: boolean) {
   if (!detail.value) return
@@ -815,12 +796,9 @@ async function setPublic(on: boolean) {
   detail.value.isPublic = on ? 1 : 0
   try {
     await groupService.updateGroup(props.groupId, { isPublic: on ? 1 : 0 })
-    // 官方行为：转回公开群时本地密码清空
-    if (on) {
-      joinCode.value = ''
-      joinCodeExpire.value = ''
-    }
-    showToast('修改成功')
+    showToast(on ? '已转为公开群' : '已转为私密群')
+    // 公开状态变了，二维码区块要跟着显示/隐藏
+    void refreshDetail()
   } catch (e: any) {
     detail.value.isPublic = prev
     showToast(e?.message || '操作失败')
@@ -1141,19 +1119,35 @@ async function addWhitelistPicked(items: PickedMember[]) {
   }
 }
 
-/* ---------------- 更多 ---------------- */
+/* ---------------- 头部操作 ---------------- */
 
-async function genJoinCode() {
-  busy.value = true
-  try {
-    const r = await groupService.createJoinCode(props.groupId, false)
-    joinCode.value = r.code
-    joinCodeExpire.value = fmtTime(Number(r.expireDate))
-    showToast('生成成功')
-  } catch (e: any) {
-    showToast(e?.message || '生成入群密码失败')
-  } finally {
-    busy.value = false
+/** 私密群生成（或覆盖）入群密码：重新生成前让用户确认一次，避免误覆盖已发出的密码。 */
+function genJoinCode() {
+  const run = async () => {
+    busy.value = true
+    try {
+      const r = await groupService.createJoinCode(props.groupId, true)
+      joinCode.value = r.code
+      joinCodeExpire.value = fmtTime(Number(r.expireDate))
+      if (detail.value) detail.value.joinCode = r.code
+      showToast('入群密码已生成')
+    } catch (e: any) {
+      showToast(e?.message || '生成入群密码失败')
+    } finally {
+      busy.value = false
+    }
+  }
+  if (!joinCode.value) {
+    void run()
+    return
+  }
+  confirm.value = {
+    open: true,
+    title: '重新生成入群密码',
+    message: '旧密码会立即失效，已经拿到旧密码的人将无法再用它入群。确认重新生成？',
+    okText: '重新生成',
+    danger: true,
+    run,
   }
 }
 
@@ -1201,14 +1195,14 @@ const pickerConfig = computed(() => {
       return {
         title: '添加群成员',
         source: 'contacts' as const,
-        exclude: [selfId],
+        exclude: members.value.map((m) => m.userId),
         preset: [] as string[],
       }
     case 'invite':
       return {
         title: '邀请入群',
         source: 'contacts' as const,
-        exclude: [selfId],
+        exclude: members.value.map((m) => m.userId),
         preset: [] as string[],
       }
     case 'transfer':
@@ -1313,13 +1307,91 @@ function close() {
   display: flex; flex-direction: column; overflow: hidden;
 }
 header {
-  display: flex; align-items: center; justify-content: space-between;
-  padding: 14px 18px; border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 12px 18px; border-bottom: 1px solid var(--border);
 }
-h3 { margin: 0; font-size: 15px; }
+.head-main { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1; }
+.head-avatar {
+  width: 44px; height: 44px; border-radius: 50%; flex-shrink: 0;
+  background: #4a90d9; color: #fff; font-size: 18px; font-weight: 700;
+  display: flex; align-items: center; justify-content: center;
+}
+.head-text { min-width: 0; flex: 1; }
+.head-name { margin: 0; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.name-input { max-width: 100%; font-size: 14px; font-weight: 600; padding: 2px 6px; }
+.head-meta {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  margin-top: 3px; font-size: 12px; color: var(--text-muted);
+}
+.head-meta .warn { color: var(--danger); }
+.head-ops { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .small { padding: 4px 10px; font-size: 12px; }
 
-.tabs { display: flex; border-bottom: 1px solid var(--border); }
+/* 名片：群内昵称 / 二维码 */
+.card {
+  margin: 12px 18px 0; padding: 10px 12px;
+  background: var(--bg-subtle); border-radius: 8px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.card-row { display: flex; align-items: center; gap: 10px; }
+.card-label { width: 96px; flex-shrink: 0; font-size: 12px; color: var(--text-muted); }
+.card-row .inline-input { flex: 1; max-width: none; }
+.qr-line { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
+.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 群介绍（公告页顶部） */
+.intro {
+  margin-bottom: 14px; padding-bottom: 12px;
+  border-bottom: 1px solid var(--divider);
+}
+.intro-head {
+  display: flex; align-items: baseline; gap: 10px;
+  margin-bottom: 6px; font-size: 12px; color: var(--text-muted);
+}
+.intro-label { font-size: 13px; font-weight: 600; color: var(--text); }
+.intro-input { font-size: 13px; line-height: 1.7; resize: vertical; }
+
+/* 快捷操作 */
+.quick {
+  display: flex; flex-wrap: wrap; gap: 8px;
+  padding: 12px 18px 0;
+}
+.quick-btn {
+  font-size: 12px; padding: 5px 12px;
+  background: var(--chip-bg); color: var(--chip-text);
+}
+.quick-btn:hover { background: var(--hover); }
+.quick-btn .plus { font-weight: 700; color: var(--primary); margin-right: 2px; }
+
+/* 入群开关：紧跟快捷按钮，群主/管理员可见 */
+.opts {
+  display: flex; flex-wrap: wrap; gap: 6px 18px;
+  margin-top: 10px; padding: 8px 2px 0;
+  border-top: 1px dashed var(--divider);
+}
+.opt {
+  display: flex; align-items: flex-start; gap: 8px;
+  font-size: 12px; line-height: 1.6; cursor: pointer;
+}
+.opt input { width: 14px; height: 14px; margin-top: 3px; flex-shrink: 0; accent-color: var(--primary); }
+.opt b { font-weight: 500; color: var(--text); }
+.opt small { display: block; color: var(--text-muted); font-size: 11px; }
+
+/* 入群密码：开关区右下角的小块 */
+.join-code {
+  margin-left: auto; align-self: flex-end;
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+  padding: 4px 8px; border: 1px solid var(--divider); border-radius: 6px;
+  background: var(--bg-subtle); font-size: 12px;
+}
+.code-label { color: var(--text-muted); }
+.code-value {
+  font-family: Menlo, monospace; font-size: 13px; font-weight: 700;
+  letter-spacing: 2px; color: var(--text);
+}
+.code-empty { color: var(--text-muted); }
+.code-tip { flex-basis: 100%; text-align: right; color: var(--text-muted); font-size: 11px; }
+
+.tabs { display: flex; border-bottom: 1px solid var(--border); margin-top: 12px; }
 .tabs button {
   flex: 1; background: transparent; color: var(--text-muted);
   border-radius: 0; padding: 9px 4px; font-size: 13px;
@@ -1334,23 +1406,6 @@ h3 { margin: 0; font-size: 15px; }
 .muted { color: var(--text-muted); font-size: 13px; }
 .mono { font-family: Menlo, monospace; font-size: 12px; word-break: break-all; }
 
-.hero { display: flex; align-items: center; gap: 14px; margin-bottom: 12px; }
-.big-avatar {
-  width: 60px; height: 60px; border-radius: 50%; flex-shrink: 0;
-  background: #4a90d9; color: #fff; font-size: 26px; font-weight: 700;
-  display: flex; align-items: center; justify-content: center;
-}
-.hero-info { flex: 1; min-width: 0; }
-.hero-info h2 { font-size: 18px; margin-bottom: 6px; overflow: hidden; text-overflow: ellipsis; }
-.name-input { max-width: 100%; font-size: 16px; font-weight: 600; }
-.sub { display: flex; align-items: center; gap: 8px; }
-.tag {
-  display: inline-block; background: var(--chip-bg); color: var(--chip-text);
-  border-radius: 4px; padding: 1px 8px; font-size: 12px;
-}
-.tag.warn { background: var(--danger-soft); color: var(--danger); }
-
-.rows { margin: 0; }
 .row {
   display: flex; align-items: flex-start; gap: 12px;
   padding: 12px 2px; border-bottom: 1px solid var(--divider);
@@ -1361,7 +1416,6 @@ h3 { margin: 0; font-size: 15px; }
 .row dd.right { align-items: flex-end; }
 .inline-input { max-width: 320px; }
 .inline-input.code { max-width: 120px; letter-spacing: 4px; }
-.text { word-break: break-all; }
 
 .switch { display: flex; align-items: center; gap: 8px; font-size: 13px; }
 .switch input { width: 16px; height: 16px; accent-color: var(--primary); }
@@ -1372,7 +1426,6 @@ h3 { margin: 0; font-size: 15px; }
 .mm-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
 .mm-head input { flex: 1; }
 .mm-total { font-size: 12px; color: var(--text-muted); flex-shrink: 0; }
-.mm-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
 .mm-list { list-style: none; }
 .mm-row {
   display: flex; align-items: center; gap: 10px;
@@ -1432,19 +1485,6 @@ h3 { margin: 0; font-size: 15px; }
 }
 .sub-h .mini { margin-left: auto; }
 .mm-list.slim .mm-row { border-bottom: none; padding: 6px; }
-
-/* 更多 */
-.code-box { display: flex; align-items: center; gap: 6px; }
-.code-digit {
-  width: 28px; height: 34px; border: 1px solid var(--border); border-radius: 6px;
-  display: flex; align-items: center; justify-content: center;
-  font-family: Menlo, monospace; font-size: 16px; font-weight: 700;
-}
-.qr-text {
-  background: #2b2c2d; color: #9ad9a0; padding: 10px; border-radius: 6px;
-  font-size: 11px; overflow-x: auto; margin-bottom: 8px; white-space: pre;
-}
-.danger-row dd.right { align-items: flex-end; }
 
 /* toast / 子弹窗 */
 .toast {

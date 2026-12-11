@@ -1,5 +1,5 @@
 <template>
-  <div class="detail-panel">
+  <div class="detail-panel" :class="{ modal }">
     <div v-if="loading" class="state">加载中…</div>
     <div v-else-if="error" class="state error">{{ error }}</div>
 
@@ -18,13 +18,13 @@
         <div class="hero-info">
           <h2>{{ displayName }}</h2>
           <div class="sub">
-            <span class="tag">{{ kindLabel(kind) }}</span>
             <span v-if="detail.loginId || detail.userName" class="mono">{{ detail.loginId || detail.userName }}</span>
           </div>
         </div>
         <div class="hero-actions">
           <button class="primary" @click="emit('chat', displayName)">发消息</button>
           <button v-if="kind === 'group'" class="secondary" @click="groupSettingsOpen = true">群设置</button>
+          <button v-if="modal" class="secondary" title="关闭" aria-label="关闭" @click="emit('close')"><AppIcon name="close" /></button>
         </div>
       </div>
 
@@ -66,8 +66,9 @@
       :open="groupSettingsOpen"
       :group-id="id"
       :group-name="displayName"
-      @close="groupSettingsOpen = false"
-      @left="emit('group-left')"
+      @close="onSettingsClose"
+      @left="onGroupLeft"
+      @updated="reloadDetail"
     />
   </div>
 </template>
@@ -77,11 +78,30 @@ import { ref, computed, onMounted } from 'vue'
 import { contactService } from '../services/contact-client'
 import { getServiceNoDetail } from '../services/im/service-no'
 import { getAvatarUrl } from '../services/im/media'
+import { useImStore } from '../stores/im'
 import GroupSettingsModal from './GroupSettingsModal.vue'
+import AppIcon from './AppIcon.vue'
 import { openImagePreviewWindow, toDataUrl } from '../services/previewWindow'
 
-const props = defineProps<{ kind: string; id: string; name?: string }>()
-const emit = defineEmits<{ chat: [name: string]; 'group-left': [] }>()
+const props = withDefaults(
+  defineProps<{
+    kind: string
+    id: string
+    name?: string
+    /** 弹窗形态（聊天页里点标题/更多菜单打开）：卡片贴边、右上角给关闭按钮 */
+    modal?: boolean
+  }>(),
+  { name: '', modal: false },
+)
+const emit = defineEmits<{ chat: [name: string]; 'group-left': []; close: [] }>()
+
+/**
+ * 群设置里退群/解散：与聊天页一致，把会话从侧栏摘掉（否则联系人页离开后它还在）。
+ */
+function onGroupLeft() {
+  useImStore().markLeftGroup(props.id)
+  emit('group-left')
+}
 
 const detail = ref<any>({})
 const loading = ref(true)
@@ -123,10 +143,28 @@ const groupTypeLabel = computed(() => {
 onMounted(async () => {
   // 头像与详情互不影响：群/服务号也有自己的头像（type=2 / 5）。
   void loadAvatar()
+  await loadDetail()
+})
+
+/** 群设置里改了名字/人数后回来刷新详情与展示名。 */
+async function reloadDetail() {
+  if (props.kind !== 'group' || !groupSettingsOpen.value) return
+  await loadDetail()
+}
+
+/** 关闭群设置：面板里的改名/成员变动结束后同步一次右侧详情。 */
+function onSettingsClose() {
+  const wasOpen = groupSettingsOpen.value
+  groupSettingsOpen.value = false
+  if (wasOpen) void loadDetail()
+}
+
+async function loadDetail() {
   try {
     if (props.kind === 'group') {
       detail.value = (await contactService.getGroupDetail(props.id)) || {}
-      if (!resolvedName.value) resolvedName.value = detail.value.groupName || detail.value.name || props.id
+      resolvedName.value =
+        detail.value.groupName || detail.value.name || resolvedName.value || props.id
     } else if (props.kind === 'serviceno') {
       detail.value = await getServiceNoDetail(props.id)
       if (!resolvedName.value) resolvedName.value = detail.value.name || props.id
@@ -142,7 +180,7 @@ onMounted(async () => {
   } finally {
     loading.value = false
   }
-})
+}
 
 /** 头像类型（FromType）：用户 1、群 2、服务号 5。 */
 const avatarType = computed(() => (props.kind === 'group' ? 2 : props.kind === 'serviceno' ? 5 : 1))
@@ -154,10 +192,6 @@ async function loadAvatar() {
   } catch {
     avatarSrc.value = ''
   }
-}
-
-function kindLabel(k: string): string {
-  return k === 'group' ? '群组' : k === 'serviceno' ? '服务号' : '用户'
 }
 </script>
 
@@ -171,6 +205,16 @@ function kindLabel(k: string): string {
   background: var(--surface); border: 1px solid var(--border);
   border-radius: 12px; padding: 24px;
 }
+/* 弹窗形态：不再套第二层卡片，也去掉页面级的上下留白 */
+.detail-panel.modal { height: auto; overflow: visible; }
+.detail-panel.modal .detail-card {
+  max-width: none; margin: 0; border: none; border-radius: 0; padding: 18px 20px 8px;
+}
+.detail-panel.modal .big-avatar { width: 60px; height: 60px; font-size: 24px; }
+.detail-panel.modal .hero-info h2 { font-size: 17px; }
+.detail-panel.modal .hero { margin-bottom: 16px; }
+.detail-panel.modal .fields { grid-template-columns: 1fr; }
+.detail-panel.modal .field { padding: 8px 2px; }
 .hero { display: flex; align-items: center; gap: 18px; margin-bottom: 24px; }
 .hero-actions { display: flex; gap: 8px; flex-shrink: 0; }
 .big-avatar {
@@ -186,10 +230,6 @@ function kindLabel(k: string): string {
 .hero-info { flex: 1; }
 .hero-info h2 { font-size: 20px; margin-bottom: 6px; }
 .sub { display: flex; align-items: center; gap: 10px; color: var(--text-muted); font-size: 13px; }
-.tag {
-  display: inline-block; background: var(--chip-bg); color: var(--chip-text);
-  border-radius: 4px; padding: 1px 8px; font-size: 12px;
-}
 .mono { font-family: Menlo, monospace; }
 .primary { padding: 8px 20px; }
 
