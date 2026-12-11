@@ -159,7 +159,7 @@
             <div
               class="msg-row"
               :class="{ unread: groupHasUnread(group), active: isCurrentGroup(group), chosen: groupChosen(group), threaded: group.items.length > 1 }"
-              :data-mail-keys="JSON.stringify(groupKeys(group))"
+              :data-mail-keys="JSON.stringify(latestSelectable(group) ? groupKeys(group) : [])"
               @click="openGroup(group)"
             >
               <span class="dot" aria-hidden="true"></span>
@@ -188,7 +188,7 @@
                 v-for="item in group.items"
                 :key="itemKeyOf(item)"
                 :class="{ unread: !item.seen, active: isCurrentItem(item), chosen: selection.has(itemKeyOf(item)) }"
-                :data-mail-keys="inCurrentFolder(item) ? JSON.stringify([itemKeyOf(item)]) : '[]'"
+                :data-mail-keys="inCurrentFolder(item) && !staleExtraKeys.has(itemKeyOf(item)) ? JSON.stringify([itemKeyOf(item)]) : '[]'"
                 @click="openMessage(item)"
               >
                 <span class="dot" aria-hidden="true"></span>
@@ -249,7 +249,8 @@
         </template>
       </header>
 
-      <article v-if="selected" class="reader">
+      <p v-if="bodyLoading && !selected" class="empty reader-empty">正在加载邮件…</p>
+      <article v-else-if="selected" class="reader">
         <div class="reader-meta">
           <div class="meta-row meta-head">
             <MailAddresses
@@ -611,6 +612,10 @@ const moveTarget = ref('')
 const operating = ref(false)
 /** 正文请求序号：连点两封时丢弃先返回的结果。 */
 let bodySeq = 0
+/**
+ * 正文正在加载的邮件（`mailbox:uid`）。它和 `loading` 分开维护：
+ * 同步列表、刷新未读等操作也会改 `loading`，不能拿它当「正文是否在加载」。
+ */
 let pendingBodyKey = ''
 /** 离线：同步失败但缓存里有内容时只读展示。 */
 const offline = ref(false)
@@ -742,6 +747,22 @@ function itemKeyOf(item: MailSummary): string {
   return `${item.mailbox || mailbox.value}:${item.uid}`
 }
 
+/**
+ * 只作为当前会话补齐全集、自身没有任何会话链的条目。
+ *
+ * 这类条目代表「同会话里更早/更旧」的邮件，它们若还挂在列表上，会把最新那封
+ * 一起拖进折叠的会话行，用户点开的是会话而不是那封邮件。有消息号或
+ * Thread-Index 的补齐条目代表完整会话的另一段，不做剔除。
+ */
+const staleExtraKeys = computed(() => {
+  const stale = new Set<string>()
+  for (const item of extraMessages.value) {
+    if (item.threadId || item.threadIndex) continue
+    stale.add(itemKeyOf(item))
+  }
+  return stale
+})
+
 /** 列表里高亮当前打开的那封（会话成员里命中即整条会话高亮）。 */
 function isCurrentItem(item: MailSummary): boolean {
   return (
@@ -753,6 +774,15 @@ function isCurrentItem(item: MailSummary): boolean {
 
 function isCurrentGroup(group: MailThread): boolean {
   return group.items.some(isCurrentItem)
+}
+
+/** 折叠的会话行能不能顺带打开「最新一封」：最新的一封必须是能正常打开、能选中的邮件。 */
+function latestSelectable(group: MailThread): boolean {
+  const latest = group.items[0]
+  if (!latest) return false
+  if (staleExtraKeys.value.has(itemKeyOf(latest))) return false
+  // 最新一封不在当前文件夹时不能拿它当会话行去打开，否则正文的「标记/移动/归档」会落到别的文件夹上。
+  return inCurrentFolder(latest)
 }
 
 /** 当前文件夹是不是「草稿箱」。 */
@@ -824,9 +854,12 @@ function draftKey(id: string): string {
 let mailDrag: { pointer: number; anchor: HTMLElement; x: number; y: number } | undefined
 let draggedMail = false
 let mailSelectionAnchor: HTMLElement | null = null
+/** 拖选经过的会话行：松开时只保留这一行里的邮件，不会被「排他选中」覆盖成下方一行。 */
+let dragPointer: { keys: string[]; mapKeys: string[] } = { keys: [], mapKeys: [] }
 
 function startMailSelection(event: PointerEvent) {
   draggedMail = false
+  dragPointer = { keys: [], mapKeys: [] }
   if (event.button !== 0 || event.pointerType !== 'mouse' || operating.value) return
   if (!(event.target instanceof Element) || event.target.closest('button')) return
   const anchor = event.target.closest<HTMLElement>('[data-mail-keys]')
@@ -847,7 +880,12 @@ function moveMailSelection(event: PointerEvent) {
   mailSelectionAnchor = mailDrag.anchor
   const to = rows.findIndex((row) => event.clientY < row.getBoundingClientRect().bottom)
   const end = to < 0 ? rows.length - 1 : to
-  selection.value = new Set(rows.slice(Math.min(from, end), Math.max(from, end) + 1).flatMap(rowMailKeys))
+  const hit = rows.slice(Math.min(from, end), Math.max(from, end) + 1)
+  dragPointer = {
+    keys: hit.flatMap(rowMailKeys),
+    mapKeys: [...new Set(hit.map((row) => (row.dataset.mailKeys ?? '').trim()))],
+  }
+  selection.value = new Set(dragPointer.keys)
 }
 
 function rowMailKeys(row: HTMLElement): string[] {
@@ -859,17 +897,22 @@ function endMailSelection(event: PointerEvent) {
 }
 
 function onListClick(event: MouseEvent) {
-  if (draggedMail && event.detail > 0) {
-    draggedMail = false
-    event.stopPropagation()
+  // 拖选在 pointerup 后还会跟一个 click：先取走拖选结果，再按落点行决定是否再排他选中。
+  const dragKeys = draggedMail ? dragPointer.mapKeys : []
+  draggedMail = false
+  const fromDrag = event.detail > 0
+  if (fromDrag) event.stopPropagation()
+  const row = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-mail-keys]') : null
+  const keys = row ? rowMailKeys(row) : []
+  // 落点行必须和拖选过的行一致才算拖选：松开时列表可能已经重排，不能凭新坐标改选另一封。
+  const dragLanded = dragKeys.length > 0 &&
+    (row ? dragKeys.includes((row.dataset.mailKeys ?? '').trim()) : false)
+  if (dragLanded) {
+    selection.value = new Set(event.metaKey ? [...selection.value, ...dragPointer.keys] : dragPointer.keys)
     return
   }
-  if (!(event.target instanceof Element) || event.target.closest('button')) return
-  const row = event.target.closest<HTMLElement>('[data-mail-keys]')
-  const keys = row ? rowMailKeys(row) : []
+  if (!row) return
   if (event.shiftKey || event.metaKey) {
-    if (!row) return
-    event.stopPropagation()
     if (!keys.length || operating.value) return
     if (event.shiftKey) {
       const rows = [...(listWrap.value?.querySelectorAll<HTMLElement>('[data-mail-keys]') ?? [])]
@@ -880,6 +923,8 @@ function onListClick(event: MouseEvent) {
       selection.value = new Set(event.metaKey ? [...selection.value, ...range] : range)
       if (start < 0) mailSelectionAnchor = row
     } else {
+      // 不可选中的行（空键）既不加选也不要抢锚点，否则整段范围选择会从它开始。
+      if (!keys.length) return
       const next = new Set(selection.value)
       const remove = keys.every((key) => next.has(key))
       for (const key of keys) {
@@ -891,6 +936,7 @@ function onListClick(event: MouseEvent) {
     }
     return
   }
+  // 非拖选的空点击（点列表空白）保持原有行为：清空选择。
   mailSelectionAnchor = keys.length ? row : null
   selection.value = new Set(keys)
 }
@@ -968,6 +1014,7 @@ function toggleThread(key: string) {
 /**
  * 点击会话行：单封直接打开；折叠的会话展开并顺带打开最新一封，
  * 免得用户还要在展开后的列表里再点一次。已展开的会话只负责收起。
+ * 最新一封在别的文件夹或已不在本地时只展开，不能拿它当会话行去打开。
  */
 function openGroup(group: MailThread) {
   if (group.items.length === 1) {
@@ -978,7 +1025,7 @@ function openGroup(group: MailThread) {
   toggleThread(group.key)
   if (expanded) return
   const latest = latestOf(group)
-  if (!isCurrentItem(latest)) void openMessage(latest)
+  if (latestSelectable(group) && !isCurrentItem(latest)) void openMessage(latest)
 }
 
 /**
@@ -1002,7 +1049,10 @@ async function loadRelatedThreads() {
   try {
     const rows = await mailThread(account.value.email, threadIds, threadIndexes)
     if (request !== threadRequest) return
-    extraMessages.value = rows.map((row) => ({ ...row.message, mailbox: row.mailbox }))
+    // 补齐只用于展示会话全貌；本地已不存在的条目再挂着会让最新那封被折叠进会话里。
+    extraMessages.value = rows
+      .map((row) => ({ ...row.message, mailbox: row.mailbox }))
+      .filter((item) => !staleExtraKeys.value.has(itemKeyOf(item)))
   } catch {
     // 查询失败维持页内聚合，不打断列表
   }
@@ -1240,8 +1290,7 @@ async function connectSaved(preferredMailbox?: string) {
 /** 缓存优先：先立刻显示本地内容，再增量同步后刷新。 */
 async function openFolder(name: string) {
   mailbox.value = name
-  bodySeq++
-  pendingBodyKey = ''
+  cancelPendingBody()
   clearSelection()
   confirm.open = false
   // 记住当前账号停留的文件夹，重启后优先恢复。
@@ -1452,6 +1501,7 @@ async function loadArchive(offset: number, reset: boolean, silent = false) {
     mergePage(page.items)
     pageFailed.value = !page.items.length && offset < total.value
     offline.value = false
+    if (reset) syncSelectedFromList()
   } catch (e) {
     if (!isCurrent()) return
     pageFailed.value = true
@@ -1459,6 +1509,30 @@ async function loadArchive(offset: number, reset: boolean, silent = false) {
   } finally {
     if (isCurrent()) loading.value = false
   }
+}
+
+/** 正文是否还在加载：只看当前这封，不被列表同步的 `loading` 干扰。 */
+const bodyLoading = ref(false)
+
+/** 取消未完成的正文加载（换文件夹、删除、移动、归档、标未读时调用）。 */
+function cancelPendingBody() {
+  if (!pendingBodyKey) return
+  bodySeq += 1
+  pendingBodyKey = ''
+  bodyLoading.value = false
+}
+
+/**
+ * 当前打开的邮件在列表里已被替换（删除/移动/归档、或者缓存里已经没有了）时关掉详情，
+ * 免得右侧继续显示一封列表里找不到的正文。
+ */
+function syncSelectedFromList() {
+  if (!selected.value || readingArchive.value) return
+  const box = selectedMailbox.value
+  if (box !== mailbox.value) return
+  const uid = selected.value.uid
+  if (messages.value.some((item) => itemKeyOf(item) === `${box}:${uid}`)) return
+  selected.value = null
 }
 
 async function openMessage(item: MailSummary) {
@@ -1473,7 +1547,7 @@ async function openMessage(item: MailSummary) {
   selectedSeen.value = item.seen
   moveTarget.value = ''
   clearTips()
-  loading.value = true
+  bodyLoading.value = true
   const archived = mailboxName === LOCAL_ARCHIVE
   try {
     const body = archived
@@ -1504,7 +1578,7 @@ async function openMessage(item: MailSummary) {
   } finally {
     if (seq === bodySeq) {
       pendingBodyKey = ''
-      loading.value = false
+      bodyLoading.value = false
     }
   }
   if (!item.seen && !archived) {
@@ -1615,11 +1689,7 @@ function markLocalSeen(mailboxName: string, uid: number, seen: boolean) {
 /** 从列表与正文缓存移除被移动/删除的邮件。 */
 function dropLocalMessage(mailboxName: string, uid: number) {
   const key = `${mailboxName}:${uid}`
-  if (pendingBodyKey === key) {
-    bodySeq++
-    pendingBodyKey = ''
-    loading.value = false
-  }
+  if (pendingBodyKey === key) cancelPendingBody()
   // 被删/被移走的就是当前打开的这封时，详情列一起关掉，避免留着打不开的正文。
   if (selected.value && selected.value.uid === uid && selectedMailbox.value === mailboxName) {
     selected.value = null
@@ -1637,6 +1707,7 @@ async function toggleSelectedSeen() {
   const uid = selected.value.uid
   const next = !selectedSeen.value
   operating.value = true
+  cancelPendingBody()
   clearTips()
   try {
     await mailSetSeen(current, box, uid, next)
@@ -1658,6 +1729,7 @@ async function moveSelected() {
   const uid = selected.value.uid
   const target = moveTarget.value
   operating.value = true
+  cancelPendingBody()
   clearTips()
   try {
     await mailMove(current, box, uid, target)
@@ -1721,6 +1793,7 @@ async function deleteMailKeys(keys: string[]) {
   const byMailbox = new Map<string, number[]>()
   const draftsByKey = new Map(drafts.value.map((draft) => [draftKey(draft.id), draft.id]))
   operating.value = true
+  cancelPendingBody()
   clearTips()
   let deleted = 0
   let refill = false
@@ -1778,6 +1851,7 @@ async function clearTrash() {
   const current = account.value
   if (!current || operating.value) return
   operating.value = true
+  cancelPendingBody()
   clearTips()
   try {
     const count = await mailClearTrash(current)
@@ -1785,6 +1859,7 @@ async function clearTrash() {
     extraMessages.value = []
     total.value = 0
     clearSelection()
+    selected.value = null
     notice.value = count ? `已清空 ${count} 封` : '垃圾箱已经是空的'
     await refreshMailUnread()
   } catch (e) {
@@ -1846,6 +1921,7 @@ async function archiveCurrent() {
   const uid = selected.value.uid
   if (box === LOCAL_ARCHIVE) return
   operating.value = true
+  cancelPendingBody()
   clearTips()
   try {
     const count = await mailArchive(current, box, [uid])
