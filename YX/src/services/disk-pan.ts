@@ -206,6 +206,7 @@ export interface PanSearchResult {
 export async function searchDiskIndex(
   keyword: string,
   options: PanSearchOptions = {},
+  signal?: AbortSignal,
 ): Promise<PanSearchResult> {
   const indexBase = String(getServerPaths().panIndexServerUri || '').replace(/\/+$/, '')
   if (!indexBase) throw new Error('缺少 panIndexServerUri')
@@ -229,6 +230,7 @@ export async function searchDiskIndex(
         Accept: 'application/json',
       },
       body: JSON.stringify(payload),
+      signal,
     })
 
   let resp = await doFetch(authService.getAccessToken())
