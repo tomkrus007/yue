@@ -5,7 +5,7 @@
       <div class="session" :class="oab.sessionState">
         <template v-if="oab.sessionState === 'ready'">
           <span class="dot ok" />
-          <span class="session-text">已连接 {{ oab.session?.account || '企业通讯录' }}</span>
+          <span class="session-text">已连接 {{ oab.session?.account || '邮件通讯录' }}</span>
           <button class="link muted" @click="oab.signOut()">退出</button>
         </template>
         <template v-else-if="oab.sessionState === 'pending'">
@@ -28,7 +28,7 @@
         </template>
         <template v-else>
           <span class="dot" />
-          <span class="session-text">未登录企业通讯录（同步时才需要）</span>
+          <span class="session-text">未登录邮件通讯录（同步时才需要）</span>
           <button class="link" @click="oab.openLogin()">登录</button>
         </template>
       </div>
@@ -101,7 +101,7 @@
             <OrgTreeNode v-for="node in oab.roots" :key="node.dn" :node="node" :depth="0" />
           </ul>
           <div v-else class="empty-tree">
-            <p>本地还没有企业通讯录。</p>
+            <p>本地还没有邮件通讯录。</p>
             <p class="muted">
               点上面的「登录」在网页里登录一次邮箱，然后点「同步」把全公司部门与同事拉到本地；
               之后断网也能查看和补全。
@@ -184,7 +184,7 @@
 
 <script setup lang="ts">
 /**
- * 企业通讯录面板（本地镜像 + 全公司搜索）。
+ * 邮件通讯录面板（本地镜像 + 全公司搜索）。
  *
  * 页面默认只读 `contacts.db`（秒开、离线可用）；点「同步」才回源，一次把组织树和
  * 所有部门成员拉全。会话靠内嵌 WebView 取得（`oab_auto_login`）：默认用本地库
