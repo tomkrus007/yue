@@ -6,12 +6,33 @@
       <header class="contacts-header" data-tauri-drag-region="deep">
         <div class="header-row">
           <div class="tabs">
-            <button :class="{ active: tab === 'mine' }" @click="tab = 'mine'">我的联系人</button>
-            <button :class="{ active: tab === 'org' }" @click="tab = 'org'">企业通讯录</button>
+            <button :class="{ active: tab === 'mine' }" @click="tab = 'mine'">云越通讯录</button>
+            <button :class="{ active: tab === 'org' }" @click="tab = 'org'">邮件通讯录</button>
           </div>
-          <button v-if="tab === 'mine'" class="primary-btn" @click="createOpen = true">创建群组</button>
+          <div v-if="tab === 'mine'" class="header-actions">
+            <div class="subtabs">
+              <button
+                :class="{ active: mineTab === 'org' }"
+                @click="mineTab = 'org'"
+              >
+                组织架构
+              </button>
+              <button
+                :class="{ active: mineTab === 'friends' }"
+                @click="mineTab = 'friends'"
+              >
+                好友
+              </button>
+              <button
+                :class="{ active: mineTab === 'groups' }"
+                @click="mineTab = 'groups'"
+              >
+                群组
+              </button>
+            </div>
+          </div>
         </div>
-        <div v-if="tab === 'mine'" class="search-box">
+        <div v-if="tab === 'mine' && mineTab !== 'org'" class="search-box">
           <input
             v-model="keyword"
             placeholder="输入中文名 / 账号搜索，如 陈 或 chen"
@@ -22,6 +43,11 @@
       </header>
 
       <EnterpriseContacts v-if="tab === 'org'" :focus-email="focusEmail" @compose="composeTo" />
+      <OrgDirectory
+        v-else-if="mineTab === 'org'"
+        @chat="onDirectoryChat"
+        @compose="composeTo"
+      />
 
       <div v-else class="contacts-body" :style="bodyStyle">
         <!-- 左栏：列表 -->
@@ -63,61 +89,68 @@
             </ul>
           </template>
 
-          <!-- 默认：好友 + 群组 -->
+          <!-- 默认：好友 / 群组（子标签切换） -->
           <template v-else>
-            <div class="section-title">
-              我的好友（{{ friendsOnly.length }}）
-              <button class="small secondary" @click="im.loadContacts()">刷新</button>
-            </div>
-            <ul class="entry-list">
-              <li v-if="im.contactsLoading" class="empty">加载中…</li>
-              <li
-                v-for="c in friendsOnly"
-                :key="'u:' + c.id"
-                class="entry"
-                :class="{ active: isActive(c) }"
-                @click="select(c)"
-              >
-                <ContactAvatar
-                  class="avatar user"
-                  :id="c.id"
-                  :type="c.fromType"
-                  :name="c.name"
-                />
-                <div class="info">
-                  <div class="name-row">
-                    <span class="name">{{ c.name }}</span>
-                    <span v-if="c.company" class="company" :title="c.company">{{ c.company }}</span>
+            <template v-if="mineTab === 'friends'">
+              <div class="section-title">
+                我的好友（{{ friendsOnly.length }}）
+                <button class="small secondary" @click="im.loadContacts()">刷新</button>
+              </div>
+              <ul class="entry-list">
+                <li v-if="im.contactsLoading" class="empty">加载中…</li>
+                <li
+                  v-for="c in friendsOnly"
+                  :key="'u:' + c.id"
+                  class="entry"
+                  :class="{ active: isActive(c) }"
+                  @click="select(c)"
+                >
+                  <ContactAvatar
+                    class="avatar user"
+                    :id="c.id"
+                    :type="c.fromType"
+                    :name="c.name"
+                  />
+                  <div class="info">
+                    <div class="name-row">
+                      <span class="name">{{ c.name }}</span>
+                      <span v-if="c.company" class="company" :title="c.company">{{ c.company }}</span>
+                    </div>
+                    <div v-if="c.dept" class="desc">{{ c.dept }}</div>
                   </div>
-                  <div v-if="c.dept" class="desc">{{ c.dept }}</div>
-                </div>
-              </li>
-              <li v-if="!im.contactsLoading && friendsOnly.length === 0" class="empty">
-                暂无好友
-              </li>
-            </ul>
+                </li>
+                <li v-if="!im.contactsLoading && friendsOnly.length === 0" class="empty">
+                  暂无好友
+                </li>
+              </ul>
+            </template>
 
-            <div class="section-title">我的群组（{{ groupsOnly.length }}）</div>
-            <ul class="entry-list">
-              <li
-                v-for="c in groupsOnly"
-                :key="'g:' + c.id"
-                class="entry"
-                :class="{ active: isActive(c) }"
-                @click="select(c)"
-              >
-                <ContactAvatar
-                  class="avatar group"
-                  :id="c.id"
-                  :type="c.fromType"
-                  :name="c.name"
-                />
-                <div class="info">
-                  <div class="name">{{ c.name }}</div>
-                </div>
-              </li>
-              <li v-if="groupsOnly.length === 0" class="empty">暂无群组</li>
-            </ul>
+            <template v-else>
+              <div class="section-title">
+                我的群组（{{ groupsOnly.length }}）
+                <button class="small primary-btn" @click="createOpen = true">创建群组</button>
+              </div>
+              <ul class="entry-list">
+                <li
+                  v-for="c in groupsOnly"
+                  :key="'g:' + c.id"
+                  class="entry"
+                  :class="{ active: isActive(c) }"
+                  @click="select(c)"
+                >
+                  <ContactAvatar
+                    class="avatar group"
+                    :id="c.id"
+                    :type="c.fromType"
+                    :name="c.name"
+                  />
+                  <div class="info">
+                    <div class="name">{{ c.name }}</div>
+                  </div>
+                </li>
+                <li v-if="groupsOnly.length === 0" class="empty">暂无群组</li>
+              </ul>
+            </template>
           </template>
         </section>
 
@@ -156,19 +189,23 @@ import ContactDetailPanel from '../components/ContactDetailPanel.vue'
 import ContactAvatar from '../components/ContactAvatar.vue'
 import PaneResizer from '../components/PaneResizer.vue'
 import EnterpriseContacts from '../components/EnterpriseContacts.vue'
+import OrgDirectory from '../components/OrgDirectory.vue'
 import { useAuthStore } from '../stores/auth'
 import { useImStore } from '../stores/im'
 import { FromType } from '../services/im/types'
 import type { ContactEntry } from '../services/contact-client'
+import type { OrgMember } from '../stores/orgDirectory'
 
 const auth = useAuthStore()
 const im = useImStore()
 const createOpen = ref(false)
-/** 顶部两栏：IM 联系人与企业通讯录（后者是 Coremail 组织树） */
+/** 顶部两栏：云越通讯录（UAM 组织架构 + 好友/群组）与邮件通讯录（Coremail 组织树）。 */
 const tab = ref<'mine' | 'org'>('mine')
+/** 云越通讯录内的子标签：组织架构 / 好友 / 群组。 */
+const mineTab = ref<'org' | 'friends' | 'groups'>('org')
 const route = useRoute()
 const router = useRouter()
-/** 全局搜索深链：/contacts?oab=<email> 直接打开企业通讯录成员。 */
+/** 全局搜索深链：/contacts?oab=<email> 直接打开邮件通讯录成员。 */
 const focusEmail = ref('')
 const keyword = ref('')
 let timer: ReturnType<typeof setTimeout> | null = null
@@ -244,7 +281,12 @@ function onGroupLeft() {
   selected.value = null
 }
 
-/** 企业通讯录里的「写邮件」：带邮箱跳到邮件页并打开写信 */
+/** 云越通讯录组织树里的「发消息」：按用户开单聊 */
+function onDirectoryChat(member: OrgMember) {
+  startChat({ id: member.id, name: member.name, kind: 'user', fromType: FromType.USER })
+}
+
+/** 邮件通讯录里的「写邮件」：带邮箱跳到邮件页并打开写信 */
 function composeTo(email: string) {
   router.push({ path: '/mail', query: { to: email } })
 }
@@ -276,6 +318,15 @@ function onGroupCreated(group: { id: string; name: string }) {
 }
 .tabs button:hover { background: var(--bg-subtle); }
 .tabs button.active { color: var(--text); background: var(--bg-subtle); }
+.header-actions { display: flex; align-items: center; gap: 12px; }
+.subtabs { display: flex; gap: 2px; background: var(--bg-subtle); border-radius: 6px; padding: 2px; }
+.subtabs button {
+  border: none; background: transparent; cursor: pointer;
+  font-size: 12px; color: var(--text-muted);
+  padding: 4px 10px; border-radius: 4px;
+}
+.subtabs button:hover { color: var(--text); }
+.subtabs button.active { background: var(--surface); color: var(--text); font-weight: 600; }
 .search-box { position: relative; display: flex; align-items: center; }
 .search-box input { max-width: 520px; }
 .spinner { margin-left: 10px; font-size: 12px; color: var(--text-muted); }

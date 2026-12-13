@@ -23,6 +23,13 @@
         </div>
         <div class="hero-actions">
           <button class="primary" @click="emit('chat', displayName)">发消息</button>
+          <button
+            v-if="compose && kind === 'user' && detail.email"
+            class="secondary"
+            @click="emit('compose', String(detail.email))"
+          >
+            写邮件
+          </button>
           <button v-if="kind === 'group'" class="secondary" @click="groupSettingsOpen = true">群设置</button>
           <button v-if="modal" class="secondary" title="关闭" aria-label="关闭" @click="emit('close')"><AppIcon name="close" /></button>
         </div>
@@ -90,10 +97,17 @@ const props = withDefaults(
     name?: string
     /** 弹窗形态（聊天页里点标题/更多菜单打开）：卡片贴边、右上角给关闭按钮 */
     modal?: boolean
+    /** 用户详情里额外给「写邮件」按钮（云越通讯录组织树里用） */
+    compose?: boolean
   }>(),
-  { name: '', modal: false },
+  { name: '', modal: false, compose: false },
 )
-const emit = defineEmits<{ chat: [name: string]; 'group-left': []; close: [] }>()
+const emit = defineEmits<{
+  chat: [name: string]
+  compose: [email: string]
+  'group-left': []
+  close: []
+}>()
 
 /**
  * 群设置里退群/解散：与聊天页一致，把会话从侧栏摘掉（否则联系人页离开后它还在）。
