@@ -8,7 +8,14 @@
 import type { ContactEntry } from './contact-client'
 import type { DiskFile } from './disk-client'
 import { authService } from './auth'
-import { panItemToDiskFile, listMyShares, listReceivedShares, searchDiskIndex, type PanShareItem } from './disk-pan'
+import {
+  panItemToDiskFile,
+  listMyShares,
+  listReceivedShares,
+  searchDiskIndex,
+  type PanSearchResult,
+  type PanShareItem,
+} from './disk-pan'
 import { loadApps, type AppEntry } from './app-client'
 import { loadAccount, mailSearch, type MailSearchHit } from './mail'
 import { calendarSearch, type CalendarEvent } from './calendar'
@@ -56,7 +63,11 @@ export interface SearchSource {
   limit: number
   /** 单源超时，默认 1200ms */
   timeout?: number
-  search(keyword: string): Promise<SearchItem[]>
+  /**
+   * `signal` 在换关键词或超时后触发，网络源应把它透传给 fetch，
+   * 避免边打字边堆请求（pan-index 冷查询要 1.5s，堆积会拖慢最后一次搜索）。
+   */
+  search(keyword: string, signal?: AbortSignal): Promise<SearchItem[]>
 }
 
 export interface GlobalSearchContext {
@@ -207,22 +218,95 @@ function searchShares(keyword: string, limit = 5): Promise<SearchItem[]> {
 
 /* ---------------- 云盘文件 ---------------- */
 
-async function searchDisk(keyword: string, limit = 8): Promise<SearchItem[]> {
-  const name = await searchDiskIndex(keyword, { page: 1, limit: 5, type: 1 }).catch(() => null)
-  const content =
-    keyword.trim().length >= 2
-      ? await searchDiskIndex(keyword, { page: 1, limit: 5, type: 2 }).catch(() => null)
-      : null
-  const hits: Array<{ file: DiskFile; match: 'name' | 'content' }> = []
-  for (const item of name?.items || []) hits.push({ file: panItemToDiskFile(item), match: 'name' })
-  if (content) {
-    const seen = new Set(hits.map((hit) => hit.file.id))
-    for (const item of content.items) {
-      const file = panItemToDiskFile(item)
-      if (!file.id || seen.has(file.id)) continue
-      seen.add(file.id)
-      hits.push({ file, match: 'content' })
+/**
+ * 云盘源的超时预算。
+ *
+ * pan-index 的全文检索是「冷查询慢、热查询快」：同一关键词第一次查要 1.5s 左右，
+ * 命中服务端缓存后 0.15s。默认的 1200ms 会让整个云盘分组被超时丢掉，
+ * 表现为「同一个关键词有时搜得到、有时搜不到」（换个没搜过的长关键词必挂）。
+ * 这里单独放宽预算，并让文件名 / 全文两个请求并行，避免串行叠加。
+ */
+const DISK_SEARCH_TIMEOUT = 6000
+/** 其余走网络的数据源（共享列表、待办）同样不适合 1200ms 的默认预算 */
+const NETWORK_SOURCE_TIMEOUT = 4000
+
+interface DiskHit {
+  file: DiskFile
+  match: 'name' | 'content'
+}
+
+/**
+ * 关键词 → 命中列表的短期缓存。
+ *
+ * 面板里每敲一个字都会触发一轮搜索，pan-index 冷查询要 1.5s；重复搜同一个
+ * 关键词（重新打开面板、删字再补字）直接复用上次结果，既快也少打服务端。
+ */
+const DISK_CACHE_TTL = 60_000
+const DISK_CACHE_MAX = 40
+const diskCache = new Map<string, { at: number; hits: DiskHit[] }>()
+
+function diskCacheKey(account: string, text: string, limit: number): string {
+  return `${account}\u0000${text}\u0000${limit}`
+}
+
+function readDiskCache(key: string): DiskHit[] | null {
+  const entry = diskCache.get(key)
+  if (!entry) return null
+  if (Date.now() - entry.at > DISK_CACHE_TTL) {
+    diskCache.delete(key)
+    return null
+  }
+  return entry.hits
+}
+
+function writeDiskCache(key: string, hits: DiskHit[]): void {
+  if (diskCache.size >= DISK_CACHE_MAX) {
+    // Map 按插入顺序迭代，删掉最旧的一条即可，不必维护完整 LRU。
+    const oldest = diskCache.keys().next().value
+    if (oldest) diskCache.delete(oldest)
+  }
+  diskCache.set(key, { at: Date.now(), hits })
+}
+
+/** 单个 pan-index 请求失败只丢这一路，不影响另一路结果。 */
+async function searchDiskOnce(
+  keyword: string,
+  type: 1 | 2,
+  signal?: AbortSignal,
+): Promise<PanSearchResult | null> {
+  return searchDiskIndex(keyword, { page: 1, limit: 5, type }, signal).catch(() => null)
+}
+
+async function searchDisk(
+  keyword: string,
+  limit = 8,
+  signal?: AbortSignal,
+): Promise<SearchItem[]> {
+  const text = keyword.trim()
+  const cacheKey = diskCacheKey(authService.getCurrentUserId(), text, limit)
+  let hits = readDiskCache(cacheKey)
+  if (!hits) {
+    const [name, content] = await Promise.all([
+      searchDiskOnce(text, 1, signal),
+      text.length >= 2 ? searchDiskOnce(text, 2, signal) : Promise.resolve(null),
+    ])
+    const merged: DiskHit[] = []
+    for (const item of name?.items || []) {
+      merged.push({ file: panItemToDiskFile(item), match: 'name' })
     }
+    if (content) {
+      const seen = new Set(merged.map((hit) => hit.file.id))
+      for (const item of content.items) {
+        const file = panItemToDiskFile(item)
+        if (!file.id || seen.has(file.id)) continue
+        seen.add(file.id)
+        merged.push({ file, match: 'content' })
+      }
+    }
+    hits = merged
+    // 只有该发的请求都成功才缓存；某一路失败留到下次重试，避免把「没查到」缓存一分钟。
+    const wantContent = text.length >= 2
+    if (name && (!wantContent || content)) writeDiskCache(cacheKey, merged)
   }
   return hits.slice(0, limit).map((hit) => ({
     key: `disk:${hit.file.id}`,
@@ -390,7 +474,7 @@ export function createSearchSources(ctx: GlobalSearchContext): SearchSource[] {
     },
     {
       id: 'oab',
-      label: '企业通讯录',
+      label: '邮件通讯录',
       limit: 6,
       search: async (keyword) => {
         const members = await oabSearchLocal(keyword, { limit: 6 })
@@ -453,18 +537,21 @@ export function createSearchSources(ctx: GlobalSearchContext): SearchSource[] {
       id: 'disk',
       label: '云盘',
       limit: 8,
-      search: (keyword) => searchDisk(keyword),
+      timeout: DISK_SEARCH_TIMEOUT,
+      search: (keyword, signal) => searchDisk(keyword, 8, signal),
     },
     {
       id: 'share',
       label: '共享',
       limit: 5,
+      timeout: NETWORK_SOURCE_TIMEOUT,
       search: (keyword) => searchShares(keyword),
     },
     {
       id: 'todo',
       label: '待办',
       limit: 5,
+      timeout: NETWORK_SOURCE_TIMEOUT,
       search: (keyword) => searchTodos(keyword),
     },
     {

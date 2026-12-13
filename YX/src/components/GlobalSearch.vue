@@ -18,9 +18,41 @@
           <button type="button" class="gs-esc" aria-label="关闭搜索" @click="close" title="关闭"><AppIcon name="close" /></button>
         </div>
 
+        <div class="gs-filters" role="group" aria-label="搜索分类">
+          <button
+            v-for="source in sources"
+            :key="source.id"
+            type="button"
+            :class="['gs-chip', { on: isEnabled(source.id) }]"
+            :aria-pressed="isEnabled(source.id)"
+            :title="isEnabled(source.id) ? `不再搜索${source.label}` : `只搜索${source.label}`"
+            @click="toggleCategory(source.id)"
+          >
+            {{ source.label }}
+          </button>
+          <button
+            v-if="!allEnabled"
+            type="button"
+            class="gs-chip gs-chip-all"
+            title="重新勾选全部分类"
+            @click="selectAllCategories"
+          >
+            全选
+          </button>
+          <button
+            v-if="enabledIds.length"
+            type="button"
+            class="gs-chip gs-chip-all"
+            title="取消全部分类，再勾选需要的"
+            @click="clearCategories"
+          >
+            清空
+          </button>
+        </div>
+
         <div class="gs-body">
           <p v-if="!kw" class="gs-empty">
-            输入关键词搜索聊天记录、会话、联系人、企业通讯录、邮件、日程、云盘、共享、待办、应用和收藏
+            输入关键词搜索聊天记录、会话、联系人、邮件通讯录、邮件、日程、云盘、共享、待办、应用和收藏
             <span>本地数据不出本机 · ⌘K 或左侧搜索按钮打开 · ↑↓ 选择 · Enter 打开</span>
           </p>
           <template v-else>
@@ -57,9 +89,16 @@
               </button>
             </section>
 
-            <p v-if="!groups.length && !loading" class="gs-empty">
+            <p v-if="!enabledIds.length" class="gs-empty">
+              没有勾选搜索分类
+              <span>在上方点一下要搜索的分类；取消勾选的分类既不会搜索，也不显示已有结果</span>
+            </p>
+            <p v-else-if="!groups.length && !loading && !visibleTimeouts.length" class="gs-empty">
               没有找到匹配内容
               <span>换个关键词试试；离线时只能搜到本地已缓存的数据</span>
+            </p>
+            <p v-if="!loading && visibleTimeouts.length" class="gs-timeout">
+              {{ visibleTimeouts.join('、') }}搜索超时，已跳过；稍后再搜一次即可
             </p>
           </template>
 
@@ -124,6 +163,7 @@ import { useFavoritesStore } from '../stores/favorites'
 import {
   createSearchSources,
   type SearchItem,
+  type SearchSource,
 } from '../services/global-search'
 import ContactAvatar from './ContactAvatar.vue'
 
@@ -149,8 +189,50 @@ const emit = defineEmits<{
 const im = useImStore()
 const favorites = useFavoritesStore()
 const sources = createSearchSources({ im, favorites })
+const allSourceIds = sources.map((source) => source.id)
+
+/**
+ * 分类筛选：勾选的数据源才参与搜索。
+ * 取消勾选时只隐藏已有分组，不重新搜索；重新勾选时若当前关键词还没有这组
+ * 结果，再单独补搜这一组。
+ */
+const CATEGORY_KEY = 'yx.globalSearch.categories'
+
+function loadCategories(): string[] {
+  try {
+    const raw = localStorage.getItem(CATEGORY_KEY)
+    if (!raw) return [...allSourceIds]
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return [...allSourceIds]
+    return parsed.filter(
+      (id): id is string => typeof id === 'string' && allSourceIds.includes(id),
+    )
+  } catch {
+    return [...allSourceIds]
+  }
+}
+
+const enabledIds = ref<string[]>(loadCategories())
+const allEnabled = computed(
+  () => enabledIds.value.length === allSourceIds.length,
+)
+
+function isEnabled(id: string): boolean {
+  return enabledIds.value.includes(id)
+}
+
+function saveCategories(): void {
+  try {
+    localStorage.setItem(CATEGORY_KEY, JSON.stringify(enabledIds.value))
+  } catch {
+    /* localStorage 写满/被禁：只影响记忆，不影响本次搜索 */
+  }
+}
+
 const keyword = ref('')
 const results = ref<Record<string, SearchItem[]>>({})
+/** 本轮搜索里超时被跳过的数据源（用于提示，而不是静默丢结果） */
+const timedOut = ref<string[]>([])
 const pending = ref(0)
 const loading = ref(false)
 const activeIndex = ref(0)
@@ -170,6 +252,7 @@ const groups = computed<Group[]>(() => {
   let start = 0
   const list: Group[] = []
   for (const source of sources) {
+    if (!isEnabled(source.id)) continue
     const items = results.value[source.id] || []
     if (!items.length) continue
     list.push({ id: source.id, label: source.label, start, items })
@@ -180,6 +263,13 @@ const groups = computed<Group[]>(() => {
 
 const items = computed(() => groups.value.flatMap((group) => group.items))
 const messageCount = computed(() => (results.value.message || []).length)
+/** 只提示当前勾选分类里的超时，取消勾选的分类不必再提。 */
+const visibleTimeouts = computed(() =>
+  timedOut.value.filter((label) => {
+    const source = sources.find((item) => item.label === label)
+    return !!source && isEnabled(source.id)
+  }),
+)
 
 /** 当前正在扫描的会话进度（historyProgress 是单会话粒度）。 */
 const scanned = computed(() => {
@@ -199,6 +289,7 @@ watch(
     window.addEventListener('keydown', onKeydown)
     keyword.value = ''
     results.value = {}
+    timedOut.value = []
     pending.value = 0
     loading.value = false
     activeIndex.value = 0
@@ -225,6 +316,7 @@ watch(keyword, () => {
     seq++
     controller?.abort()
     results.value = {}
+    timedOut.value = []
     pending.value = 0
     loading.value = false
     return
@@ -233,9 +325,13 @@ watch(keyword, () => {
   timer = setTimeout(() => void runSearch(text), 180)
 })
 
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+function withTimeout<T>(promise: Promise<T>, ms: number, onTimeout?: () => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error('搜索超时')), ms)
+    const timer = setTimeout(() => {
+      // 超时后顺手中止在途请求，别让它在后台继续占连接。
+      onTimeout?.()
+      reject(new Error('搜索超时'))
+    }, ms)
     promise.then(
       (value) => { clearTimeout(timer); resolve(value) },
       (error) => { clearTimeout(timer); reject(error) },
@@ -243,9 +339,46 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   })
 }
 
+/** 跑单个数据源并把结果写进 results；换关键词/超时都会中止在途请求。 */
+async function runSource(
+  source: SearchSource,
+  text: string,
+  current: AbortController,
+  run: number,
+): Promise<void> {
+  const local = new AbortController()
+  const abortLocal = () => local.abort()
+  current.signal.addEventListener('abort', abortLocal)
+  try {
+    const found = await withTimeout(
+      source.search(text, local.signal),
+      source.timeout ?? 1200,
+      abortLocal,
+    )
+    if (current.signal.aborted || run !== seq) return
+    results.value = { ...results.value, [source.id]: found.slice(0, source.limit) }
+    if (timedOut.value.includes(source.label)) {
+      timedOut.value = timedOut.value.filter((label) => label !== source.label)
+    }
+  } catch (error) {
+    if (current.signal.aborted || run !== seq) return
+    results.value = { ...results.value, [source.id]: [] }
+    if (error instanceof Error && error.message === '搜索超时') {
+      timedOut.value = [...timedOut.value, source.label]
+    }
+  } finally {
+    current.signal.removeEventListener('abort', abortLocal)
+    if (run === seq) {
+      pending.value = Math.max(0, pending.value - 1)
+      if (!pending.value) loading.value = false
+    }
+  }
+}
+
 /**
- * 并行跑所有数据源：先到先显示，单源失败或超时只清空该分组；
- * 换关键词时旧请求通过序号作废，不会覆盖新结果。
+ * 并行跑勾选的数据源：先到先显示，单源失败或超时只清空该分组；
+ * 换关键词时旧请求通过序号作废，并把 abort 信号透传给网络源真正取消请求。
+ * 未勾选的分类完全不发请求。
  */
 async function runSearch(text: string): Promise<void> {
   const run = ++seq
@@ -253,27 +386,72 @@ async function runSearch(text: string): Promise<void> {
   const current = new AbortController()
   controller = current
   results.value = {}
-  pending.value = sources.length
-  loading.value = true
+  timedOut.value = []
   activeIndex.value = 0
 
-  const jobs = sources.map(async (source) => {
-    try {
-      const found = await withTimeout(source.search(text), source.timeout ?? 1200)
-      if (current.signal.aborted || run !== seq) return
-      results.value = { ...results.value, [source.id]: found.slice(0, source.limit) }
-    } catch {
-      if (current.signal.aborted || run !== seq) return
-      results.value = { ...results.value, [source.id]: [] }
-    } finally {
-      if (run === seq) {
-        pending.value = Math.max(0, pending.value - 1)
-        if (!pending.value) loading.value = false
-      }
-    }
-  })
-  await Promise.allSettled(jobs)
+  const list = sources.filter((source) => isEnabled(source.id))
+  pending.value = list.length
+  loading.value = list.length > 0
+  if (!list.length) return
+
+  await Promise.allSettled(
+    list.map((source) => runSource(source, text, current, run)),
+  )
   if (run === seq) loading.value = false
+}
+
+/** 勾选分类后补搜单个源：当前关键词已经有这组结果时直接复用，不重复请求。 */
+function searchSingle(source: SearchSource, text: string): void {
+  const current = controller
+  if (!current || current.signal.aborted) {
+    void runSearch(text)
+    return
+  }
+  if (results.value[source.id] !== undefined) return
+  pending.value += 1
+  loading.value = true
+  void runSource(source, text, current, seq)
+}
+
+function toggleCategory(id: string): void {
+  if (isEnabled(id)) {
+    // 只取消勾选：已有结果保留在 results 里，重新勾选可以立刻恢复显示。
+    enabledIds.value = enabledIds.value.filter((item) => item !== id)
+  } else {
+    enabledIds.value = [...enabledIds.value, id]
+  }
+  saveCategories()
+  activeIndex.value = 0
+  const text = keyword.value.trim()
+  const source = sources.find((item) => item.id === id)
+  if (!text || !source || !isEnabled(id)) return
+  searchSingle(source, text)
+}
+
+function selectAllCategories(): void {
+  enabledIds.value = [...allSourceIds]
+  saveCategories()
+  activeIndex.value = 0
+  const text = keyword.value.trim()
+  if (!text) return
+  // 之前被跳过的分类没有当前关键词的结果，补一次完整搜索。
+  if (sources.some((source) => results.value[source.id] === undefined)) {
+    void runSearch(text)
+  }
+}
+
+/** 清空勾选：先全部取消，再点需要的分类即可（此时不发请求）。 */
+function clearCategories(): void {
+  enabledIds.value = []
+  saveCategories()
+  // 取消全部勾选后没有任何分组要显示，顺手中止在途请求。
+  seq++
+  controller?.abort()
+  results.value = {}
+  timedOut.value = []
+  pending.value = 0
+  loading.value = false
+  activeIndex.value = 0
 }
 
 function startBackfill(): void {
@@ -430,6 +608,31 @@ function formatTime(timestamp: number): string {
 }
 .gs-esc:hover { background: var(--hover); color: var(--text); }
 .gs-loading { color: var(--text-muted); font-size: 11px; flex-shrink: 0; }
+.gs-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.gs-chip {
+  padding: 1px 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.7;
+}
+.gs-chip:hover { border-color: var(--text-muted); color: var(--text); }
+.gs-chip.on {
+  border-color: transparent;
+  background: var(--selected);
+  color: var(--text);
+}
+.gs-chip.on:hover { border-color: transparent; }
+.gs-chip-all { border-style: dashed; }
 .gs-body { overflow-y: auto; padding: 6px; }
 .gs-group h4 {
   margin: 6px 8px 4px;
@@ -533,4 +736,13 @@ function formatTime(timestamp: number): string {
 }
 .gs-small { padding: 4px 10px; font-size: 12px; }
 .gs-empty span { display: block; margin-top: 6px; font-size: 11px; opacity: 0.75; }
+.gs-timeout {
+  margin: 4px 8px 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.5;
+}
 </style>
