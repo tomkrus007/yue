@@ -61,6 +61,7 @@
 - 附件：收信时解析附件元数据（随正文缓存，离线可见）。附件条上点文件名：图片（`image/*` 或图片后缀）在独立预览窗口打开，其它格式落 `app_cache_dir/mail-preview/` 后用系统默认程序打开；点右侧保存按钮仍走系统保存对话框。在线邮件按 `BODYSTRUCTURE` 只取那一个分片，归档邮件从 `mail.db` 原文解析。写信用文件选择器添加，Rust 直接读文件拼 MIME multipart（前端不读字节，也不走 WebView IPC）
 - 已知限制：分段取附件失败时会回落整封下载（上限 64 MB）；Coremail 不广告 `MOVE`，移动/删除走 COPY 降级；同一会话 `EXPUNGE` 后 UID SEARCH 有可见性延迟，重连后确认；归档只存在本机（换机/重装即丢），规则只对收件箱增量同步到的新信生效、不改历史邮件
 - 回复带原文引用并写 `In-Reply-To` / `References`（最近 20 个），对方客户端能串会话；转发用 `Fwd:` 并附原邮件头，不带线程头；草稿保留线程头
+- 收件人标签拖拽：收件人 / 抄送栏内的邮箱标签可拖动调整顺序，也可在收件人↔抄送之间拖拽搬运；按窗口/字段隔离，输入法合成阶段不会误把上屏动作当成删标签或提交
 - 回复所有：收件人＝原发件人 + 原收件人，抄送保持原抄送不变
 - 正文头部：发件人 / 收件人 / 抄送按本地邮件通讯录（`oab_names`，只查 `contacts.db` 不联网）换成姓名，只占一行；折叠几个按当前列宽实测（隐藏量具量每个姓名宽度，窗口或分栏变宽变窄自动重算），放不下的在行末显示「还有 N 个」，点姓名切回邮箱地址（`components/MailAddresses.vue`）
 - 自定义签名：账号设置里按邮箱保存所见即所得签名（本机 `localStorage`，存 HTML），支持加粗/斜体/下划线/删除线、对齐、链接和图片；图片可粘贴、拖入或从文件选择，大图自动缩到 640px 宽。写信时加在正文末尾、回复/转发时加在引用内容之前；签名随正文一起存草稿，不会重复追加。发送时 Rust 把正文里的 `data:` 图片转成 `multipart/related` 的 inline 部件（`cid:` 引用），多数客户端才会显示
@@ -177,6 +178,8 @@ sudo launchctl bootout system/com.legendsec.trustdservice
 - `OnSDKTokenExpired` 时自动重新拉配置并 `RefreshSDKToken`
 - 响铃邀请默认开启：SDK 自绘接听窗口，会议页「连接状态」可关闭；邀请始终以 IM 消息为主通道
 - 会议 UI 全部是腾讯原生窗口，不受 YX 主题影响；入会默认关麦克风、关摄像头（与官方一致）
+- macOS 权限：`Entitlements.plist` 必须包含 `com.apple.security.device.audio-input` / `camera` 以及 `allow-jit` / `allow-unsigned-executable-memory` / `allow-dyld-environment-variables`（与官方客户端对齐），否则 hardened runtime 下 TCC 会直接拒绝麦克风/摄像头、连授权弹窗都不弹；屏幕录制/麦克风/摄像头授权绑定 ad-hoc 签名，重装或重签 app 后需要在「系统设置 → 隐私与安全性」重新打开
+- TMSDK 3.21.303 在非 Electron 宿主里打开会前界面时，会用隐藏 `WKWebView` 预加载 `meeting.tencent.com/v2/service-worker/webview-startup`，但导航会被其 delegate 判成 Ignore 并死循环重试（主线程 100%+、内存暴涨直到被系统杀掉）。`native/wemeet_mac.m` 在运行时把 `WebPreloadServiceWrapper startOrStopServiceWorker:` 替换为空实现来关闭这项预热，不改 TMSDK 二进制；音视频/共享屏幕不依赖它
 - IM 联动：邀请消息（`msg_type 15`，以及官方「分享到聊天」的 `99/type 3`）在会话里显示为会议卡片，点「加入会议」直接入会；收到实时邀请还会弹一次全局「加入会议」窗口（离线补发的旧邀请、会议中都不弹）；卡片指令 `[JoinWeMeet]`、`[StartWeMeet]`、`[OpenApp appCode=linkMeeting]` 都走会议模块
 - 聊天顶部「视频会议」：单聊直接邀请对方，群/部门会话先选人；先开快速会议，拿到 `OnJoinMeeting` 回调里的会议号后再逐个发邀请（15 触发弹窗 + 99 卡片留记录，与官方 `joinWeMeetCallback` 一致），会议页也能「邀请同事」；收到官方邀请时会把配套的 99 卡片去重，只显示一张会议卡片
 - 会议中关闭 YX 主窗口只会隐藏窗口，会议继续；从托盘恢复后可点「回到会议」把会中窗口置前
