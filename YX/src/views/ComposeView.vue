@@ -3,14 +3,19 @@
     <p v-if="!ready" class="compose-empty">{{ error || '正在准备写信窗口…' }}</p>
 
     <form v-else class="compose-form" @submit.prevent="submitSend">
-      <label class="field">
-        收件人
-        <RecipientField v-model="to" placeholder="多个地址用逗号分隔，可输入姓名联想" />
-      </label>
-      <label class="field">
-        抄送
-        <RecipientField v-model="cc" placeholder="可留空" :limit="5" />
-      </label>
+      <div class="field">
+        <span>收件人</span>
+        <RecipientField
+          v-model="to"
+          placeholder="多个地址用逗号分隔，可输入姓名联想"
+          draggable
+          drag-group="compose"
+        />
+      </div>
+      <div class="field">
+        <span>抄送</span>
+        <RecipientField v-model="cc" placeholder="可留空" :limit="5" draggable drag-group="compose" />
+      </div>
       <label class="field">
         主题
         <input v-model.trim="subject" placeholder="可留空" />
