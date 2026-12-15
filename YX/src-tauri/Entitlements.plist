@@ -3,8 +3,21 @@
 <plist version="1.0">
 <dict>
   <!-- 腾讯会议 TMSDK 由腾讯签名，与 YX 不是同一 Team ID；
-       hardened runtime 的库校验会拒绝加载，需显式放行（官方 Electron 客户端同样如此）。 -->
+       hardened runtime 的库校验会拒绝加载，需显式放行（官方 Electron 客户端同样如此）。
+       其余 entitlement 对齐官方「云上越秀.app」：TMSDK 采集音视频、屏幕共享/系统音频、
+       以及内嵌 webview/JS 引擎在 hardened runtime 下都要显式声明，否则 TCC 会直接拒绝
+       麦克风/摄像头（不弹授权框）。 -->
   <key>com.apple.security.cs.disable-library-validation</key>
+  <true/>
+  <key>com.apple.security.device.audio-input</key>
+  <true/>
+  <key>com.apple.security.device.camera</key>
+  <true/>
+  <key>com.apple.security.cs.allow-jit</key>
+  <true/>
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+  <key>com.apple.security.cs.allow-dyld-environment-variables</key>
   <true/>
 </dict>
 </plist>

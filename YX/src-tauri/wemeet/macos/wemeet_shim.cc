@@ -14,6 +14,8 @@
 #include <mutex>
 #include <string>
 
+extern "C" void yx_wemeet_disable_service_worker_preload(void);
+
 namespace {
 
 yx_wemeet_event_cb g_cb = nullptr;
@@ -252,6 +254,7 @@ int yx_wemeet_init(const char* sdk_id, const char* sdk_token,
   }
   g_sdk = sdk;
   g_released = false;
+  yx_wemeet_disable_service_worker_preload();
 
   InitParams params;
   params.sdk_id = sdk_id ? sdk_id : "";
@@ -343,6 +346,10 @@ int yx_wemeet_quick(const char* window_title) {
 
 int yx_wemeet_show_home(void) {
   if (!g_sdk) return -1;
+  // 先禁掉 service-worker 预加载隐藏 WebView：非 Electron 宿主下它会无限重试
+  // https://meeting.tencent.com/v2/service-worker/webview-startup...，导致主线程
+  // 死循环与内存暴涨。
+  yx_wemeet_disable_service_worker_preload();
   wire_services();
   auto* pre = g_sdk->GetPreMeetingService();
   if (!pre) {
