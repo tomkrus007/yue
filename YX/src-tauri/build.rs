@@ -46,6 +46,15 @@ fn main() {
             .warnings(false)
             .compile("yx_notification");
         println!("cargo:rustc-link-lib=framework=AppKit");
+        // 会议组件运行时兜底：禁掉 TMSDK 非 Electron 宿主下会无限重试的隐藏
+        // service-worker 预加载 WebView（见 native/wemeet_mac.m）。
+        println!("cargo:rerun-if-changed=native/wemeet_mac.m");
+        cc::Build::new()
+            .file("native/wemeet_mac.m")
+            .flag("-fobjc-arc")
+            .warnings(false)
+            .compile("yx_wemeet_mac_hooks");
+        println!("cargo:rustc-link-lib=framework=Foundation");
     }
 
     tauri_build::build()
