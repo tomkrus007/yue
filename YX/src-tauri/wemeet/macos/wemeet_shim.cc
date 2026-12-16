@@ -15,6 +15,7 @@
 #include <string>
 
 extern "C" void yx_wemeet_disable_service_worker_preload(void);
+extern "C" void yx_wemeet_install_qt_clipboard_hooks(void);
 
 namespace {
 
@@ -255,6 +256,7 @@ int yx_wemeet_init(const char* sdk_id, const char* sdk_token,
   g_sdk = sdk;
   g_released = false;
   yx_wemeet_disable_service_worker_preload();
+  yx_wemeet_install_qt_clipboard_hooks();
 
   InitParams params;
   params.sdk_id = sdk_id ? sdk_id : "";
@@ -291,6 +293,7 @@ int yx_wemeet_refresh_token(const char* sdk_token) {
 
 int yx_wemeet_login(const char* sso_url) {
   if (!g_sdk) return -1;
+  yx_wemeet_install_qt_clipboard_hooks();
   wire_services();
   auto* account = g_sdk->GetAccountService();
   if (!account) {
@@ -342,12 +345,14 @@ int yx_wemeet_join(const char* meeting_code, const char* display_name,
   params.speaker_on = false;
   params.face_beauty_on = face_beauty_on;
   pre->JoinMeeting(params);
+  yx_wemeet_install_qt_clipboard_hooks();
   return 0;
 }
 
 int yx_wemeet_quick(const char* window_title) {
   if (!g_sdk) return -1;
   wire_services();
+  yx_wemeet_install_qt_clipboard_hooks();
   auto* pre = g_sdk->GetPreMeetingService();
   if (!pre) {
     emit_event("OnShimError", -1, "PreMeetingService 为空");
@@ -361,6 +366,7 @@ int yx_wemeet_quick(const char* window_title) {
   } else {
     pre->QuickMeeting();
   }
+  yx_wemeet_install_qt_clipboard_hooks();
   return 0;
 }
 
@@ -370,6 +376,7 @@ int yx_wemeet_show_home(void) {
   // https://meeting.tencent.com/v2/service-worker/webview-startup...，导致主线程
   // 死循环与内存暴涨。
   yx_wemeet_disable_service_worker_preload();
+  yx_wemeet_install_qt_clipboard_hooks();
   wire_services();
   auto* pre = g_sdk->GetPreMeetingService();
   if (!pre) {
@@ -377,6 +384,7 @@ int yx_wemeet_show_home(void) {
     return -2;
   }
   pre->ShowPreMeetingView(WM_PRE_MEETING_VIEW_STYLE_CLASSIC);
+  yx_wemeet_install_qt_clipboard_hooks();
   return 0;
 }
 
