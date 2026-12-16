@@ -181,6 +181,7 @@ sudo launchctl bootout system/com.legendsec.trustdservice
 - 会议 UI 全部是腾讯原生窗口，不受 YX 主题影响；入会默认关麦克风、关摄像头（与官方一致）
 - macOS 权限：`Entitlements.plist` 必须包含 `com.apple.security.device.audio-input` / `camera` 以及 `allow-jit` / `allow-unsigned-executable-memory` / `allow-dyld-environment-variables`（与官方客户端对齐），否则 hardened runtime 下 TCC 会直接拒绝麦克风/摄像头、连授权弹窗都不弹；屏幕录制/麦克风/摄像头授权绑定 ad-hoc 签名，重装或重签 app 后需要在「系统设置 → 隐私与安全性」重新打开
 - TMSDK 3.21.303 在非 Electron 宿主里打开会前界面时，会用隐藏 `WKWebView` 预加载 `meeting.tencent.com/v2/service-worker/webview-startup`，但导航会被其 delegate 判成 Ignore 并死循环重试（主线程 100%+、内存暴涨直到被系统杀掉）。`native/wemeet_mac.m` 在运行时把 `WebPreloadServiceWrapper startOrStopServiceWorker:` 替换为空实现来关闭这项预热，不改 TMSDK 二进制；音视频/共享屏幕不依赖它
+- TMSDK 内置 Qt 5.15 的 `QNSView` 没有实现 `paste:/copy:/cut:/selectAll:/undo:/redo:`，而 Tauri 默认 macOS 菜单的「编辑」快捷键会把 `Cmd+V` 等以这些 selector 派发给第一响应者；在 TMSDK 原生窗口里粘贴会抛 `NSInvalidArgumentException`（`-[QNSView paste:]: unrecognized selector`），异常穿过 Tao 的 `TaoApp sendEvent:` 触发 Rust abort。`native/wemeet_mac.m` 在 TMSDK 的 Qt 视图类加载后动态补上这些方法，转换为对应 Cmd 按键事件交给 `QNSView keyDown:` 处理，让 Qt 自己完成粘贴/复制/撤销；不改 TMSDK 二进制，也不影响 YX 主 WebView 的编辑快捷键
 - IM 联动：邀请消息（`msg_type 15`，以及官方「分享到聊天」的 `99/type 3`）在会话里显示为会议卡片，点「加入会议」直接入会；收到实时邀请还会弹一次全局「加入会议」窗口（离线补发的旧邀请、会议中都不弹）；卡片指令 `[JoinWeMeet]`、`[StartWeMeet]`、`[OpenApp appCode=linkMeeting]` 都走会议模块
 - 聊天顶部「视频会议」：单聊直接邀请对方，群/部门会话先选人；先开快速会议，拿到 `OnJoinMeeting` 回调里的会议号后再逐个发邀请（15 触发弹窗 + 99 卡片留记录，与官方 `joinWeMeetCallback` 一致），会议页也能「邀请同事」；收到官方邀请时会把配套的 99 卡片去重，只显示一张会议卡片
 - 会议中关闭 YX 主窗口只会隐藏窗口，会议继续；从托盘恢复后可点「回到会议」把会中窗口置前
