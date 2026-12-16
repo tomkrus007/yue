@@ -14,6 +14,17 @@
         <path d="m16 16 4.2 4.2" />
       </svg>
     </button>
+    <button
+      :class="['nav-item', { active: ui.aiPanelOpen }]"
+      title="AI 助手（⌘J）"
+      aria-label="AI 助手"
+      @click="ui.toggleAiPanel()"
+    >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="m12 3 1.5 4.5L18 9l-4.5 1.5L12 15l-1.5-4.5L6 9l4.5-1.5L12 3Z" />
+        <path d="m18.5 14 .8 2.2 2.2.8-2.2.8-.8 2.2-.8-2.2-2.2-.8 2.2-.8.8-2.2Z" />
+      </svg>
+    </button>
     <router-link to="/chat" :class="['nav-item', { active: active === 'chat' }]" title="消息">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M21 11.8a8.2 8.2 0 0 1-8.2 8.2H7.5L3 22.5l1.1-4.6A8.2 8.2 0 1 1 21 11.8Z" />
@@ -129,8 +140,10 @@ import { useImStore } from '../stores/im'
 import { useUiStore } from '../stores/ui'
 import { useWeMeetStore } from '../stores/wemeet'
 import { useUpdatesStore } from '../stores/updates'
+import { useAiStore } from '../stores/ai'
 import ConnectionStatus from './ConnectionStatus.vue'
 import { useCapabilities } from '../services/platform'
+import { authService } from '../services/auth'
 import { mailUnreadTotal } from '../stores/mailUnread'
 
 withDefaults(defineProps<{
@@ -146,6 +159,7 @@ const im = useImStore()
 const ui = useUiStore()
 const wemeet = useWeMeetStore()
 const updates = useUpdatesStore()
+const ai = useAiStore()
 const menuOpen = ref(false)
 const { caps, loadCapabilities } = useCapabilities()
 onMounted(() => void loadCapabilities())
@@ -172,6 +186,10 @@ function onLogs() {
 
 function onLogout() {
   menuOpen.value = false
+  // AI 清理异步启动，不阻塞现有登出与路由跳转；失败也不能形成未捕获异常。
+  const accountId = authService.getCurrentUserId()
+  void ai.handleLogout(accountId).catch(() => {})
+  ui.closeAiPanel()
   // 登出时释放腾讯会议 SDK，避免 helper 进程残留
   wemeet.stop()
   im.resetLocal()

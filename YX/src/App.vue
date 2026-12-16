@@ -10,6 +10,11 @@
       v-model:open="ui.globalSearchOpen"
       @open="openSearchItem"
     />
+    <AiPanel
+      v-if="ui.aiPanelOpen && auth.isLoggedIn"
+      @open="openSearchItem"
+      @close="ui.closeAiPanel()"
+    />
   </template>
 </template>
 
@@ -24,18 +29,20 @@ import { useWeMeetStore } from './stores/wemeet'
 import { usePreferencesStore } from './stores/preferences'
 import { useUiStore } from './stores/ui'
 import { useUpdatesStore } from './stores/updates'
+import { useAiStore } from './stores/ai'
 import { startMailBadge, stopMailBadge } from './stores/mailUnread'
 import { authService } from './services/auth'
 import { initNotificationClick, showMainWindow } from './services/notifications'
 import type { ContactEntry } from './services/contact-client'
 import type { PersistedMessage } from './services/im/store'
 import type { DiskFile } from './services/disk-client'
-import type { SearchItem } from './services/global-search'
+import type { SearchAction, SearchItem } from './services/global-search'
 import UploadProgress from './components/UploadProgress.vue'
 import MeetingInvitePrompt from './components/MeetingInvitePrompt.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import UpdateModal from './components/UpdateModal.vue'
 import GlobalSearch from './components/GlobalSearch.vue'
+import AiPanel from './components/AiPanel.vue'
 
 const auth = useAuthStore()
 const im = useImStore()
@@ -43,6 +50,7 @@ const wemeet = useWeMeetStore()
 const prefs = usePreferencesStore()
 const ui = useUiStore()
 const updates = useUpdatesStore()
+const ai = useAiStore()
 const router = useRouter()
 /**
  * 独立写信窗口加载的是同一份前端，但它只需要编辑器：
@@ -60,6 +68,15 @@ function onGlobalSearchKey(event: KeyboardEvent) {
   if (!auth.isLoggedIn) return
   event.preventDefault()
   ui.openGlobalSearch()
+}
+
+/** 全局 ⌘J / Ctrl+J：只在已登录主窗口切换 AI 抽屉。 */
+function onAiPanelKey(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229) return
+  if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'j') return
+  if (!auth.isLoggedIn) return
+  event.preventDefault()
+  ui.toggleAiPanel()
 }
 
 function openSessionFromSearch(session: ChatSession) {
@@ -104,8 +121,8 @@ function openDiskFromSearch(file: DiskFile) {
 }
 
 /** 全局搜索的统一入口：每个数据源给出自己的深链参数，这里只负责跳转。 */
-function openSearchItem(item: SearchItem): void {
-  const action = item.action
+function openSearchItem(item: SearchItem | SearchAction): void {
+  const action = 'action' in item ? item.action : item
   switch (action.kind) {
     case 'session':
       openSessionFromSearch(action.session)
@@ -213,6 +230,7 @@ function scheduleUpdateChecks() {
 onMounted(async () => {
   if (!isMainWindow) return
   window.addEventListener('keydown', onGlobalSearchKey)
+  window.addEventListener('keydown', onAiPanelKey)
   // 点击系统通知：先唤起窗口，再跳到对应会话并定位到那条消息。
   // 通知只负责唤起，找不到目标（通知已被回收）时就把窗口带到前台。
   initNotificationClick((target) => {
@@ -243,6 +261,7 @@ onMounted(async () => {
   // IM 连接是全局的：不能随聊天页卸载而断开（否则切到其它页面就显示"未连接"）
   if (auth.isLoggedIn) {
     im.start()
+    void ai.init().catch(() => {})
     // 邮件未读并入托盘/Dock 角标（与 IM 合并），后台定时增量同步 INBOX
     startMailBadge()
     // 会议只登记事件监听，真正初始化等到用户点「发起/加入」
@@ -261,10 +280,13 @@ watch(
     if (!isMainWindow) return
     if (logged) {
       void prefs.load().then(() => im.start())
+      void ai.init().catch(() => {})
       startMailBadge()
       void wemeet.start()
     } else {
       ui.closeGlobalSearch()
+      ui.closeAiPanel()
+      ai.reset()
       im.stop()
       stopMailBadge()
       // 退出登录：释放 SDK 并清掉该账号的会议缓存（与官方 cleanWeMeetCache 一致）
@@ -279,6 +301,8 @@ watch(
   () => im.needLogin,
   (msg) => {
     if (!isMainWindow || !msg) return
+    // 凭证失效同样按退出登录处理：先按当前账号清 AI 会话，再清登录态。
+    void ai.handleLogout(authService.getCurrentUserId()).catch(() => {})
     im.resetLocal()
     auth.logout()
     void router.replace('/login')
@@ -287,5 +311,6 @@ watch(
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalSearchKey)
+  window.removeEventListener('keydown', onAiPanelKey)
 })
 </script>

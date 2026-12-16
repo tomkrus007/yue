@@ -114,6 +114,13 @@
 - 「下载目录」：聊天附件与云盘文件的落地目录，可自行选择或恢复系统默认
 - 「用系统浏览器打开应用」：默认在应用窗口内打开；个别只兼容浏览器的应用可打开此开关（原版标记 `openMode=1` 的应用始终走系统浏览器）
 
+### AI 助手（P0 / P1）
+- 右侧 AI 抽屉（左侧导航 AI 按钮或 ⌘J / Ctrl+J），会话按账号隔离，本地 `ai.db` 持久化；模型请求由 Rust 代理，API Key 只在 Rust/`ai.db`（0600），前端只显示是否已保存与尾号
+- 只接 OpenAI 兼容的 `/v1/chat/completions` + `/v1/models`，支持 DeepSeek / 通义 / Moonshot / OpenAI / Ollama / 自定义；设置页「AI 助手」分组可启用、测试连接、清除 Key 与清空本账号会话。探测到模型不支持 tool calling 时只做纯问答
+- 读工具：联系人（OAB + IM）、会话、聊天记录、邮件、日程、云盘索引；结果带可点击深链，回到对应页面。写工具：发消息、建日程（含邀请）、写邮件/回复（打开写信窗口）、直接发信、回复日程邀请；全部先出确认卡片，取消/双击/重试不会误发
+- 限制：邮件/日程搜索只覆盖本地缓存；云盘只搜索引元数据不读正文；附件发送、日程修改/撤销、云盘共享不在本轮
+- 设计见 `../doc/AI助手设计.md`，排期与验收见 `../doc/AI助手开发计划.md`
+
 ### 扩展面板
 - 我的应用：按原版应用桌面渲染（`appApiUri/v2/desk/list` + `/v2/desk/{deskId}/details`，多桌面切换、文件夹分组），「全部应用」抽屉与原版一致读 PC 应用目录：`/escategory/get` 取分类、`/escategory/{categoryId}/appItem?deskId=` 取分类应用（不再用移动端授权列表 `/v2/es/authorized?terminalType=1`，那边的条目没有 PC 地址，会把会议这类应用误判成「仅支持移动端」），每个应用都可「+」通过 `v2/desk/app` 添加到桌面；会议（`[OpenApp] appCode=linkMeeting`、`[StartWeMeet]`、`[JoinWeMeet]`）直接跳会议模块，`[OpenApp]` 带 `pcHomeUrl` 或 `appCode` 的按原版规则解析（后者回查 `esapp?terminalCode=1&code=`）。应用地址按官方 `getFormatHref` 从 `deployTemplateDescription` 解析（`href` 多为空）。免二次登录：`authType=1` 的应用先调 `oauth2/authorize?response_type=create_session` 拿应用会话 Cookie（`www.bingolink.biz` / `linksso.yuexiu.com`），由 Rust 写进 WebView 再加载应用；E-HR、主数据这类集团 CAS 应用另走一条：用桌面端 `loginTicket` 静默完成 CAS 扫码登录换 TGT，再以 `CASTGC` Cookie 写入窗口（见 `casTgt`）；系统浏览器设置不了 Cookie，退回官方 `login_token` 桥
 - 团队任务（`taskUri`，团队群 → 分组 → 任务树）
