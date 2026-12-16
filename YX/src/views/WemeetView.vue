@@ -54,7 +54,7 @@
           <input
             v-model="meetingCode"
             class="code-input"
-            placeholder="输入会议号"
+            placeholder="输入会议号或粘贴日程文本"
             spellcheck="false"
             @keyup.enter="join"
           />

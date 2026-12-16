@@ -13,6 +13,7 @@ import type { UnlistenFn } from '@tauri-apps/api/event'
 import { listen } from '@tauri-apps/api/event'
 import { getServerPaths } from './config'
 import { httpJson } from './http'
+import { extractMeetingCode, MEETING_CODE_HINT } from './wemeet-code'
 
 export interface WeMeetAccount {
   sdkKey: string
@@ -98,8 +99,10 @@ export async function wemeetJoin(
   meetingCode: string,
   displayName: string,
 ): Promise<void> {
+  const code = extractMeetingCode(meetingCode)
+  if (!code) throw new Error(`会议号无效（应为 ${MEETING_CODE_HINT}）`)
   return invoke('wemeet_join', {
-    meetingCode,
+    meetingCode: code,
     displayName,
     password: '',
     micOn: false,
