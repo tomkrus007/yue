@@ -88,7 +88,7 @@ Tauri 参数按既有风格：JS 传 camelCase（如 `accountId`），Rust fn �
 | --- | --- | --- | --- |
 | `ai_provider_get` | `{ accountId }` | `AiProviderView` | 无记录时返回默认 deepseek 配置（enabled=false, hasKey=false, updatedAt=0）；永不返回明文 key |
 | `ai_provider_save` | `{ accountId, input, apiKey?, clearKey? }` | `AiProviderView` | `apiKey` 为空/空白表示不改；`clearKey:true` 清空；`input` 为 `AiProviderInput` |
-| `ai_provider_test` | `{ accountId }` | `AiProviderTestResult` | 读已存配置；GET `/v1/models` 测连通/Key，再发一条 `max_tokens:1` 带一个 dummy tool 的最小请求探测工具调用（失败且错误含 tool/function 关键字判 `toolsSupported:false`，成功 true；纯网络/鉴权失败 `ok:false` 并给可读 message） |
+| `ai_provider_test` | `{ accountId }` | `AiProviderTestResult` | 读已存配置；GET `/v1/models` 测连通/Key，再发一条 `max_tokens:1` 带一个 dummy tool 的最小请求探测工具调用（失败且错误含 tool/function 关键字判 `toolsSupported:false`，成功 true；探测结果同时写入 `ai_provider.supports_tools`；纯网络/鉴权失败 `ok:false` 并给可读 message） |
 | `ai_chat_stream` | `{ requestId, accountId, messages, tools, onEvent: Channel }` | `Promise<void>` | Rust 读配置拼请求，SSE 解析后经 Channel 推送 `AiStreamEvent`；非 2xx 读 body 转可读错误（脱敏 Key） |
 | `ai_cancel` | `{ requestId }` | `()` | 通知对应流式中断（无该请求也返回成功） |
 | `ai_conv_list` | `{ accountId }` | `AiConversation[]` | 按 `updated_at DESC`，最多 100 条 |
@@ -128,6 +128,7 @@ export function streamAiChat(req: AiChatRequest): AiStreamHandle
 ```
 
 - `streamAiChat` 用 `@tauri-apps/api/core` 的 `Channel<AiStreamEvent>` 创建 `new Channel()`，`onmessage` 入队；生成器消费队列直到 `done|error` 或流结束；`cancel()` 调 `ai_cancel(requestId)` 并结束迭代。Rust 返回的 `Promise` 错误也要转成 `{type:'error'}` 事件（不抛丢）。
+- `AiProviderView` 额外带 `supportsTools: boolean | null`（Rust `ai_provider.supports_tools`）；为 `false` 时 Agent 不发送工具定义并注入「仅纯问答」系统提示，避免不支持 tool calling 的模型每次都 400。
 
 ### 3.5 AI Store 契约（`stores/ai.ts`，T2 实现，T4 消费）
 
@@ -208,3 +209,11 @@ actions:
 - **日程默认集合**：`create_calendar_event` 首次执行时调用 `calendarVerify` 解析默认集合（可按账号缓存），失败时把可行动错误返回给模型/用户。
 - **模型工具支持**：`ai_provider_test` 通过最小探测判断 `toolsSupported`；设置页对 `false` 给出「仅纯问答」提示，不通过文本正则解析动作。
 - **无自动化 UI/E2E 测试框架**：本轮以 `pnpm build` + `cargo check` + 代码审查 + 人工清单为验收；可抽纯函数的注册/校验逻辑不新增测试依赖。
+
+## 7. 实施记录（2026-12-16）
+
+- T1～T4 已按本计划完成并合并到 `feat/ai-assistant`：Rust `ai.rs` / `ai_store.rs` / `lib.rs`，前端 `services/ai/*`、`stores/ai.ts`、`sendTextTo`、5 个业务工具域、AI 抽屉与设置页/导航/快捷键/登出集成。
+- 已通过：`YX/` 下 `pnpm build`；`YX/src-tauri` 下 `cargo check`；`cargo test --lib ai_store`（5 项）与 `cargo test --lib ai::tests`（4 项）。
+- 额外补充：`ai_provider.supports_tools` 记录测试连接探测结果；为 `false` 时 Agent 不发送工具定义并只做纯问答，设置页与抽屉均显示提示；旧库按幂等 `ALTER TABLE` 迁移。流式生成中断/执行中进程退出后，重进会话会把遗留的 `streaming`/`executing` 状态收敛为 cancelled/failed 并提示核对。
+- 未执行需要生产账号与真实模型 Key 的端到端验收（设计 §12 的人工清单仍由使用真实环境时执行）。
+- P2（当前页面上下文、快捷指令、附件、更多只读源、云盘共享、MCP）未在本轮实现，保持原计划后置。

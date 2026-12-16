@@ -88,6 +88,78 @@
           </div>
         </section>
 
+        <section class="group">
+          <h4>AI 助手</h4>
+          <label class="row">
+            <span class="row-text">
+              <strong>启用 AI 助手</strong>
+              <small>使用你配置的 OpenAI 兼容模型服务，配置按当前账号隔离。云盘与 IM 用户搜索会把关键词发到对应服务；邮件、聊天、日程等本地检索不出机。</small>
+            </span>
+            <input v-model="aiEnabled" type="checkbox" class="toggle" role="switch" :disabled="aiLoading" />
+          </label>
+
+          <div class="row column ai-form">
+            <label class="field">
+              <span>Provider</span>
+              <select v-model="aiProviderId" :disabled="aiLoading" @change="onAiProviderChange">
+                <option v-for="preset in AI_PROVIDERS" :key="preset.id" :value="preset.id">{{ preset.label }}</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Base URL</span>
+              <input v-model="aiBaseUrl" type="url" placeholder="https://api.deepseek.com" :disabled="aiLoading" />
+            </label>
+            <label class="field">
+              <span>模型</span>
+              <input v-model="aiModel" list="ai-model-options" placeholder="模型 ID，可手填" :disabled="aiLoading" />
+              <datalist id="ai-model-options">
+                <option v-for="model in aiModelOptions" :key="model" :value="model" />
+              </datalist>
+            </label>
+            <p v-if="savedAiProvider?.supportsTools === false" class="ai-warning">
+              该模型不支持工具调用，仅可纯问答；发消息、建日程等操作不可用。可更换模型后重新测试连接。
+            </p>
+            <label class="field">
+              <span>API Key</span>
+              <input
+                v-model="aiApiKey"
+                type="password"
+                autocomplete="new-password"
+                :placeholder="aiKeyPlaceholder"
+                :disabled="aiLoading"
+              />
+              <small>留空表示不修改已保存的 Key；Key 只保存在本机 Rust 侧。</small>
+            </label>
+            <div class="ai-form-grid">
+              <label class="field">
+                <span>Temperature（可选）</span>
+                <input v-model="aiTemperature" type="number" min="0" max="2" step="0.1" placeholder="0–2" :disabled="aiLoading" />
+              </label>
+              <label class="field">
+                <span>最大 Tokens（可选）</span>
+                <input v-model="aiMaxTokens" type="number" min="1" step="1" placeholder="正整数" :disabled="aiLoading" />
+              </label>
+            </div>
+            <div class="ai-actions">
+              <button class="small" :disabled="aiBusy || !aiAccountId" @click="saveAiSettings">保存配置</button>
+              <button class="secondary small" :disabled="aiBusy || !aiAccountId" @click="testAiConnection">
+                {{ aiTesting ? '测试中…' : '测试连接' }}
+              </button>
+              <button
+                class="secondary small"
+                :disabled="aiBusy || !savedAiProvider?.hasKey || !aiAccountId"
+                @click="clearSavedAiKey"
+              >清除已保存 Key</button>
+            </div>
+            <div class="ai-data-row">
+              <span class="muted">清除会话不会删除 Provider 配置与 API Key。</span>
+              <button class="secondary small danger-text" :disabled="aiBusy || !aiAccountId" @click="clearAiConversations">
+                清除本账号 AI 会话
+              </button>
+            </div>
+          </div>
+        </section>
+
       </div>
 
       <p v-if="status" :class="['status', statusKind]">{{ status }}</p>
@@ -96,22 +168,65 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
 import { usePreferencesStore } from '../stores/preferences'
 import { useUiStore } from '../stores/ui'
+import { useAiStore } from '../stores/ai'
 import { useCapabilities } from '../services/platform'
+import { authService } from '../services/auth'
+import {
+  clearAiAccountData,
+  getAiProvider,
+  saveAiProvider,
+  testAiProvider,
+} from '../services/ai/provider'
+import {
+  AI_PROVIDERS,
+  type AiProviderInput,
+  type AiProviderView,
+} from '../services/ai/types'
 
 const prefs = usePreferencesStore()
 const ui = useUiStore()
+const ai = useAiStore()
 const { caps, loadCapabilities } = useCapabilities()
 const panel = ref<HTMLElement | null>(null)
 const status = ref('')
 const statusKind = ref<'ok' | 'error'>('ok')
 
+const AI_PRIVACY_KEY = 'yx.ai.privacyAck'
+const DEFAULT_AI_PROVIDER = AI_PROVIDERS.find(preset => preset.id === 'deepseek')!
+const aiAccountId = authService.getCurrentUserId()
+const savedAiProvider = ref<AiProviderView | null>(null)
+const aiSavedEnabled = ref(false)
+const aiLoading = ref(false)
+const aiSaving = ref(false)
+const aiTesting = ref(false)
+const aiClearing = ref(false)
+const aiEnabled = ref(false)
+const aiProviderId = ref(DEFAULT_AI_PROVIDER.id)
+const aiBaseUrl = ref(DEFAULT_AI_PROVIDER.baseUrl)
+const aiModel = ref(DEFAULT_AI_PROVIDER.models[0] || '')
+const aiApiKey = ref('')
+const aiTemperature = ref('')
+const aiMaxTokens = ref('')
+const aiFetchedModels = ref<string[]>([])
+const currentAiPreset = computed(() => AI_PROVIDERS.find(preset => preset.id === aiProviderId.value))
+/** 预设模型 + 测试连接时从 /v1/models 拉到的模型，都允许手填。 */
+const aiModelOptions = computed(() => [...new Set([
+  ...(currentAiPreset.value?.models || []),
+  ...aiFetchedModels.value,
+])])
+const aiBusy = computed(() => aiLoading.value || aiSaving.value || aiTesting.value || aiClearing.value)
+const aiKeyPlaceholder = computed(() => {
+  const saved = savedAiProvider.value
+  return saved?.hasKey ? `已保存（尾号 ${saved.keyTail}）` : '未设置'
+})
+
 onMounted(async () => {
   void loadCapabilities()
-  await prefs.load()
+  await Promise.all([prefs.load(), loadAiProvider()])
   if (prefs.error) note(`读取配置失败：${prefs.error}`, 'error')
   panel.value?.focus()
 })
@@ -123,6 +238,250 @@ function note(message: string, kind: 'ok' | 'error' = 'ok') {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** AI 相关异常再脱敏一次，避免任意上游错误把当前输入的 Key 回显到状态栏。 */
+function aiErrorText(error: unknown): string {
+  let text = errorText(error)
+  const candidates = new Set([aiApiKey.value, aiApiKey.value.trim()])
+  for (const key of candidates) {
+    if (key) text = text.split(key).join('******')
+  }
+  return text
+}
+
+function applyAiProvider(config: AiProviderView): void {
+  savedAiProvider.value = config
+  aiSavedEnabled.value = config.enabled
+  aiApiKey.value = ''
+  if (config.updatedAt === 0) {
+    aiEnabled.value = false
+    aiProviderId.value = DEFAULT_AI_PROVIDER.id
+    aiBaseUrl.value = DEFAULT_AI_PROVIDER.baseUrl
+    aiModel.value = DEFAULT_AI_PROVIDER.models[0] || ''
+    aiTemperature.value = ''
+    aiMaxTokens.value = ''
+    return
+  }
+  aiEnabled.value = config.enabled
+  aiProviderId.value = config.provider
+  aiBaseUrl.value = config.baseUrl
+  aiModel.value = config.model
+  aiTemperature.value = config.temperature === null ? '' : String(config.temperature)
+  aiMaxTokens.value = config.maxTokens === null ? '' : String(config.maxTokens)
+}
+
+async function loadAiProvider(): Promise<void> {
+  aiLoading.value = true
+  try {
+    if (!aiAccountId) {
+      note('未获取到当前账号，暂时无法配置 AI 助手', 'error')
+      return
+    }
+    applyAiProvider(await getAiProvider(aiAccountId))
+  } catch (error) {
+    note(`读取 AI 配置失败：${aiErrorText(error)}`, 'error')
+  } finally {
+    aiLoading.value = false
+  }
+}
+
+function onAiProviderChange(): void {
+  const preset = currentAiPreset.value
+  if (!preset) return
+  aiBaseUrl.value = preset.baseUrl
+  aiModel.value = preset.models[0] || ''
+}
+
+function validateAiInput(): AiProviderInput | null {
+  const baseUrl = aiBaseUrl.value.trim()
+  const model = aiModel.value.trim()
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(baseUrl)
+  } catch {
+    note('Base URL 必须是合法的 HTTP(S) 地址', 'error')
+    return null
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    note('Base URL 仅支持 HTTP(S) 协议', 'error')
+    return null
+  }
+  if (aiProviderId.value === 'ollama' && parsedUrl.protocol === 'http:') {
+    const localHosts = ['localhost', '127.0.0.1', '::1', '[::1]']
+    if (!localHosts.includes(parsedUrl.hostname)) {
+      note('Ollama 的 HTTP 地址仅允许 localhost', 'error')
+      return null
+    }
+  }
+  if (!model) {
+    note('请填写模型 ID', 'error')
+    return null
+  }
+
+  let temperature: number | null = null
+  if (aiTemperature.value.trim()) {
+    temperature = Number(aiTemperature.value)
+    if (!Number.isFinite(temperature) || temperature < 0 || temperature > 2) {
+      note('Temperature 必须是 0 到 2 之间的数字', 'error')
+      return null
+    }
+  }
+  let maxTokens: number | null = null
+  if (aiMaxTokens.value.trim()) {
+    maxTokens = Number(aiMaxTokens.value)
+    if (!Number.isSafeInteger(maxTokens) || maxTokens <= 0) {
+      note('最大 Tokens 必须是正整数', 'error')
+      return null
+    }
+  }
+
+  return {
+    provider: aiProviderId.value,
+    baseUrl,
+    model,
+    enabled: aiEnabled.value,
+    temperature,
+    maxTokens,
+  }
+}
+
+function hasAiPrivacyAcknowledgement(): boolean {
+  try {
+    return localStorage.getItem(AI_PRIVACY_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function confirmAiPrivacy(input: AiProviderInput): boolean {
+  if (!input.enabled || aiSavedEnabled.value || hasAiPrivacyAcknowledgement()) return true
+  const confirmed = window.confirm(
+    '使用云端模型会把对话与检索到的必要片段发送给你配置的模型服务商；企业环境可改用内网网关或本地 Ollama。',
+  )
+  if (!confirmed) {
+    aiEnabled.value = aiSavedEnabled.value
+    note('已取消启用 AI 助手，配置未保存')
+    return false
+  }
+  try {
+    localStorage.setItem(AI_PRIVACY_KEY, '1')
+  } catch {
+    /* 无法持久化时，本次确认仍然有效，下次会再次提示 */
+  }
+  return true
+}
+
+/** 保存与测试共用同一条链路；clearKey 时绝不携带输入框中的 Key。 */
+async function persistAiSettings(clearKey = false, successMessage = 'AI 配置已保存'): Promise<boolean> {
+  const input = validateAiInput()
+  if (!input) return false
+  if (!aiAccountId) {
+    note('未获取到当前账号，无法保存 AI 配置', 'error')
+    return false
+  }
+  if (!confirmAiPrivacy(input)) return false
+
+  const keyInput = aiApiKey.value
+  const apiKey = !clearKey && keyInput.trim() ? keyInput : undefined
+  aiSaving.value = true
+  try {
+    let saved = await saveAiProvider(aiAccountId, input, apiKey, clearKey)
+    aiApiKey.value = ''
+    try {
+      saved = await getAiProvider(aiAccountId)
+    } catch {
+      /* 保存已经成功后，重新读取失败时仍使用保存接口返回的脱敏视图 */
+    }
+    savedAiProvider.value = saved
+    aiSavedEnabled.value = saved.enabled
+    note(successMessage)
+    try {
+      await ai.refreshProvider()
+    } catch {
+      /* 设置已落库；抽屉状态刷新失败不影响本次保存结果 */
+    }
+    return true
+  } catch (error) {
+    note(`保存 AI 配置失败：${aiErrorText(error)}`, 'error')
+    return false
+  } finally {
+    aiSaving.value = false
+  }
+}
+
+async function saveAiSettings(): Promise<void> {
+  await persistAiSettings()
+}
+
+async function clearSavedAiKey(): Promise<void> {
+  await persistAiSettings(true, '已清除保存的 API Key，并保存当前基础配置')
+}
+
+async function testAiConnection(): Promise<void> {
+  const saved = await persistAiSettings(false, '配置已保存，正在测试连接…')
+  if (!saved) return
+  aiTesting.value = true
+  try {
+    const result = await testAiProvider(aiAccountId)
+    if (result.ok) aiFetchedModels.value = result.models
+    // 探测结果（supportsTools）由 Rust 落库，重新读取以更新设置与抽屉状态。
+    try {
+      applyAiProvider(await getAiProvider(aiAccountId))
+      await ai.refreshProvider()
+    } catch {
+      /* 测试结果仍可用；刷新失败不影响本次提示 */
+    }
+    if (!result.ok) {
+      note(`连接测试失败：${aiErrorText(result.message)}`, 'error')
+      return
+    }
+    const messages = ['连通成功']
+    if (result.message) messages.push(aiErrorText(result.message))
+    if (result.models.length) {
+      const preview = result.models.slice(0, 5).join('、')
+      messages.push(`检测到 ${result.models.length} 个模型：${preview}${result.models.length > 5 ? '…' : ''}`)
+    } else {
+      messages.push('服务未返回模型列表')
+    }
+    if (result.toolsSupported === false) {
+      messages.push('警告：该模型不支持工具调用，仅可纯问答')
+    }
+    note(messages.join('；'))
+  } catch (error) {
+    note(`连接测试失败：${aiErrorText(error)}`, 'error')
+  } finally {
+    aiTesting.value = false
+  }
+}
+
+async function clearAiConversations(): Promise<void> {
+  if (!aiAccountId || !window.confirm('确定清除本账号的全部 AI 会话与待确认动作吗？该操作不可恢复。')) return
+  aiClearing.value = true
+  try {
+    // 正在生成时先停止，避免清空后流式回调又往旧会话写消息。
+    if (ai.accountId === aiAccountId && ai.streaming) {
+      try {
+        await ai.cancel()
+      } catch {
+        /* 取消失败也要继续清理 */
+      }
+    }
+    await clearAiAccountData(aiAccountId)
+    if (ai.accountId === aiAccountId && ai.loaded) {
+      try {
+        await ai.loadConversations()
+      } catch {
+        note('会话已清除；抽屉列表刷新失败，请重新打开 AI 助手', 'error')
+        return
+      }
+    }
+    note('已清除本账号的全部 AI 会话')
+  } catch (error) {
+    note(`清除 AI 会话失败：${aiErrorText(error)}`, 'error')
+  } finally {
+    aiClearing.value = false
+  }
 }
 
 async function toggleMention(event: Event) {
@@ -275,4 +634,48 @@ h4 {
 .toggle:checked { background: var(--primary); }
 .toggle:checked::after { transform: translateX(16px); }
 .toggle:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+.ai-form { gap: 12px; }
+.field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.field > span { color: var(--text); font-size: 12px; font-weight: 500; }
+.field > small { color: var(--text-muted); font-size: 11px; line-height: 1.45; }
+.field input,
+.field select {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  outline: none;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+.field input:focus,
+.field select:focus { border-color: var(--primary); }
+.ai-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.ai-warning {
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--warning-soft);
+  color: var(--warning-text);
+  font-size: 11px;
+  line-height: 1.5;
+}
+.ai-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.ai-data-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--divider);
+}
+.ai-data-row .muted { flex: 1; line-height: 1.45; }
+.danger-text { color: var(--danger); white-space: nowrap; }
+@media (max-width: 520px) {
+  .ai-form-grid { grid-template-columns: 1fr; }
+  .ai-data-row { align-items: flex-start; flex-direction: column; }
+}
 </style>

@@ -171,6 +171,8 @@ export interface AiProviderView {
   keyTail: string
   temperature: number | null
   maxTokens: number | null
+  /** 最近一次「测试连接」探测结果；null 表示未探测。 */
+  supportsTools: boolean | null
   updatedAt: number
 }
 

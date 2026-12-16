@@ -23,6 +23,8 @@ mod calendar;
 mod calendar_store;
 mod contacts_store;
 mod oab;
+mod ai;
+mod ai_store;
 use tauri::{menu::{Menu, MenuItem}, Manager, tray::{TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState}};
 
 #[tauri::command]
@@ -270,6 +272,8 @@ pub fn run() {
             app.manage(calendar_store::CalendarDb::open(app.handle())?);
             app.manage(contacts_store::ContactsDb::open(app.handle())?);
             app.manage(oab::OabState::default());
+            app.manage(ai_store::AiDb::open(app.handle())?);
+            app.manage(ai::AiState::default());
             app.manage(component::InstallState::default());
             app.manage(compose_window::ComposeWindows::default());
             app.manage(preview_window::PreviewWindows::default());
@@ -413,6 +417,23 @@ pub fn run() {
             oab::oab_names,
             oab::oab_search,
             oab::oab_auto_match,
+            ai_store::ai_provider_get,
+            ai_store::ai_provider_save,
+            ai::ai_provider_test,
+            ai::ai_chat_stream,
+            ai::ai_cancel,
+            ai_store::ai_conv_list,
+            ai_store::ai_conv_create,
+            ai_store::ai_conv_rename,
+            ai_store::ai_conv_delete,
+            ai_store::ai_conv_clear,
+            ai_store::ai_msg_list,
+            ai_store::ai_msg_append,
+            ai_store::ai_msg_update,
+            ai_store::ai_pending_create,
+            ai_store::ai_pending_list,
+            ai_store::ai_pending_claim,
+            ai_store::ai_pending_resolve,
             zt_sdk_status,
             zt_sdk_login,
             zt_sdk_logout,

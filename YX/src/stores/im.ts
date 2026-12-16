@@ -2092,6 +2092,27 @@ export const useImStore = defineStore('im', () => {
     }
   }
 
+  /** 供 AI 工具向明确目标发消息：复用发送与落库链路，但不切换当前会话。 */
+  function sendTextTo(
+    target: { id: string; name: string; type: number },
+    text: string,
+    options?: { atUserIds?: string[] },
+  ): ImMessage {
+    if (!imClient.authed) throw new Error('长连接未就绪，消息未发送')
+    if (!text.trim()) throw new Error('消息内容不能为空')
+    const msg = imClient.sendText(
+      target.id,
+      target.name,
+      target.type,
+      text,
+      undefined,
+      options?.atUserIds || [],
+    )
+    addMessage(msg)
+    trackOutgoing(msg)
+    return msg
+  }
+
   /** 发送一条结构化消息（会议邀请等非文本消息）。 */
   function sendStructured(target: { id: string; name: string; type: number }, msgType: number, content: any): void {
     if (!imClient.authed) throw new Error('长连接未就绪，消息未发送')
@@ -2543,6 +2564,7 @@ export const useImStore = defineStore('im', () => {
     setTab,
     clearUnread,
     sendText,
+    sendTextTo,
     sendTextWithImages,
     sendFiles,
     sendStructured,

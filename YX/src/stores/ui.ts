@@ -6,6 +6,7 @@ export const useUiStore = defineStore('ui', () => {
   const settingsOpen = ref(false)
   const updateOpen = ref(false)
   const globalSearchOpen = ref(false)
+  const aiPanelOpen = ref(false)
 
   function openSettings() {
     settingsOpen.value = true
@@ -31,15 +32,31 @@ export const useUiStore = defineStore('ui', () => {
     globalSearchOpen.value = false
   }
 
+  function openAiPanel() {
+    aiPanelOpen.value = true
+  }
+
+  function closeAiPanel() {
+    aiPanelOpen.value = false
+  }
+
+  function toggleAiPanel() {
+    aiPanelOpen.value = !aiPanelOpen.value
+  }
+
   return {
     settingsOpen,
     updateOpen,
     globalSearchOpen,
+    aiPanelOpen,
     openSettings,
     closeSettings,
     openUpdate,
     closeUpdate,
     openGlobalSearch,
     closeGlobalSearch,
+    openAiPanel,
+    closeAiPanel,
+    toggleAiPanel,
   }
 })
