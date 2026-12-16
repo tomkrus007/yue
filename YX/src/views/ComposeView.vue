@@ -2,115 +2,179 @@
   <div class="compose-page">
     <p v-if="!ready" class="compose-empty">{{ error || '正在准备写信窗口…' }}</p>
 
-    <form v-else class="compose-form" @submit.prevent="submitSend">
-      <div class="field">
-        <span>收件人</span>
-        <RecipientField
-          v-model="to"
-          placeholder="多个地址用逗号分隔，可输入姓名联想"
-          draggable
-          drag-group="compose"
-        />
-      </div>
-      <div class="field">
-        <span>抄送</span>
-        <RecipientField v-model="cc" placeholder="可留空" :limit="5" draggable drag-group="compose" />
-      </div>
-      <label class="field">
-        主题
-        <input v-model.trim="subject" placeholder="可留空" />
-      </label>
-      <div class="field grow">
-        <div class="field-head">
-          <span>正文</span>
-          <div class="mode-switch" role="group" aria-label="正文格式">
-            <button
-              type="button"
-              :class="{ active: !htmlMode }"
-              title="纯文本：按 text/plain 发送，不解析 HTML 标签"
-              @click="switchMode(false)"
-            ><AppIcon name="list" /> 纯文本</button>
-            <button
-              type="button"
-              :class="{ active: htmlMode }"
-              title="HTML：支持格式，发送时同时带纯文本备选"
-              @click="switchMode(true)"
-            ><AppIcon name="edit" /> HTML</button>
+    <form v-else class="compose-shell" @submit.prevent="submitSend">
+      <!-- 顶栏：当前写信类型 + 发送主操作 -->
+      <header class="compose-topbar">
+        <div class="topbar-heading">
+          <span class="topbar-icon" aria-hidden="true"><AppIcon name="edit" /></span>
+          <div class="topbar-titles">
+            <h1 class="topbar-title" :title="composeTitle">{{ composeTitle }}</h1>
+            <span v-if="account?.email" class="topbar-account" :title="account.email">{{ account.email }}</span>
           </div>
         </div>
-        <div v-if="htmlMode" class="editor-box">
-          <div class="editor-toolbar" role="toolbar" aria-label="正文格式">
-            <button type="button" title="加粗" @mousedown.prevent="format('bold')" aria-label="加粗"><AppIcon name="bold" /></button>
-            <button type="button" title="斜体" @mousedown.prevent="format('italic')" aria-label="斜体"><AppIcon name="italic" /></button>
-            <button type="button" title="下划线" @mousedown.prevent="format('underline')" aria-label="下划线"><AppIcon name="underline" /></button>
-            <button type="button" title="删除线" @mousedown.prevent="format('strikeThrough')" aria-label="删除线"><AppIcon name="strike" /></button>
-            <span class="divider"></span>
-            <button type="button" title="无序列表" @mousedown.prevent="format('insertUnorderedList')" aria-label="无序列表"><AppIcon name="list" /></button>
-            <button type="button" title="有序列表" @mousedown.prevent="format('insertOrderedList')" aria-label="有序列表"><AppIcon name="ordered" /></button>
-            <button type="button" title="引用原文" @mousedown.prevent="formatBlock('blockquote')" aria-label="引用原文"><AppIcon name="quote" /></button>
-            <button type="button" title="插入链接" @mousedown.prevent="openLink" aria-label="插入链接"><AppIcon name="link" /></button>
-            <button type="button" title="清除格式" @mousedown.prevent="removeFormat" aria-label="清除格式"><AppIcon name="close" /></button>
-          </div>
-          <div v-if="link.open" class="link-row">
-            <input
-              ref="linkInput"
-              v-model.trim="link.url"
-              placeholder="https://"
-              @keydown.enter.prevent="applyLink"
-            />
-            <button type="button" class="ghost" @click="applyLink"><AppIcon name="check" /> 确定</button>
-            <button type="button" class="ghost" @click="link.open = false" title="取消"><AppIcon name="close" /> 取消</button>
-          </div>
-          <div
-            ref="editor"
-            class="editor"
-            contenteditable="true"
-            @input="onInput"
-            @paste="onPaste"
-            @keydown="onEditorKeydown"
-          ></div>
-        </div>
-        <textarea
-          v-else
-          ref="plainEditor"
-          v-model="plain"
-          class="plain-editor"
-          placeholder="纯文本正文"
-          @keydown="onPlainKeydown"
-        ></textarea>
-      </div>
-      <div class="attach-edit">
-        <button type="button" class="ghost" @click="pickAttachments" title="添加附件" aria-label="添加附件"><AppIcon name="paperclip" /></button>
-        <ul v-if="attachments.length" class="attach-list">
-          <li v-for="(path, index) in attachments" :key="path">
-            <span class="attach-name">{{ baseName(path) }}</span>
-            <button
-              type="button"
-              class="draft-remove"
-              title="移除附件"
-              @click="attachments.splice(index, 1)" aria-label="移除附件"><AppIcon name="close" /></button>
-          </li>
-        </ul>
-      </div>
-      <p class="hint">
-        {{ savedHint || '草稿自动保存在本地；点「存草稿」会同时同步到服务器邮箱' }}
-      </p>
-      <p v-if="error" class="compose-error">{{ error }}</p>
-      <div class="actions">
-        <button type="button" class="ghost" @click="requestClose" title="取消"><AppIcon name="close" /> 取消</button>
-        <button type="button" class="ghost" :disabled="busy" @click="saveDraftNow" title="存草稿"><AppIcon name="save" /> 存草稿</button>
         <button
-          v-if="error && canQueue"
-          type="button"
-          class="ghost"
+          type="submit"
+          class="primary topbar-send"
           :disabled="busy"
-          title="发送失败时先把这封信留在本地，联网后再试"
-          @click="queueFailedSend"
+          :title="busy ? '发送中…' : '发送（⌘/Ctrl + Enter）'"
         >
-          <AppIcon name="archive" /> 存入待发送
+          <AppIcon name="send" /> {{ busy ? '发送中…' : '发送' }}
         </button>
-        <button type="submit" class="primary" :disabled="busy" :title="busy ? '发送中…' : '发送'"><AppIcon name="send" /> {{ busy ? '发送中…' : '发送' }}</button>
+      </header>
+
+      <!-- 可滚动表单区 -->
+      <div class="compose-body">
+        <div class="fields-card">
+          <div class="field-row">
+            <span class="field-label">收件人</span>
+            <RecipientField
+              v-model="to"
+              class="field-control"
+              placeholder="多个地址用逗号分隔，可输入姓名联想"
+              draggable
+              drag-group="compose"
+            />
+          </div>
+          <div class="field-row">
+            <span class="field-label">抄送</span>
+            <RecipientField
+              v-model="cc"
+              class="field-control"
+              placeholder="可留空"
+              :limit="5"
+              draggable
+              drag-group="compose"
+            />
+          </div>
+          <label class="field-row">
+            <span class="field-label">主题</span>
+            <input v-model.trim="subject" class="subject-input" placeholder="可留空" />
+          </label>
+        </div>
+
+        <section class="body-section">
+          <div class="field-head">
+            <span class="section-label">正文</span>
+            <div class="mode-switch" role="group" aria-label="正文格式">
+              <button
+                type="button"
+                :class="{ active: !htmlMode }"
+                title="纯文本：按 text/plain 发送，不解析 HTML 标签"
+                @click="switchMode(false)"
+              ><AppIcon name="list" /> 纯文本</button>
+              <button
+                type="button"
+                :class="{ active: htmlMode }"
+                title="HTML：支持格式，发送时同时带纯文本备选"
+                @click="switchMode(true)"
+              ><AppIcon name="edit" /> HTML</button>
+            </div>
+          </div>
+
+          <div v-if="htmlMode" class="editor-box">
+            <div class="editor-toolbar" role="toolbar" aria-label="正文格式">
+              <button type="button" title="加粗" @mousedown.prevent="format('bold')" aria-label="加粗"><AppIcon name="bold" /></button>
+              <button type="button" title="斜体" @mousedown.prevent="format('italic')" aria-label="斜体"><AppIcon name="italic" /></button>
+              <button type="button" title="下划线" @mousedown.prevent="format('underline')" aria-label="下划线"><AppIcon name="underline" /></button>
+              <button type="button" title="删除线" @mousedown.prevent="format('strikeThrough')" aria-label="删除线"><AppIcon name="strike" /></button>
+              <span class="divider" aria-hidden="true"></span>
+              <button type="button" title="无序列表" @mousedown.prevent="format('insertUnorderedList')" aria-label="无序列表"><AppIcon name="list" /></button>
+              <button type="button" title="有序列表" @mousedown.prevent="format('insertOrderedList')" aria-label="有序列表"><AppIcon name="ordered" /></button>
+              <button type="button" title="引用原文" @mousedown.prevent="formatBlock('blockquote')" aria-label="引用原文"><AppIcon name="quote" /></button>
+              <button type="button" title="插入链接" @mousedown.prevent="openLink" aria-label="插入链接"><AppIcon name="link" /></button>
+              <button type="button" title="清除格式" @mousedown.prevent="removeFormat" aria-label="清除格式"><AppIcon name="close" /></button>
+            </div>
+            <div v-if="link.open" class="link-row">
+              <input
+                ref="linkInput"
+                v-model.trim="link.url"
+                placeholder="https://"
+                @keydown.enter.prevent="applyLink"
+              />
+              <button type="button" class="ghost" @click="applyLink"><AppIcon name="check" /> 确定</button>
+              <button type="button" class="ghost" @click="link.open = false" title="取消"><AppIcon name="close" /> 取消</button>
+            </div>
+            <div
+              ref="editor"
+              class="editor"
+              contenteditable="true"
+              @input="onInput"
+              @paste="onPaste"
+              @keydown="onEditorKeydown"
+            ></div>
+          </div>
+          <textarea
+            v-else
+            ref="plainEditor"
+            v-model="plain"
+            class="plain-editor"
+            placeholder="纯文本正文"
+            @keydown="onPlainKeydown"
+          ></textarea>
+        </section>
+
+        <section class="attach-section" aria-label="附件">
+          <button
+            type="button"
+            class="ghost attach-add"
+            @click="pickAttachments"
+            title="添加附件"
+            aria-label="添加附件"
+          >
+            <AppIcon name="paperclip" /> 添加附件
+          </button>
+          <ul v-if="attachments.length" class="attach-list">
+            <li v-for="(path, index) in attachments" :key="path" class="attach-chip" :title="baseName(path)">
+              <span class="attach-name">{{ baseName(path) }}</span>
+              <button
+                type="button"
+                class="draft-remove"
+                title="移除附件"
+                aria-label="移除附件"
+                @click="attachments.splice(index, 1)"
+              ><AppIcon name="close" /></button>
+            </li>
+          </ul>
+        </section>
       </div>
+
+      <!-- 底部固定操作与状态栏 -->
+      <footer class="compose-footer">
+        <p v-if="error" class="compose-error" role="alert">{{ error }}</p>
+        <div class="status-row">
+          <span
+            v-if="autoSaveStatus !== 'idle'"
+            class="autosave-pill"
+            :class="autoSaveStatus"
+            aria-live="polite"
+          >{{ autoSaveText }}</span>
+          <p class="hint">
+            {{ savedHint || '草稿自动保存在本地；点「存草稿」会同时同步到服务器邮箱' }}
+          </p>
+        </div>
+        <div class="actions">
+          <button type="button" class="ghost" @click="requestClose" title="取消"><AppIcon name="close" /> 取消</button>
+          <button type="button" class="ghost" :disabled="busy" @click="saveDraftNow" title="存草稿"><AppIcon name="save" /> 存草稿</button>
+          <button
+            v-if="error && canQueue"
+            type="button"
+            class="ghost"
+            :disabled="busy"
+            title="发送失败时先把这封信留在本地，联网后再试"
+            @click="queueFailedSend"
+          >
+            <AppIcon name="archive" /> 存入待发送
+          </button>
+          <button
+            type="submit"
+            class="primary"
+            :disabled="busy"
+            :title="busy ? '发送中…' : '发送（⌘/Ctrl + Enter）'"
+          >
+            <AppIcon name="send" /> {{ busy ? '发送中…' : '发送' }}
+          </button>
+        </div>
+      </footer>
     </form>
   </div>
 </template>
@@ -154,6 +218,8 @@ const draftId = ref('')
 const to = ref('')
 const cc = ref('')
 const subject = ref('')
+/** 顶栏标题：优先用 seed.title（写信/回复/转发/编辑草稿），缺省显示「写信」。 */
+const composeTitle = ref('写信')
 /** HTML 模式：true 时正文是 `html`，false 时是纯文本 `plain`。 */
 const htmlMode = ref(true)
 /** 正文 HTML 源码；自动保存、发送都以它为准。 */
@@ -174,10 +240,26 @@ const busy = ref(false)
 const error = ref('')
 /** 这次错误是不是发送失败（决定要不要给「存入发件箱」）。 */
 const canQueue = ref(false)
+/** 本地自动保存状态：footer 里单独展示，不改动 savedHint 的既有文案。 */
+const autoSaveStatus = ref<'idle' | 'saving' | 'saved' | 'error'>('idle')
+const autoSaveText = computed(() => {
+  switch (autoSaveStatus.value) {
+    case 'saving':
+      return '保存中…'
+    case 'saved':
+      return '已保存到本地'
+    case 'error':
+      return '保存失败'
+    default:
+      return ''
+  }
+})
 
 let draftTimer: ReturnType<typeof setTimeout> | undefined
 /** 已经在收尾：再来的关窗请求直接放行，避免重复落草稿。 */
 let closing = false
+/** 附件选择弹窗打开期间不响应发送快捷键。 */
+let pickingAttachments = false
 let unlistenClose: (() => void) | undefined
 
 function messageOf(value: unknown): string {
@@ -264,14 +346,19 @@ async function persistDraft(): Promise<void> {
   const accountId = current.email
   if (!hasContent()) {
     if (draftId.value) {
+      autoSaveStatus.value = 'saving'
       const id = draftId.value
       await mailDraftDiscard(current, id).catch(() => {})
       await mailDraftDelete(accountId, id).catch(() => {})
       draftId.value = ''
       void bindComposeDraft('')
+      autoSaveStatus.value = 'saved'
+    } else {
+      autoSaveStatus.value = 'idle'
     }
     return
   }
+  autoSaveStatus.value = 'saving'
   try {
     const nextId = await mailDraftSave(accountId, {
       id: draftId.value || undefined,
@@ -288,8 +375,10 @@ async function persistDraft(): Promise<void> {
     if (nextId !== draftId.value) void bindComposeDraft(nextId)
     draftId.value = nextId
     savedHint.value = '草稿已保存到本地'
+    autoSaveStatus.value = 'saved'
   } catch {
     savedHint.value = '草稿暂时无法保存'
+    autoSaveStatus.value = 'error'
   }
 }
 
@@ -315,6 +404,7 @@ async function saveDraftNow() {
 }
 
 async function pickAttachments() {
+  pickingAttachments = true
   try {
     const picked = await open({ multiple: true, title: '选择附件' })
     const paths = Array.isArray(picked) ? picked : picked ? [picked] : []
@@ -323,6 +413,8 @@ async function pickAttachments() {
     }
   } catch (e) {
     error.value = messageOf(e)
+  } finally {
+    pickingAttachments = false
   }
 }
 
@@ -538,6 +630,15 @@ async function submitSend() {
   }
 }
 
+/** ⌘/Ctrl + Enter 发送：输入法组合、发送中、链接输入行或弹窗打开时不触发。 */
+function onWindowKeydown(event: KeyboardEvent) {
+  if (!(event.metaKey || event.ctrlKey) || event.key !== 'Enter') return
+  if (event.isComposing || event.keyCode === 229) return
+  if (!ready.value || busy.value || closing || link.value.open || pickingAttachments) return
+  event.preventDefault()
+  void submitSend()
+}
+
 function requestClose() {
   if (busy.value) {
     error.value = '正在发送，请等发送完成再关闭窗口'
@@ -575,6 +676,7 @@ watch(
   ],
   () => {
     if (!ready.value) return
+    autoSaveStatus.value = 'saving'
     if (draftTimer) clearTimeout(draftTimer)
     draftTimer = setTimeout(() => {
       draftTimer = undefined
@@ -584,6 +686,7 @@ watch(
 )
 
 onMounted(async () => {
+  window.addEventListener('keydown', onWindowKeydown)
   // 先 preventDefault 再 await：Tauri 要求同步决定这次关窗要不要拦下来
   unlistenClose = await appWindow.onCloseRequested(async (event) => {
     if (closing) return
@@ -601,6 +704,7 @@ onMounted(async () => {
       error.value = '写信内容已失效，请回到邮件页重新打开'
       return
     }
+    composeTitle.value = seed.title?.trim() || '写信'
     account.value = seed.account
     signature.value = seed.signatureHtml
     draftId.value = seed.draftId
@@ -630,6 +734,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  window.removeEventListener('keydown', onWindowKeydown)
   unlistenClose?.()
   unlistenClose = undefined
   if (draftTimer) clearTimeout(draftTimer)
@@ -640,81 +745,276 @@ onUnmounted(() => {
 <style scoped>
 .compose-page {
   height: 100%;
-  display: flex;
-  flex-direction: column;
-  background: var(--bg);
-}
-
-.compose-empty {
-  padding: 24px 20px;
-  font-size: 13px;
-  color: var(--text-muted);
-}
-
-.compose-form {
-  flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  overflow: hidden;
+}
+
+.compose-empty {
+  margin: auto;
+  padding: 24px 20px;
+  font-size: 13px;
+  line-height: 1.6;
+  text-align: center;
+  color: var(--text-muted);
+}
+
+.compose-shell {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* ---------------- 顶栏 ---------------- */
+.compose-topbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.topbar-heading {
+  display: flex;
+  align-items: center;
   gap: 10px;
-  padding: 14px 20px 16px;
+  min-width: 0;
+}
+.topbar-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: 7px;
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+}
+.topbar-titles {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.topbar-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.topbar-account {
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.topbar-send { flex-shrink: 0; }
+
+/* ---------------- 可滚动表单区 ---------------- */
+.compose-body {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 20px;
   overflow-y: auto;
+  overflow-x: hidden;
 }
-.field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-muted); }
-.field input {
-  border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px;
-  font-size: 13px; color: var(--text); background: var(--surface);
+
+.fields-card {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
 }
-.field input:focus { border-color: var(--primary); outline: none; }
-.field.grow { flex: 1; min-height: 240px; }
-.field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.field-row {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--divider);
+}
+.field-row:last-child { border-bottom: none; }
+.field-label,
+.section-label {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+.field-label { padding-top: 7px; }
+.field-control { min-width: 0; }
+.fields-card :deep(.recipient-field:not(.drop-target)) {
+  border-color: transparent;
+  background: transparent;
+  padding: 4px 6px;
+}
+.fields-card :deep(.recipient-field:not(.drop-target):focus-within) {
+  border-color: var(--primary);
+  background: var(--bg-subtle);
+}
+.fields-card :deep(.recipient-field input) {
+  min-width: 100px;
+  color: var(--text);
+}
+.subject-input {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  padding: 6px 6px;
+  font-size: 14px;
+  line-height: 1.4;
+  color: var(--text);
+}
+.subject-input:focus {
+  border-color: var(--primary);
+  background: var(--bg-subtle);
+}
+
+/* ---------------- 正文区 ---------------- */
+.body-section {
+  flex: 1;
+  min-height: 300px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.field-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
 .mode-switch {
-  display: flex; gap: 2px; padding: 2px;
-  border: 1px solid var(--border); border-radius: 6px; background: var(--bg);
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
 }
 .mode-switch button {
-  padding: 2px 8px; font-size: 11px; border-radius: 4px;
-  background: transparent; color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  font-size: 11px;
+  line-height: 1.4;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  transition: background 0.15s, color 0.15s;
 }
-.mode-switch button:hover { color: var(--text); }
-.mode-switch button.active { background: var(--surface); color: var(--text); }
-
-.plain-editor {
-  flex: 1; min-height: 200px; resize: none; outline: none;
-  border: 1px solid var(--border); border-radius: 6px; padding: 9px 10px;
-  font-family: inherit; font-size: 13px; line-height: 1.6;
-  color: var(--text); background: var(--surface);
-  white-space: pre-wrap; tab-size: 4;
+.mode-switch button :deep(.app-icon) { width: 12px; height: 12px; }
+.mode-switch button:hover { background: var(--hover); color: var(--text); }
+.mode-switch button.active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-1);
 }
-.plain-editor:focus { border-color: var(--primary); }
 
 .editor-box {
-  flex: 1; min-height: 0; display: flex; flex-direction: column;
-  border: 1px solid var(--border); border-radius: 6px;
-  background: var(--surface); overflow: hidden;
+  flex: 1;
+  min-height: 240px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  overflow: hidden;
 }
 .editor-box:focus-within { border-color: var(--primary); }
 .editor-toolbar {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 2px;
-  padding: 4px 6px; border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--surface);
 }
 .editor-toolbar button {
-  padding: 3px 7px; font-size: 12px; border-radius: 4px;
-  background: transparent; color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 26px;
+  padding: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  transition: background 0.15s, color 0.15s;
 }
 .editor-toolbar button:hover { background: var(--hover); color: var(--text); }
+.editor-toolbar button :deep(.app-icon) { width: 15px; height: 15px; }
 .editor-toolbar .divider { width: 1px; height: 16px; margin: 0 4px; background: var(--border); }
-.link-row { display: flex; gap: 6px; padding: 6px; border-bottom: 1px solid var(--border); }
-.link-row input { flex: 1; padding: 4px 7px; font-size: 12px; background: var(--bg); color: var(--text); }
-/* 正文按收件端「白底黑字」渲染（签名/引用里常带写死的深色），深色主题下也保持白底。 */
+.link-row {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--divider);
+  background: var(--bg-subtle);
+}
+.link-row input {
+  flex: 1;
+  min-width: 140px;
+  width: auto;
+  padding: 5px 8px;
+  font-size: 12px;
+  background: var(--surface);
+  color: var(--text);
+}
 .editor {
-  flex: 1; min-height: 200px; padding: 9px 10px; overflow-y: auto; outline: none;
-  font-size: 13px; line-height: 1.6; color: var(--mail-ink); background: var(--mail-paper); word-break: break-word;
+  flex: 1;
+  min-height: 190px;
+  padding: 12px 14px;
+  overflow-y: auto;
+  outline: none;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--mail-ink);
+  background: var(--mail-paper);
+  word-break: break-word;
 }
 .editor::-webkit-scrollbar-thumb { background: var(--mail-scrollbar); }
 .editor:empty::before { content: '输入正文…'; color: var(--text-muted); }
 .editor :deep(blockquote) {
-  margin: 6px 0; padding-left: 10px; border-left: 3px solid var(--border); color: var(--text-muted);
+  margin: 6px 0;
+  padding-left: 10px;
+  border-left: 3px solid var(--border);
+  color: var(--text-muted);
 }
 .editor :deep(table) { border-collapse: collapse; max-width: 100%; }
 .editor :deep(td), .editor :deep(th) { border: 1px solid var(--border); padding: 3px 6px; }
@@ -722,31 +1022,184 @@ onUnmounted(() => {
 .editor :deep(img) { max-width: 100%; }
 .editor :deep(ul), .editor :deep(ol) { padding-left: 24px; }
 
-.hint { font-size: 11px; color: var(--text-muted); line-height: 1.5; }
-.compose-error {
-  margin: 0; padding: 6px 9px; border-radius: 6px; font-size: 12px; line-height: 1.5;
-  background: var(--danger-soft); color: var(--danger);
+.plain-editor {
+  flex: 1;
+  min-height: 220px;
+  width: 100%;
+  resize: none;
+  outline: none;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px 14px;
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--text);
+  background: var(--surface);
+  white-space: pre-wrap;
+  tab-size: 4;
 }
-.actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 2px; }
+.plain-editor:focus { border-color: var(--primary); }
 
-.attach-edit { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
-.attach-list { list-style: none; display: flex; flex-direction: column; gap: 4px; width: 100%; }
-.attach-list li { display: flex; align-items: center; gap: 8px; font-size: 12px; }
-.attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* ---------------- 附件区 ---------------- */
+.attach-section {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.attach-add { flex-shrink: 0; }
+.attach-list {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  padding: 0;
+}
+.attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 3px 4px 3px 10px;
+  border-radius: 999px;
+  background: var(--chip-bg);
+  color: var(--chip-text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.attach-name {
+  min-width: 0;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.draft-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: transparent;
+  color: inherit;
+  transition: background 0.15s, color 0.15s;
+}
+.draft-remove :deep(.app-icon) { width: 11px; height: 11px; }
+.draft-remove:hover { background: var(--danger-soft); color: var(--danger); }
+
+/* ---------------- 底部操作与状态 ---------------- */
+.compose-footer {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 20px 12px;
+  border-top: 1px solid var(--border);
+  background: var(--surface);
+}
+.status-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.autosave-pill {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.5;
+  background: var(--surface-2);
+  color: var(--text-muted);
+}
+.autosave-pill.saving { background: var(--info-soft); color: var(--info-text); }
+.autosave-pill.saved { background: var(--success-soft); color: var(--success); }
+.autosave-pill.error { background: var(--danger-soft); color: var(--danger); }
+.hint {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--text-muted);
+  word-break: break-word;
+}
+.compose-error {
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+  background: var(--danger-soft);
+  color: var(--danger);
+  word-break: break-word;
+}
+.actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 
 .ghost {
-  padding: 4px 10px; font-size: 12px; border: 1px solid var(--border);
-  border-radius: 6px; color: var(--text); background: var(--surface);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 12px;
+  font-size: 12px;
+  line-height: 1.4;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--surface);
+  transition: background 0.15s, border-color 0.15s;
 }
 .ghost:hover { background: var(--hover); }
-.ghost:disabled { opacity: 0.5; cursor: default; }
-.primary { padding: 6px 16px; font-size: 13px; border-radius: 6px; background: var(--primary); color: #fff; }
-.primary:hover { background: var(--primary-hover); }
-.primary:disabled { opacity: 0.6; cursor: default; }
-.draft-remove {
-  width: 16px; height: 16px; border-radius: 4px; flex-shrink: 0;
-  font-size: 10px; color: var(--text-muted);
-  background: transparent; padding: 0;
+.ghost:disabled { opacity: 0.5; cursor: not-allowed; }
+.ghost :deep(.app-icon) { width: 13px; height: 13px; }
+.primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 16px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  border-radius: 6px;
+  background: var(--primary);
+  color: #fff;
+  transition: background 0.15s;
 }
-.draft-remove:hover { background: var(--danger-soft); color: var(--danger); }
+.primary:hover { background: var(--primary-hover); }
+.primary:disabled { opacity: 0.6; cursor: not-allowed; }
+.primary :deep(.app-icon) { width: 14px; height: 14px; }
+
+@media (max-width: 620px) {
+  .compose-topbar { padding: 8px 12px; }
+  .topbar-account { display: none; }
+  .compose-body { padding: 12px; gap: 12px; }
+  .compose-footer { padding: 8px 12px 10px; }
+  .field-row { grid-template-columns: 44px minmax(0, 1fr); padding: 6px 8px; }
+  .attach-name { max-width: 160px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .compose-page *,
+  .compose-page *::before,
+  .compose-page *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
 </style>

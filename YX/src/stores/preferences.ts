@@ -10,6 +10,26 @@ import { SETTING_KEYS, settingsGetAll, settingsSet, type SettingView } from '../
 
 export type UpdateAction = 'badge' | 'prompt' | 'silent'
 
+/** 左侧导航栏可配置的图标（内置顺序即默认顺序）。 */
+export const NAV_ITEM_IDS = [
+  'search',
+  'ai',
+  'chat',
+  'mentions',
+  'mail',
+  'calendar',
+  'contacts',
+  'disk',
+  'apps',
+  'wemeet',
+  'zt',
+] as const
+export type NavItemId = typeof NAV_ITEM_IDS[number]
+export interface NavItemSetting {
+  id: NavItemId
+  visible: boolean
+}
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
@@ -71,6 +91,43 @@ export const usePreferencesStore = defineStore('preferences', () => {
   const appOpenInBrowser = computed(() => effective(SETTING_KEYS.appOpenInBrowser) === '1')
   const autoCheckUpdates = computed(() => effective(SETTING_KEYS.autoCheckUpdates) !== '0')
 
+  /** 归一化：忽略未知/重复 id，缺失的新图标按默认顺序追加并默认显示。 */
+  function normalizeNavItems(raw: string | null): NavItemSetting[] {
+    const seen = new Set<string>()
+    const result: NavItemSetting[] = []
+    if (raw) {
+      try {
+        const parsed: unknown = JSON.parse(raw)
+        if (Array.isArray(parsed)) {
+          for (const entry of parsed) {
+            if (!entry || typeof entry !== 'object') continue
+            const id = (entry as { id?: unknown }).id
+            if (typeof id !== 'string' || !(NAV_ITEM_IDS as readonly string[]).includes(id) || seen.has(id)) continue
+            seen.add(id)
+            result.push({ id: id as NavItemId, visible: (entry as { visible?: unknown }).visible !== false })
+          }
+        }
+      } catch {
+        /* 损坏的配置按默认处理 */
+      }
+    }
+    for (const id of NAV_ITEM_IDS) {
+      if (!seen.has(id)) result.push({ id, visible: true })
+    }
+    return result
+  }
+
+  const navItems = computed<NavItemSetting[]>(() => normalizeNavItems(effective(SETTING_KEYS.navItems)))
+  const navItemsCustomized = computed(() => Boolean(items.value[SETTING_KEYS.navItems]?.value))
+
+  function setNavItems(next: NavItemSetting[]): Promise<void> {
+    return update(SETTING_KEYS.navItems, JSON.stringify(next))
+  }
+
+  function resetNavItems(): Promise<void> {
+    return update(SETTING_KEYS.navItems, null)
+  }
+
   const updateAction = computed<UpdateAction>(() => {
     const action = effective(SETTING_KEYS.updateAction)
     return action === 'badge' || action === 'silent' ? action : 'prompt'
@@ -124,6 +181,10 @@ export const usePreferencesStore = defineStore('preferences', () => {
     downloadDirCustomized,
     appOpenInBrowser,
     autoCheckUpdates,
+    navItems,
+    navItemsCustomized,
+    setNavItems,
+    resetNavItems,
     updateAction,
     updateCheckIntervalHours,
     setUpdateAction,

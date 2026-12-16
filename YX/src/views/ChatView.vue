@@ -20,17 +20,6 @@
           @keydown.down="onSearchArrow($event, 1)"
           @keydown.up="onSearchArrow($event, -1)"
         />
-        <button
-          class="panel-search-global"
-          title="全局搜索（⌘K）"
-          aria-label="全局搜索"
-          @click="ui.openGlobalSearch()"
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-            <circle cx="11" cy="11" r="6.5" />
-            <path d="m16 16 4.2 4.2" />
-          </svg>
-        </button>
       </div>
 
       <div class="tabs">
@@ -552,7 +541,6 @@ import type { FavoriteMessageLocation } from '../services/im/favorites'
 import { useFavoritesStore } from '../stores/favorites'
 import { useMentionsStore, type MentionNotice } from '../stores/mentions'
 import { usePreferencesStore } from '../stores/preferences'
-import { useUiStore } from '../stores/ui'
 import MentionCenter from '../components/MentionCenter.vue'
 import ReceiptModal from '../components/ReceiptModal.vue'
 import GroupSettingsModal from '../components/GroupSettingsModal.vue'
@@ -569,7 +557,6 @@ const im = useImStore()
 const favorites = useFavoritesStore()
 const mentions = useMentionsStore()
 const prefs = usePreferencesStore()
-const ui = useUiStore()
 const route = useRoute()
 const router = useRouter()
 
@@ -1658,20 +1645,6 @@ function openPreview(payload: { url: string; name: string; image?: ImageMeta }) 
   border-radius: 6px;
   background: var(--surface);
 }
-.panel-search-global {
-  width: 26px;
-  height: 26px;
-  flex-shrink: 0;
-  padding: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-muted);
-}
-.panel-search-global:hover { background: var(--hover); color: var(--text); }
-.panel-search-global svg { width: 15px; height: 15px; }
 .log-panel .panel-header { justify-content: space-between; padding: 0 10px 0 16px; }
 .small { padding: 4px 10px; font-size: 12px; }
 
