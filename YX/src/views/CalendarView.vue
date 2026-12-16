@@ -2,33 +2,77 @@
   <div class="calendar-layout">
     <SideNav active="calendar" />
 
+    <aside class="calendar-sidebar">
+      <div class="sidebar-create">
+        <button class="primary create-button" :disabled="!account" @click="openCreate(anchorDate)">
+          <span>＋</span> 新建日程
+        </button>
+      </div>
+      <MiniCalendar
+        :month="miniMonth"
+        :anchor="anchorDate"
+        :mode="mode"
+        :events="events"
+        @pick="pickMiniDate"
+        @browse="browseMiniMonth"
+      />
+      <section class="collection-section">
+        <header class="sidebar-section-head">
+          <h4>我的日历</h4>
+          <button
+            class="side-icon"
+            title="刷新日历列表与日程"
+            aria-label="刷新日历列表与日程"
+            :disabled="syncing || !account"
+            @click="refresh(true)"
+          >
+            ↻
+          </button>
+        </header>
+        <div v-if="collections.length" class="collection-list">
+          <button
+            v-for="item in collections"
+            :key="item.href"
+            class="collection-item"
+            :class="{ active: collection === item.href }"
+            @click="selectCollection(item.href)"
+          >
+            <span class="collection-dot" :style="collectionColor(item.href)"></span>
+            <span class="collection-name">{{ item.display }}</span>
+            <span class="collection-count">{{ item.events }}</span>
+          </button>
+        </div>
+        <p v-else class="collection-empty">{{ account ? '暂无可用日历' : '绑定邮箱后显示日历' }}</p>
+      </section>
+      <div class="sidebar-spacer"></div>
+      <section class="sync-card" :class="{ failed: error && !syncing }">
+        <div>
+          <span class="sync-indicator" :class="{ active: syncing }"></span>
+          <strong>{{ syncStatusText }}</strong>
+        </div>
+        <button class="ghost" :disabled="syncing || !account" @click="refresh(true)">
+          {{ syncing ? '请稍候' : '立即同步' }}
+        </button>
+      </section>
+    </aside>
+
     <main class="calendar-main">
       <header class="cal-header" data-tauri-drag-region="deep">
         <div class="cal-title">
           <h3>{{ monthLabel }}</h3>
-          <span v-if="syncing" class="sync">同步中…</span>
-          <span v-else-if="lastSync" class="sync">已同步 {{ lastSync }}</span>
+          <span v-if="mode === 'week'" class="week-number">第 {{ weekNumber }} 周</span>
         </div>
-        <select
-          v-if="collections.length > 1"
-          v-model="collection"
-          class="cal-select"
-          title="选择日历"
-          @change="onCollectionChange"
-        >
-          <option v-for="item in collections" :key="item.href" :value="item.href">
-            {{ item.display }}（{{ item.events }}）
-          </option>
-        </select>
         <span class="spacer"></span>
-        <span class="mode-switch">
-          <button :class="{ on: mode === 'month' }" @click="setMode('month')">月</button>
+        <div class="period-nav">
+          <button class="ghost" :title="previousTitle" aria-label="上一段" @click="shiftMonth(-1)">‹</button>
+          <button class="ghost today-button" @click="goToday">今天</button>
+          <button class="ghost" :title="nextTitle" aria-label="下一段" @click="shiftMonth(1)">›</button>
+        </div>
+        <span class="mode-switch" aria-label="视图模式">
           <button :class="{ on: mode === 'week' }" @click="setMode('week')">周</button>
+          <button :class="{ on: mode === 'month' }" @click="setMode('month')">月</button>
+          <button :class="{ on: mode === 'agenda' }" @click="setMode('agenda')">日程</button>
         </span>
-        <button class="ghost" :title="mode === 'month' ? '上个月' : '上一周'" @click="shiftMonth(-1)">‹</button>
-        <button class="ghost" @click="goToday">今天</button>
-        <button class="ghost" :title="mode === 'month' ? '下个月' : '下一周'" @click="shiftMonth(1)">›</button>
-        <button class="ghost" :disabled="syncing || !account" @click="refresh(true)">刷新</button>
       </header>
 
       <p v-if="error" class="banner error">{{ error }}</p>
@@ -37,144 +81,205 @@
         请先在「邮件 → 设置」里绑定邮箱账号；日历复用同一账号与本地邮箱凭据。
       </p>
 
-      <div class="week-head">
-        <span v-for="label in weekLabels" :key="label">{{ label }}</span>
-      </div>
-      <div
-        ref="gridRef"
-        class="month-grid"
-        :class="{ week: mode === 'week' }"
-        :style="mode === 'month' ? { gridTemplateRows: `repeat(${monthRows}, minmax(0, 1fr))` } : undefined"
-      >
+      <WeekGrid v-if="mode === 'week'" :days="weekCells" @select="select" @create="openCreateAt" />
+
+      <template v-else-if="mode === 'month'">
+        <div class="week-head">
+          <span v-for="label in weekLabels" :key="label">周{{ label }}</span>
+        </div>
         <div
-          v-for="cell in cells"
-          :key="cell.key"
-          class="day"
-          :class="{ dim: !cell.inMonth, today: cell.isToday, weekend: cell.weekend }"
-          @contextmenu.prevent="openDayMenu($event, cell.date)"
+          ref="gridRef"
+          class="month-grid"
+          :style="{ gridTemplateRows: `repeat(${monthRows}, minmax(0, 1fr))` }"
         >
-          <div class="day-head">
-            <span class="day-num" :title="`${cell.label}（右键新建日程）`">{{ cell.day }}</span>
+          <div
+            v-for="cell in cells"
+            :key="cell.key"
+            class="day"
+            :class="{ dim: !cell.inMonth, today: cell.isToday, weekend: cell.weekend }"
+            @contextmenu.prevent="openDayMenu($event, cell.date)"
+            @dblclick="createFromDoubleClick($event, cell.date)"
+          >
+            <div class="day-head">
+              <span class="day-num" :title="`${cell.label}（双击或右键新建日程）`">{{ cell.day }}</span>
+              <button
+                v-if="extraCount(cell)"
+                class="more"
+                :title="`还有 ${extraCount(cell)} 项：${cell.events.slice(shownEvents(cell).length).map((item) => item.summary).join('、')}`"
+                @click.stop="openDayList($event, cell)"
+                @contextmenu.prevent.stop
+              >
+                +{{ extraCount(cell) }}
+              </button>
+              <button
+                v-else
+                class="day-add"
+                title="新建日程"
+                aria-label="新建日程"
+                @click.stop="openCreate(cell.date)"
+                @contextmenu.prevent.stop
+              >
+                ＋
+              </button>
+            </div>
             <button
-              v-if="extraCount(cell)"
-              class="more"
-              :title="`还有 ${extraCount(cell)} 项：${cell.events.slice(shownEvents(cell).length).map((item) => item.summary).join('、')}`"
-              @click.stop="openDayList($event, cell)"
+              v-for="event in shownEvents(cell)"
+              :key="`${event.href}-${event.startAt}`"
+              class="event-chip calendar-event"
+              :class="{ allday: event.allDay, declined: event.status === 'CANCELLED' }"
+              :style="eventColorStyle(event)"
+              :title="`${event.summary}${event.location ? ' @ ' + event.location : ''}`"
+              @click.stop="select(event)"
+              @dblclick.stop
               @contextmenu.prevent.stop
             >
-              +{{ extraCount(cell) }}
+              <span class="chip-time">{{ event.allDay ? '全天' : shortTime(event.startAt) }}</span>
+              {{ event.summary }}
             </button>
           </div>
-          <button
-            v-for="event in shownEvents(cell)"
-            :key="`${event.href}-${event.startAt}`"
-            class="event-chip"
-            :class="{ allday: event.allDay, declined: event.status === 'CANCELLED' }"
-            :title="`${event.summary}${event.location ? ' @ ' + event.location : ''}`"
-            @click.stop="select(event)"
-            @contextmenu.prevent.stop
-          >
-            <span class="chip-time">{{ event.allDay ? '全天' : shortTime(event.startAt) }}</span>
-            {{ event.summary }}
-          </button>
         </div>
-      </div>
+        <p v-if="account && !syncing && !monthHasEvents" class="hint">
+          本月没有日程。双击日期、点击日期上的「＋」或右键可新建；「刷新」会拉取最新数据。
+        </p>
+      </template>
 
-      <p v-if="account && !syncing && !events.length" class="hint">
-        本月没有日程。在某天单元格上右键可新建；「刷新」会从网页版拉取最新数据。
-      </p>
+      <section v-else class="agenda-view" aria-label="日程列表">
+        <div v-if="agendaGroups.length" class="agenda-groups">
+          <section v-for="group in agendaGroups" :key="group.key" class="agenda-group">
+            <h4>{{ agendaGroupLabel(group.date) }}</h4>
+            <div class="agenda-list">
+              <button
+                v-for="event in group.events"
+                :key="`${event.href}-${event.startAt}`"
+                class="agenda-item"
+                :class="{ cancelled: event.status === 'CANCELLED' }"
+                :style="eventColorStyle(event)"
+                @click="select(event)"
+              >
+                <span class="agenda-time">{{ agendaRange(event) }}</span>
+                <span class="agenda-color"></span>
+                <span class="agenda-content">
+                  <strong>{{ event.summary }}</strong>
+                  <span v-if="event.location" class="agenda-location">{{ event.location }}</span>
+                </span>
+                <span v-if="event.attendees.length" class="agenda-attendees">{{ event.attendees.length }} 人</span>
+                <span v-if="event.status === 'CANCELLED'" class="agenda-cancelled">已取消</span>
+              </button>
+            </div>
+          </section>
+        </div>
+        <div v-else class="agenda-empty">
+          <strong>本月暂无日程</strong>
+          <p>点击「新建日程」，或切换到月视图选择日期。</p>
+          <button class="primary" :disabled="!account" @click="openCreate(anchorDate)">＋ 新建日程</button>
+        </div>
+      </section>
     </main>
 
-    <aside v-if="selected" class="detail">
-      <header class="detail-head">
-        <h4>{{ selected.summary }}</h4>
-        <button class="icon-btn" title="关闭" @click="selected = null" aria-label="关闭"><AppIcon name="close" /></button>
-      </header>
-      <div class="detail-body">
-        <p class="when">{{ fullRange(selected) }}</p>
-        <p v-if="selected.location" class="line">📍 {{ selected.location }}</p>
-        <p v-if="selected.organizer" class="line">组织者：{{ selected.organizer }}</p>
-        <p v-if="selected.rrule" class="line warn">循环日程 · 编辑会应用到整个系列</p>
-        <p v-if="selected.status === 'CANCELLED'" class="line warn">该日程已被组织者取消</p>
-        <p v-if="selected.description" class="desc">{{ selected.description }}</p>
-        <div v-if="selected.attendees.length" class="attendees">
-          <div v-for="person in selected.attendees" :key="person.email" class="attendee">
-            <span class="who">{{ person.name || person.email }}</span>
-            <span class="state">{{ partstatLabel(person.partstat) }}</span>
-          </div>
+    <div v-if="selected" class="detail-mask" @click.self="closeDetail">
+      <aside class="detail" :style="eventColorStyle(selected)">
+        <div class="detail-color"></div>
+        <header class="detail-head">
+          <h4>{{ selected.summary }}</h4>
+          <button class="icon-btn" title="关闭" aria-label="关闭" @click="closeDetail"><AppIcon name="close" /></button>
+        </header>
+        <div class="detail-body">
+          <p class="when">{{ fullRange(selected) }}</p>
+          <p v-if="selected.location" class="line"><span class="line-label">地点</span>{{ selected.location }}</p>
+          <p v-if="selected.organizer" class="line"><span class="line-label">组织者</span>{{ selected.organizer }}</p>
+          <p v-if="selected.rrule" class="line warn">循环日程 · 编辑会应用到整个系列</p>
+          <p v-if="selected.status === 'CANCELLED'" class="line warn">该日程已被组织者取消</p>
+          <section v-if="selected.description" class="detail-section">
+            <h5>说明</h5>
+            <p class="desc">{{ selected.description }}</p>
+          </section>
+          <section v-if="selected.attendees.length" class="detail-section attendees">
+            <h5>参会人（{{ selected.attendees.length }}）</h5>
+            <div v-for="person in selected.attendees" :key="person.email" class="attendee">
+              <span class="who">{{ person.name || person.email }}</span>
+              <span class="state">{{ partstatLabel(person.partstat) }}</span>
+            </div>
+          </section>
+          <p v-if="!isOrganizer" class="forward-hint">
+            这是别人发来的日程。接受或拒绝会用邮件回复组织者（下方按钮）；需要把会议转给别人时用「转发」。
+          </p>
         </div>
-
-        <p v-if="!isOrganizer" class="forward-hint">
-          这是别人发来的日程。接受或拒绝会用邮件回复组织者（下方按钮）；需要把会议转给别人时用「转发」。
-        </p>
-      </div>
-      <footer class="detail-foot">
-        <p v-if="canCancel" class="foot-hint">撤销会通知 {{ cancelTargets }} 位参会人</p>
-        <p
-          v-else-if="isOrganizer && selected.status !== 'CANCELLED' && selected.attendees.length"
-          class="foot-hint"
-        >
-          删除不会通知参会人，取消会议请用「撤销会议」
-        </p>
-        <button class="ghost" @click="openForward">转发</button>
-        <button
-          v-if="isOrganizer && selected.status !== 'CANCELLED'"
-          class="ghost"
-          @click="openEdit(selected)"
-        >
-          编辑
-        </button>
-        <template v-if="canRespond">
-          <button class="ghost" :disabled="Boolean(responding)" @click="respond('ACCEPTED')">
-            {{ responding === 'ACCEPTED' ? '回复中…' : '接受' }}
-          </button>
-          <button class="danger outline" :disabled="Boolean(responding)" @click="respond('DECLINED')">
-            {{ responding === 'DECLINED' ? '回复中…' : '拒绝' }}
-          </button>
-        </template>
-        <button v-if="canCancel" class="danger outline" :disabled="cancelling" @click="cancelSelected">
-          {{ cancelling ? '撤销中…' : cancelArmed ? '确认撤销会议' : '撤销会议' }}
-        </button>
-        <button class="danger" @click="removeSelected">
-          {{ deleteArmed ? '确认删除' : '删除' }}
-        </button>
-      </footer>
-    </aside>
+        <footer class="detail-foot">
+          <p v-if="canCancel" class="foot-hint">撤销会通知 {{ cancelTargets }} 位参会人</p>
+          <p
+            v-else-if="isOrganizer && selected.status !== 'CANCELLED' && selected.attendees.length"
+            class="foot-hint"
+          >
+            删除不会通知参会人，取消会议请用「撤销会议」
+          </p>
+          <div class="detail-actions">
+            <button class="ghost" @click="openForward">转发</button>
+            <button
+              v-if="isOrganizer && selected.status !== 'CANCELLED'"
+              class="ghost"
+              @click="openEdit(selected)"
+            >
+              编辑
+            </button>
+            <template v-if="canRespond">
+              <button class="ghost" :disabled="Boolean(responding)" @click="respond('ACCEPTED')">
+                {{ responding === 'ACCEPTED' ? '回复中…' : '接受' }}
+              </button>
+              <button class="danger outline" :disabled="Boolean(responding)" @click="respond('DECLINED')">
+                {{ responding === 'DECLINED' ? '回复中…' : '拒绝' }}
+              </button>
+            </template>
+            <button v-if="canCancel" class="danger outline" :disabled="cancelling" @click="cancelSelected">
+              {{ cancelling ? '撤销中…' : cancelArmed ? '确认撤销会议' : '撤销会议' }}
+            </button>
+            <button class="danger" @click="removeSelected">
+              {{ deleteArmed ? '确认删除' : '删除' }}
+            </button>
+          </div>
+        </footer>
+      </aside>
+    </div>
 
     <div v-if="form.open" class="mask" @click.self="closeForm">
-      <form class="dialog" @submit.prevent="save">
-        <h3>{{ form.editingHref ? '编辑日程' : '新建日程' }}</h3>
+      <form class="dialog event-dialog" @submit.prevent="save">
+        <header class="dialog-head">
+          <h3>{{ form.editingHref ? '编辑日程' : '新建日程' }}</h3>
+          <button type="button" class="icon-btn" title="关闭" aria-label="关闭" :disabled="form.saving" @click="closeForm">
+            <AppIcon name="close" />
+          </button>
+        </header>
         <label>主题</label>
-        <input v-model="form.summary" autofocus placeholder="会议主题" />
-        <label class="check">
+        <input v-model="form.summary" autofocus required placeholder="会议主题" />
+        <label class="check all-day-check">
           <input v-model="form.allDay" type="checkbox" />
           全天
         </label>
-        <div class="grid-2">
-          <div>
-            <label>日期</label>
-            <input v-model="form.date" type="date" />
-          </div>
-          <div v-if="!form.allDay" class="times">
-            <div>
-              <label>开始</label>
-              <input v-model="form.startTime" type="time" />
+        <div class="date-time-grid">
+          <fieldset>
+            <legend>开始</legend>
+            <div :class="{ 'single-field': form.allDay }">
+              <input v-model="form.date" type="date" required aria-label="开始日期" />
+              <input v-if="!form.allDay" v-model="form.startTime" type="time" required aria-label="开始时间" />
             </div>
-            <div>
-              <label>结束</label>
-              <input v-model="form.endTime" type="time" />
+          </fieldset>
+          <fieldset>
+            <legend>结束</legend>
+            <div :class="{ 'single-field': form.allDay }">
+              <input v-model="form.endDate" type="date" required aria-label="结束日期" />
+              <input v-if="!form.allDay" v-model="form.endTime" type="time" required aria-label="结束时间" />
             </div>
-          </div>
+          </fieldset>
         </div>
+        <p v-if="form.allDay" class="field-hint">全天日程的结束日期包含当天。</p>
         <label>地点</label>
         <input v-model="form.location" placeholder="会议室 / 线上" />
-        <label>说明</label>
-        <textarea v-model="form.description" rows="3"></textarea>
         <label>参会人</label>
         <RecipientField v-model="form.attendees" placeholder="输入姓名或邮箱联想" :limit="6" />
+        <label>说明</label>
+        <textarea v-model="form.description" rows="3" placeholder="补充日程说明"></textarea>
         <p v-if="form.error" class="banner error">{{ form.error }}</p>
         <div class="dialog-actions">
-          <button type="button" class="ghost" @click="closeForm">取消</button>
+          <button type="button" class="ghost" :disabled="form.saving" @click="closeForm">取消</button>
           <button type="submit" class="primary" :disabled="form.saving">
             {{ form.saving ? (formHasAttendees ? '发送中…' : '保存中…') : formHasAttendees ? '发送邀请' : '保存' }}
           </button>
@@ -183,8 +288,13 @@
     </div>
 
     <div v-if="forward.open" class="mask" @click.self="closeForward">
-      <form class="dialog" @submit.prevent="submitForward">
-        <h3>转发日程</h3>
+      <form class="dialog forward-dialog" @submit.prevent="submitForward">
+        <header class="dialog-head">
+          <h3>转发日程</h3>
+          <button type="button" class="icon-btn" title="关闭" aria-label="关闭" :disabled="forward.sending" @click="closeForward">
+            <AppIcon name="close" />
+          </button>
+        </header>
         <p class="forward-subject">{{ selected?.summary || '日程' }}</p>
         <label>收件人</label>
         <RecipientField v-model="forward.to" placeholder="输入姓名或邮箱联想" :limit="6" />
@@ -192,7 +302,7 @@
         <input v-model="forward.message" placeholder="可选" />
         <p v-if="forward.error" class="banner error">{{ forward.error }}</p>
         <div class="dialog-actions">
-          <button type="button" class="ghost" @click="closeForward">取消</button>
+          <button type="button" class="ghost" :disabled="forward.sending" @click="closeForward">取消</button>
           <button type="submit" class="primary" :disabled="forward.sending">
             {{ forward.sending ? '发送中…' : '转发' }}
           </button>
@@ -215,6 +325,7 @@
           :key="`${event.href}-${event.startAt}`"
           class="day-popover-item"
           :class="{ declined: event.status === 'CANCELLED' }"
+          :style="eventColorStyle(event)"
           :title="`${event.summary}${event.location ? ' @ ' + event.location : ''}`"
           @click="pickDayEvent(event)"
         >
@@ -235,7 +346,10 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import SideNav from '../components/SideNav.vue'
+import AppIcon from '../components/AppIcon.vue'
 import RecipientField from '../components/RecipientField.vue'
+import MiniCalendar from '../components/calendar/MiniCalendar.vue'
+import WeekGrid from '../components/calendar/WeekGrid.vue'
 import { loadAccount, type MailAccount } from '../services/mail'
 import {
   calendarCancel,
@@ -252,6 +366,25 @@ import {
   type CalendarDraft,
   type CalendarEvent,
 } from '../services/calendar'
+import {
+  DAY_MS,
+  addDays,
+  buildMonthDays,
+  buildWeekDays,
+  eventColorStyle,
+  eventsForDay,
+  formatDay,
+  isoWeekNumber,
+  localMs,
+  pad,
+  readViewMode,
+  sameDay,
+  saveViewMode,
+  timeValue,
+  visibleLoadRange,
+  type CalendarDay,
+  type CalendarViewMode,
+} from '../services/calendarView'
 
 const weekLabels = ['一', '二', '三', '四', '五', '六', '日']
 const route = useRoute()
@@ -261,23 +394,16 @@ const collections = ref<CalendarCollection[]>([])
 const collection = ref('')
 const events = ref<CalendarEvent[]>([])
 const selected = ref<CalendarEvent | null>(null)
-const viewYear = ref(new Date().getFullYear())
-const viewMonth = ref(new Date().getMonth())
-const mode = ref<'month' | 'week'>('month')
-const weekAnchor = ref(new Date())
+const anchorDate = ref(new Date())
+const miniMonth = ref(new Date(new Date().getFullYear(), new Date().getMonth(), 1))
+const mode = ref<CalendarViewMode>(readViewMode())
 const error = ref('')
 const notice = ref('')
 const syncing = ref(false)
 const lastSync = ref('')
 /** 正在接受的会议回复（'ACCEPTED' / 'DECLINED'），空串表示空闲。 */
 const responding = ref('')
-const forward = reactive({
-  open: false,
-  to: '',
-  message: '',
-  sending: false,
-  error: '',
-})
+const forward = reactive({ open: false, to: '', message: '', sending: false, error: '' })
 const deleteArmed = ref(false)
 let deleteTimer: ReturnType<typeof setTimeout> | null = null
 const cancelArmed = ref(false)
@@ -289,6 +415,7 @@ const form = reactive({
   editingHref: '',
   summary: '',
   date: '',
+  endDate: '',
   startTime: '09:00',
   endTime: '10:00',
   allDay: false,
@@ -302,19 +429,55 @@ const form = reactive({
 
 /** 日期单元格右键菜单：带上该单元格的日期，菜单位置按鼠标 client 坐标。 */
 const menu = reactive({ open: false, x: 0, y: 0, date: new Date() })
-
 /** 「+N」打开的当日日程浮层：一次看全当天所有日程，点条目直接选中。 */
-const dayList = reactive({
-  open: false,
-  x: 0,
-  y: 0,
-  date: new Date(),
-  events: [] as CalendarEvent[],
-})
+const dayList = reactive({ open: false, x: 0, y: 0, date: new Date(), events: [] as CalendarEvent[] })
 const dayListLabel = computed(() => dayLabel(dayList.date))
-
 /** 填了参会人，主按钮就是「发送邀请」（保存 + iMIP）；否则只是「保存」。 */
 const formHasAttendees = computed(() => splitAddresses(form.attendees).length > 0)
+
+const weekCells = computed(() => buildWeekDays(anchorDate.value, events.value))
+const monthCells = computed(() => buildMonthDays(anchorDate.value, events.value))
+/** 当月实际需要的周数（4–6）：5 周就能放下时不必留第 6 行。 */
+const monthRows = computed(() => {
+  const list = monthCells.value
+  const lastInMonth = [...list].reverse().find((cell) => cell.inMonth)
+  if (!lastInMonth) return 6
+  return Math.floor(list.indexOf(lastInMonth) / 7) + 1
+})
+const cells = computed(() => monthCells.value.slice(0, monthRows.value * 7))
+const monthHasEvents = computed(() => monthCells.value.some((cell) => cell.inMonth && cell.events.length))
+
+const monthLabel = computed(() => {
+  if (mode.value === 'week') {
+    const first = weekCells.value[0].date
+    const last = weekCells.value[6].date
+    const left = `${first.getFullYear()} 年 ${first.getMonth() + 1} 月 ${first.getDate()} 日`
+    const right = first.getFullYear() === last.getFullYear()
+      ? `${last.getMonth() + 1} 月 ${last.getDate()} 日`
+      : `${last.getFullYear()} 年 ${last.getMonth() + 1} 月 ${last.getDate()} 日`
+    return `${left} – ${right}`
+  }
+  const base = `${anchorDate.value.getFullYear()} 年 ${anchorDate.value.getMonth() + 1} 月`
+  return mode.value === 'agenda' ? `${base} · 日程` : base
+})
+const weekNumber = computed(() => isoWeekNumber(weekCells.value[0].date))
+const previousTitle = computed(() => mode.value === 'week' ? '上一周' : '上个月')
+const nextTitle = computed(() => mode.value === 'week' ? '下一周' : '下个月')
+const syncStatusText = computed(() => {
+  if (syncing.value) return '同步中…'
+  if (error.value) return '离线或同步失败'
+  return lastSync.value ? `已同步 ${lastSync.value}` : '尚未同步'
+})
+
+const agendaGroups = computed(() => {
+  const year = anchorDate.value.getFullYear()
+  const month = anchorDate.value.getMonth()
+  const count = new Date(year, month + 1, 0).getDate()
+  return Array.from({ length: count }, (_, index) => {
+    const date = new Date(year, month, index + 1)
+    return { key: formatDay(date), date, events: eventsForDay(events.value, date) }
+  }).filter((group) => group.events.length)
+})
 
 /** 组织者才是自己能发邀请的人；别人发来的日程不显示「发送邀请」。 */
 const isOrganizer = computed(() => {
@@ -327,6 +490,49 @@ const isOrganizer = computed(() => {
   return organizer === email
 })
 
+/** 能撤销的只有：自己是组织者、还没取消过、且确实有别的参会人。 */
+const cancelTargets = computed(() => {
+  const event = selected.value
+  if (!event) return 0
+  const me = (account.value?.email || event.organizer || '').toLowerCase()
+  return new Set(
+    event.attendees
+      .map((person) => person.email.trim().toLowerCase())
+      .filter((email) => email && email !== me),
+  ).size
+})
+const canCancel = computed(() => {
+  const event = selected.value
+  if (!event) return false
+  return isOrganizer.value && event.status !== 'CANCELLED' && cancelTargets.value > 0
+})
+const canRespond = computed(() => {
+  const event = selected.value
+  if (!event || isOrganizer.value) return false
+  return event.status !== 'CANCELLED'
+})
+
+/** 月视图单元格实际能放下几条日程：按高度动态算，避免过早折叠成「+N」。 */
+const monthChipCapacity = ref(3)
+const gridRef = ref<HTMLElement | null>(null)
+let gridObserver: ResizeObserver | null = null
+
+function measureChipCapacity(): void {
+  if (mode.value !== 'month') return
+  const day = gridRef.value?.querySelector('.day') as HTMLElement | null
+  if (!day) return
+  const usable = day.clientHeight - 8 - 24 - 2
+  monthChipCapacity.value = Math.max(2, Math.floor((usable + 2) / 20))
+}
+
+function shownEvents(cell: { events: CalendarEvent[] }): CalendarEvent[] {
+  return cell.events.slice(0, monthChipCapacity.value)
+}
+
+function extraCount(cell: { events: CalendarEvent[] }): number {
+  return Math.max(0, cell.events.length - shownEvents(cell).length)
+}
+
 function organizerEmail(event: CalendarEvent): string {
   if (event.organizer.includes('@')) return event.organizer.trim().toLowerCase()
   const match = event.rawIcs.match(/^ORGANIZER[^:\r\n]*:\s*mailto:([^\r\n]+)/im)
@@ -338,146 +544,12 @@ function dayLabel(date: Date): string {
   return `${date.getFullYear()} 年 ${date.getMonth() + 1} 月 ${date.getDate()} 日`
 }
 
-const weekCells = computed(() => {
-  const anchor = weekAnchor.value
-  const base = new Date(anchor.getFullYear(), anchor.getMonth(), anchor.getDate())
-  const monday = new Date(
-    base.getFullYear(),
-    base.getMonth(),
-    base.getDate() - ((base.getDay() + 6) % 7),
-  )
-  const list = []
-  const today = new Date()
-  for (let index = 0; index < 7; index += 1) {
-    const date = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate() + index)
-    const dayStart = date.getTime()
-    const dayEnd = dayStart + 86_400_000
-    list.push({
-      key: `w-${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`,
-      date,
-      day: date.getDate(),
-      label: formatDay(date),
-      inMonth: true,
-      isToday:
-        date.getFullYear() === today.getFullYear() &&
-        date.getMonth() === today.getMonth() &&
-        date.getDate() === today.getDate(),
-      weekend: date.getDay() === 0 || date.getDay() === 6,
-      events: events.value.filter((event) => {
-        const end = event.endAt ?? event.startAt + 1
-        return event.startAt < dayEnd && end > dayStart
-      }),
-    })
-  }
-  return list
-})
-
-const monthLabel = computed(() => {
-  if (mode.value === 'week') {
-    const list = weekCells.value
-    return `${dayLabel(list[0].date)} - ${dayLabel(list[6].date)}`
-  }
-  return `${viewYear.value} 年 ${viewMonth.value + 1} 月`
-})
-
-const monthCells = computed(() => {
-  const first = new Date(viewYear.value, viewMonth.value, 1)
-  const offset = (first.getDay() + 6) % 7
-  const start = new Date(viewYear.value, viewMonth.value, 1 - offset)
-  const list = []
-  for (let index = 0; index < 42; index += 1) {
-    const date = new Date(start.getFullYear(), start.getMonth(), start.getDate() + index)
-    const dayStart = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime()
-    const dayEnd = dayStart + 86_400_000
-    const dayEvents = events.value.filter((event) => {
-      const end = event.endAt ?? event.startAt + 1
-      return event.startAt < dayEnd && end > dayStart
-    })
-    const today = new Date()
-    list.push({
-      key: `${date.getFullYear()}-${date.getMonth() + 1}-${date.getDate()}`,
-      date,
-      day: date.getDate(),
-      label: formatDay(date),
-      inMonth: date.getMonth() === viewMonth.value,
-      isToday:
-        date.getFullYear() === today.getFullYear() &&
-        date.getMonth() === today.getMonth() &&
-        date.getDate() === today.getDate(),
-      weekend: date.getDay() === 0 || date.getDay() === 6,
-      events: dayEvents,
-    })
-  }
-  return list
-})
-
-/** 当月实际需要的周数（4–6）：5 周就能放下时不必留第 6 行，单元格更高、能多放日程。 */
-const monthRows = computed(() => {
-  const list = monthCells.value
-  const lastInMonth = [...list].reverse().find((cell) => cell.inMonth)
-  if (!lastInMonth) return 6
-  return Math.floor(list.indexOf(lastInMonth) / 7) + 1
-})
-
-const cells = computed(() =>
-  mode.value === 'week'
-    ? weekCells.value
-    : monthCells.value.slice(0, monthRows.value * 7),
-)
-
-/** 月视图单元格实际能放下几条日程：按高度动态算，避免 4 条就被折叠成「+1」。 */
-const monthChipCapacity = ref(3)
-const gridRef = ref<HTMLElement | null>(null)
-let gridObserver: ResizeObserver | null = null
-
-function measureChipCapacity(): void {
-  if (mode.value !== 'month') return
-  const day = gridRef.value?.querySelector('.day') as HTMLElement | null
-  if (!day) return
-  // 单元格：上下 padding 5px + 日号行 20px + 行间距 1px；每条日程 17px + 间距 1px。
-  const usable = day.clientHeight - 5 - 20 - 1
-  monthChipCapacity.value = Math.max(2, Math.floor((usable + 1) / 18))
-}
-
-function shownEvents(cell: { events: CalendarEvent[] }): CalendarEvent[] {
-  if (mode.value === 'week') return cell.events.slice(0, 8)
-  return cell.events.slice(0, monthChipCapacity.value)
-}
-
-function extraCount(cell: { events: CalendarEvent[] }): number {
-  return Math.max(0, cell.events.length - shownEvents(cell).length)
-}
-
-// 换月/切视图会改变周数（单元格高度），DOM 更新后重新量一次容量。
-watch(monthRows, () => {
-  void nextTick(measureChipCapacity)
-})
-
 function messageOf(value: unknown): string {
   return value instanceof Error ? value.message : String(value)
 }
 
-function pad(value: number): string {
-  return value < 10 ? `0${value}` : String(value)
-}
-
-function formatDay(date: Date): string {
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-}
-
 function dateValue(ms: number): string {
   return formatDay(new Date(ms))
-}
-
-function timeValue(ms: number): string {
-  const date = new Date(ms)
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}`
-}
-
-function localMs(date: string, time: string): number {
-  const [year, month, day] = date.split('-').map(Number)
-  const [hour, minute] = time.split(':').map(Number)
-  return new Date(year, (month || 1) - 1, day || 1, hour || 0, minute || 0, 0, 0).getTime()
 }
 
 function shortTime(ms: number): string {
@@ -486,12 +558,32 @@ function shortTime(ms: number): string {
 
 function fullRange(event: CalendarEvent): string {
   const start = new Date(event.startAt)
-  const head = `${start.getFullYear()}-${pad(start.getMonth() + 1)}-${pad(start.getDate())} 周${
-    weekLabels[(start.getDay() + 6) % 7]
-  }`
-  if (event.allDay) return `${head} 全天`
-  const end = event.endAt ? timeValue(event.endAt) : ''
-  return `${head} ${timeValue(event.startAt)}${end ? ` - ${end}` : ''}`
+  const head = `${formatDay(start)} 周${weekLabels[(start.getDay() + 6) % 7]}`
+  if (event.allDay) {
+    if (!event.endAt) return `${head} 全天`
+    const inclusiveEnd = new Date(event.endAt - DAY_MS)
+    return sameDay(start, inclusiveEnd)
+      ? `${head} 全天`
+      : `${head} – ${formatDay(inclusiveEnd)} 全天`
+  }
+  if (!event.endAt) return `${head} ${timeValue(event.startAt)}`
+  const end = new Date(event.endAt)
+  return sameDay(start, end)
+    ? `${head} ${timeValue(event.startAt)} - ${timeValue(event.endAt)}`
+    : `${head} ${timeValue(event.startAt)} - ${formatDay(end)} ${timeValue(event.endAt)}`
+}
+
+function agendaRange(event: CalendarEvent): string {
+  return event.allDay
+    ? '全天'
+    : `${timeValue(event.startAt)}–${event.endAt ? timeValue(event.endAt) : timeValue(event.startAt + 3_600_000)}`
+}
+
+function agendaGroupLabel(date: Date): string {
+  const today = new Date()
+  if (sameDay(date, today)) return '今天'
+  if (sameDay(date, addDays(today, 1))) return '明天'
+  return `${date.getMonth() + 1} 月 ${date.getDate()} 日 周${weekLabels[(date.getDay() + 6) % 7]}`
 }
 
 function partstatLabel(value: string): string {
@@ -509,7 +601,7 @@ function collectionKey(): string {
   return `yx.calendar.collection.${account.value?.email || 'default'}`
 }
 
-/** 日历列表缓存：首屏先用上次的列表画下拉框，联网的发现/校验放后台。 */
+/** 日历列表缓存：首屏先用上次的列表画侧栏，联网的发现/校验放后台。 */
 function collectionCacheKey(): string {
   return `yx.calendar.collections.${(account.value?.email || 'default').toLowerCase()}`
 }
@@ -533,25 +625,24 @@ function saveCollectionCache(list: CalendarCollection[]): void {
   }
 }
 
+function collectionColor(href: string): Record<string, string> {
+  return eventColorStyle({ href, uid: '' } as CalendarEvent)
+}
+
 async function load(): Promise<void> {
   if (!account.value) return
-  const start = cells.value.length
-    ? Math.min(...cells.value.map((cell) => cell.date.getTime()))
-    : new Date(viewYear.value, viewMonth.value, 1).getTime()
-  const end = start + 42 * 86_400_000
+  const range = visibleLoadRange(anchorDate.value, mode.value, miniMonth.value)
   try {
     events.value = await calendarEvents(
       account.value.email,
-      start,
-      end,
+      range.start,
+      range.end,
       collection.value || undefined,
     )
     if (selected.value) {
       const current = selected.value
       selected.value =
-        events.value.find(
-          (item) => item.href === current.href && item.startAt === current.startAt,
-        ) ||
+        events.value.find((item) => item.href === current.href && item.startAt === current.startAt) ||
         events.value.find((item) => item.href === current.href) ||
         null
     }
@@ -582,11 +673,7 @@ async function loadLocalCalendar(preferredCollection?: string): Promise<void> {
   if (!account.value) return
   const saved = preferredCollection || localStorage.getItem(collectionKey()) || ''
   const cached = loadCollectionCache()
-  const cachedCollection =
-    cached.find((item) => item.href === saved)?.href || cached[0]?.href || ''
-
-  // `calendar_verify`（发现 + 每个日历统计）和 `calendar_sync`（ctag 校验 +
-  // 增量拉取）都要联网，慢的时候要等一两秒；先把本地已有数据画出来。
+  const cachedCollection = cached.find((item) => item.href === saved)?.href || cached[0]?.href || ''
   if (cached.length) {
     collections.value = cached
     collection.value = cachedCollection
@@ -595,12 +682,7 @@ async function loadLocalCalendar(preferredCollection?: string): Promise<void> {
   await load()
 }
 
-/**
- * 联网校验日历集合再增量同步。
- *
- * 返回校验失败的原因（空串表示成功）：失败时保留已画出的本地数据，由调用方决定
- * 是提示还是报错——网络抖动不该把整页打成错误。
- */
+/** 联网校验日历集合再增量同步；失败时保留已画出的本地数据。 */
 async function syncFromServer(preferredCollection?: string): Promise<string> {
   if (!account.value) return ''
   const saved = preferredCollection || localStorage.getItem(collectionKey()) || ''
@@ -623,48 +705,49 @@ async function syncFromServer(preferredCollection?: string): Promise<string> {
 }
 
 function onCollectionChange(): void {
-  if (account.value && collection.value) {
-    localStorage.setItem(collectionKey(), collection.value)
-  }
+  if (account.value && collection.value) localStorage.setItem(collectionKey(), collection.value)
   selected.value = null
   void doSync(true)
 }
 
+function selectCollection(href: string): void {
+  if (collection.value === href) return
+  collection.value = href
+  onCollectionChange()
+}
+
 function shiftMonth(delta: number): void {
   if (mode.value === 'week') {
-    const next = new Date(weekAnchor.value)
-    next.setDate(next.getDate() + delta * 7)
-    weekAnchor.value = next
-    viewYear.value = next.getFullYear()
-    viewMonth.value = next.getMonth()
-    void load()
-    return
+    anchorDate.value = addDays(anchorDate.value, delta * 7)
+  } else {
+    anchorDate.value = new Date(anchorDate.value.getFullYear(), anchorDate.value.getMonth() + delta, 1)
   }
-  const next = new Date(viewYear.value, viewMonth.value + delta, 1)
-  viewYear.value = next.getFullYear()
-  viewMonth.value = next.getMonth()
+  miniMonth.value = new Date(anchorDate.value.getFullYear(), anchorDate.value.getMonth(), 1)
   void load()
 }
 
 function goToday(): void {
-  const today = new Date()
-  viewYear.value = today.getFullYear()
-  viewMonth.value = today.getMonth()
-  weekAnchor.value = today
+  anchorDate.value = new Date()
+  miniMonth.value = new Date(anchorDate.value.getFullYear(), anchorDate.value.getMonth(), 1)
   void load()
 }
 
-function setMode(next: 'month' | 'week'): void {
+function setMode(next: CalendarViewMode): void {
   if (mode.value === next) return
   mode.value = next
-  if (next === 'week') {
-    const now = new Date()
-    weekAnchor.value =
-      viewYear.value === now.getFullYear() && viewMonth.value === now.getMonth()
-        ? now
-        : new Date(viewYear.value, viewMonth.value, 1)
-  }
+  saveViewMode(next)
   void nextTick(measureChipCapacity)
+  void load()
+}
+
+function pickMiniDate(date: Date): void {
+  anchorDate.value = date
+  miniMonth.value = new Date(date.getFullYear(), date.getMonth(), 1)
+  void load()
+}
+
+function browseMiniMonth(date: Date): void {
+  miniMonth.value = new Date(date.getFullYear(), date.getMonth(), 1)
   void load()
 }
 
@@ -680,8 +763,12 @@ function select(event: CalendarEvent): void {
   notice.value = ''
 }
 
+function closeDetail(): void {
+  selected.value = null
+}
+
 /** 展开某天被折叠的日程：浮层里列全，点哪条就选中哪条。 */
-function openDayList(event: MouseEvent, cell: { date: Date; events: CalendarEvent[] }): void {
+function openDayList(event: MouseEvent, cell: CalendarDay): void {
   menu.open = false
   dayList.open = true
   dayList.date = cell.date
@@ -706,7 +793,6 @@ function openDayMenu(event: MouseEvent, date: Date): void {
   dayList.open = false
   menu.open = true
   menu.date = date
-  // 靠近右/下边缘时往回收，避免菜单被窗口裁掉。
   menu.x = Math.min(event.clientX, window.innerWidth - 160)
   menu.y = Math.min(event.clientY, window.innerHeight - 56)
 }
@@ -721,15 +807,31 @@ function createFromMenu(): void {
   openCreate(date)
 }
 
+function createFromDoubleClick(event: MouseEvent, date: Date): void {
+  if ((event.target as HTMLElement).closest('button')) return
+  openCreate(date)
+}
+
 function openCreate(date: Date): void {
+  openCreateAt(date, 9 * 60, false)
+}
+
+function openCreateAt(date: Date, minutes: number, allDay: boolean): void {
   if (!account.value) return
   form.open = true
   form.editingHref = ''
   form.summary = ''
   form.date = formatDay(date)
-  form.startTime = '09:00'
-  form.endTime = '10:00'
-  form.allDay = false
+  form.endDate = formatDay(date)
+  form.startTime = `${pad(Math.floor(minutes / 60))}:${pad(minutes % 60)}`
+  const endMinutes = Math.min(24 * 60, minutes + 60)
+  if (endMinutes === 24 * 60) {
+    form.endDate = formatDay(addDays(date, 1))
+    form.endTime = '00:00'
+  } else {
+    form.endTime = `${pad(Math.floor(endMinutes / 60))}:${pad(endMinutes % 60)}`
+  }
+  form.allDay = allDay
   form.location = ''
   form.description = ''
   form.attendees = ''
@@ -743,8 +845,10 @@ function openEdit(event: CalendarEvent): void {
   form.summary = event.summary
   form.date = dateValue(event.startAt)
   form.startTime = timeValue(event.startAt)
-  form.endTime = event.endAt ? timeValue(event.endAt) : '10:00'
+  form.endTime = event.endAt ? timeValue(event.endAt) : timeValue(event.startAt + 3_600_000)
   form.allDay = event.allDay
+  if (event.allDay && event.endAt) form.endDate = dateValue(event.endAt - DAY_MS)
+  else form.endDate = event.endAt ? dateValue(event.endAt) : formatDay(new Date(event.startAt))
   form.location = event.location
   form.description = event.description
   form.attendees = event.attendees.map((person) => person.email).join(', ')
@@ -756,14 +860,11 @@ function openEdit(event: CalendarEvent): void {
 }
 
 function closeForm(): void {
-  form.open = false
+  if (!form.saving) form.open = false
 }
 
 function splitAddresses(value: string): string[] {
-  return value
-    .split(/[,;，；\s]+/)
-    .map((item) => item.trim())
-    .filter(Boolean)
+  return value.split(/[,;，；\s]+/).map((item) => item.trim()).filter(Boolean)
 }
 
 async function save(): Promise<void> {
@@ -772,8 +873,8 @@ async function save(): Promise<void> {
     form.error = '主题不能为空'
     return
   }
-  if (!form.date) {
-    form.error = '请选择日期'
+  if (!form.date || !form.endDate) {
+    form.error = '请选择开始和结束日期'
     return
   }
   const attendees = splitAddresses(form.attendees)
@@ -781,14 +882,21 @@ async function save(): Promise<void> {
   let endAt: number
   if (form.allDay) {
     startAt = localMs(form.date, '00:00')
-    endAt = startAt + 86_400_000
-  } else {
-    startAt = localMs(form.date, form.startTime)
-    endAt = localMs(form.date, form.endTime)
+    endAt = localMs(form.endDate, '00:00') + DAY_MS
     if (endAt <= startAt) {
-      if (endAt === startAt) endAt = startAt + 3_600_000
-      else form.error = '结束时间必须晚于开始时间'
-      if (form.error) return
+      form.error = '结束日期不能早于开始日期'
+      return
+    }
+  } else {
+    if (!form.startTime || !form.endTime) {
+      form.error = '请选择开始和结束时间'
+      return
+    }
+    startAt = localMs(form.date, form.startTime)
+    endAt = localMs(form.endDate, form.endTime)
+    if (endAt <= startAt) {
+      form.error = '结束时间必须晚于开始时间'
+      return
     }
   }
   const draft: CalendarDraft = {
@@ -881,31 +989,6 @@ async function submitForward(): Promise<void> {
   }
 }
 
-/** 能撤销的只有：自己是组织者、还没取消过、且确实有别的参会人。 */
-const cancelTargets = computed(() => {
-  const event = selected.value
-  if (!event) return 0
-  // 与 Rust 侧 `cancel_recipients` 一致：去掉自己和空地址，按邮箱去重
-  const me = (account.value?.email || event.organizer || '').toLowerCase()
-  return new Set(
-    event.attendees
-      .map((person) => person.email.trim().toLowerCase())
-      .filter((email) => email && email !== me),
-  ).size
-})
-
-const canCancel = computed(() => {
-  const event = selected.value
-  if (!event) return false
-  return isOrganizer.value && event.status !== 'CANCELLED' && cancelTargets.value > 0
-})
-
-const canRespond = computed(() => {
-  const event = selected.value
-  if (!event || isOrganizer.value) return false
-  return event.status !== 'CANCELLED'
-})
-
 /** 撤销会议：两段式确认（和删除一致，macOS WebView 没有原生 confirm）。 */
 function cancelSelected(): void {
   if (!account.value || !selected.value || cancelling.value) return
@@ -927,10 +1010,7 @@ function cancelSelected(): void {
       const result = await calendarCancel(account.value as MailAccount, href)
       if (result.event) selected.value = result.event
       if (result.warning) notice.value = `会议已撤销，但${result.warning}`
-      else
-        notice.value = result.notified
-          ? `会议已撤销，已通知 ${result.notified} 位参会人`
-          : '会议已撤销'
+      else notice.value = result.notified ? `会议已撤销，已通知 ${result.notified} 位参会人` : '会议已撤销'
       await load()
     } catch (e) {
       error.value = messageOf(e)
@@ -993,15 +1073,61 @@ function goToDeepLinkMonth(): void {
   if (!Number.isFinite(start) || start <= 0) return
   const date = new Date(start)
   if (Number.isNaN(date.getTime())) return
-  viewYear.value = date.getFullYear()
-  viewMonth.value = date.getMonth()
-  weekAnchor.value = date
+  anchorDate.value = date
+  miniMonth.value = new Date(date.getFullYear(), date.getMonth(), 1)
 }
 
+function isEditableTarget(target: EventTarget | null): boolean {
+  const element = target as HTMLElement | null
+  if (!element) return false
+  return element.isContentEditable || Boolean(element.closest('input, textarea, select, [contenteditable]'))
+}
+
+function onWindowKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    if (form.open) closeForm()
+    else if (forward.open) closeForward()
+    else if (dayList.open) closeDayList()
+    else if (menu.open) closeMenu()
+    else if (selected.value) closeDetail()
+    return
+  }
+  if (event.isComposing || isEditableTarget(event.target)) return
+  if (form.open || forward.open || dayList.open || menu.open) return
+  if (event.key === 'ArrowLeft') {
+    event.preventDefault()
+    shiftMonth(-1)
+  } else if (event.key === 'ArrowRight') {
+    event.preventDefault()
+    shiftMonth(1)
+  } else if (event.key.toLowerCase() === 't') {
+    goToday()
+  } else if (event.key === '1') {
+    setMode('week')
+  } else if (event.key === '2') {
+    setMode('month')
+  } else if (event.key === '3') {
+    setMode('agenda')
+  }
+}
+
+watch(monthRows, () => void nextTick(measureChipCapacity))
+watch(gridRef, (element, previous) => {
+  if (previous) gridObserver?.unobserve(previous)
+  if (element) gridObserver?.observe(element)
+  void nextTick(measureChipCapacity)
+})
+watch(selected, () => {
+  deleteArmed.value = false
+  cancelArmed.value = false
+  if (deleteTimer) clearTimeout(deleteTimer)
+  if (cancelTimer) clearTimeout(cancelTimer)
+})
+
 onMounted(async () => {
-  // 单元格高度随窗口与模式变化：量出实际能放几条，避免固定 3 条造成过早折叠。
   gridObserver = new ResizeObserver(() => measureChipCapacity())
   if (gridRef.value) gridObserver.observe(gridRef.value)
+  window.addEventListener('keydown', onWindowKeydown)
 
   const href = String(route.query.event || '')
   const uid = String(route.query.uid || '')
@@ -1016,7 +1142,6 @@ onMounted(async () => {
   }
 
   // 深链要「点开就能看到」：先用本地缓存画出日历并选中目标，再联网校验/同步。
-  // 网络慢或失败时详情也不会被卡住。
   await loadLocalCalendar(wantedCollection || undefined)
   if (hasTarget) {
     const found = findDeepLinkEvent(href, uid, start)
@@ -1036,7 +1161,6 @@ onMounted(async () => {
       error.value = '本地日程里没有找到该事件，可能还没同步到本机'
     }
   }
-  // 本地已有数据时只提示「没刷新成功」，不把整页打成错误。
   if (verifyError) {
     if (events.value.length || collections.value.length) {
       notice.value = `联网刷新失败，已显示本地数据：${verifyError}`
@@ -1049,6 +1173,9 @@ onMounted(async () => {
 onUnmounted(() => {
   gridObserver?.disconnect()
   gridObserver = null
+  window.removeEventListener('keydown', onWindowKeydown)
+  if (deleteTimer) clearTimeout(deleteTimer)
+  if (cancelTimer) clearTimeout(cancelTimer)
 })
 
 watch(
@@ -1071,12 +1198,176 @@ watch(
 
 <style scoped>
 .calendar-layout {
+  --event-bg: color-mix(in srgb, var(--event-color) 14%, var(--surface));
   display: grid;
-  grid-template-columns: 56px 1fr;
+  grid-template-columns: 56px 210px minmax(0, 1fr);
   height: 100%;
   min-height: 0;
   position: relative;
   overflow: hidden;
+}
+.calendar-sidebar {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  border-right: 1px solid var(--border);
+  background: var(--panel);
+}
+.sidebar-create {
+  padding: calc(var(--titlebar-height) + 12px) 14px 12px;
+}
+button.primary,
+button.ghost,
+button.danger {
+  min-height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+button.primary {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: #fff;
+}
+button.primary:hover:not(:disabled) {
+  background: var(--primary-hover);
+}
+button.ghost:hover:not(:disabled) {
+  background: var(--hover);
+}
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.create-button {
+  width: 100%;
+  height: 34px;
+  font-weight: 600;
+}
+.create-button span {
+  margin-right: 5px;
+  font-size: 16px;
+}
+.sidebar-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 13px 14px 7px;
+}
+.sidebar-section-head h4 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+.side-icon {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 16px;
+}
+.side-icon:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.collection-list {
+  padding: 0 8px 10px;
+}
+.collection-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+}
+.collection-item:hover {
+  background: var(--hover);
+}
+.collection-item.active {
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+}
+.collection-dot {
+  flex-shrink: 0;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--event-color);
+}
+.collection-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.collection-count {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+.collection-empty {
+  margin: 0;
+  padding: 4px 16px 16px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.sidebar-spacer {
+  flex: 1;
+  min-height: 12px;
+}
+.sync-card {
+  margin: 10px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+}
+.sync-card > div {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 9px;
+}
+.sync-card strong {
+  overflow: hidden;
+  font-size: 11px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sync-card.failed strong {
+  color: var(--danger);
+}
+.sync-indicator {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--success);
+}
+.sync-card.failed .sync-indicator {
+  background: var(--danger);
+}
+.sync-indicator.active {
+  background: var(--primary);
+}
+.sync-card button {
+  width: 100%;
 }
 .calendar-main {
   display: flex;
@@ -1086,294 +1377,433 @@ watch(
   background: var(--bg);
 }
 .cal-header {
-  height: var(--titlebar-height);
+  flex-shrink: 0;
+  min-height: var(--titlebar-height);
   padding: 0 14px 0 20px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   border-bottom: 1px solid var(--border);
   background: var(--panel);
 }
 .cal-title {
   display: flex;
   align-items: baseline;
-  gap: 10px;
+  gap: 9px;
+  min-width: 0;
 }
 .cal-title h3 {
   margin: 0;
+  overflow: hidden;
   font-size: 15px;
   font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.sync {
-  font-size: 11px;
-  color: var(--text-dim);
-}
-.cal-select {
-  max-width: 180px;
-  height: 26px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface);
-  color: var(--text);
-  font-size: 12px;
+.week-number {
+  flex-shrink: 0;
+  color: var(--text-muted);
+  font-size: 10px;
 }
 .spacer {
   flex: 1;
+  min-width: 4px;
+}
+.period-nav {
+  display: flex;
+  gap: 3px;
+}
+.period-nav button {
+  min-width: 28px;
+  padding: 0 8px;
+}
+.period-nav .today-button {
+  padding: 0 10px;
 }
 .mode-switch {
   display: flex;
+  flex-shrink: 0;
+  padding: 2px;
   border: 1px solid var(--border);
-  border-radius: 6px;
-  overflow: hidden;
+  border-radius: 8px;
+  background: var(--surface);
 }
 .mode-switch button {
+  height: 24px;
+  padding: 0 10px;
   border: none;
-  background: var(--surface);
-  color: var(--text-dim);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
   font-size: 12px;
-  height: 26px;
-  padding: 0 9px;
 }
 .mode-switch button.on {
-  background: var(--primary);
-  color: #fff;
-}
-button.ghost,
-button.primary {
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 6px;
-  font-size: 12px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-}
-button.primary {
-  background: var(--primary);
-  border-color: var(--primary);
-  color: #fff;
-}
-button.ghost:hover {
-  background: var(--hover);
-}
-button:disabled {
-  opacity: 0.55;
+  background: var(--primary-soft);
+  color: var(--primary-soft-text);
+  font-weight: 600;
 }
 .banner {
+  flex-shrink: 0;
   margin: 10px 18px 0;
   padding: 8px 10px;
-  border-radius: 6px;
-  background: var(--surface);
   border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
   font-size: 12px;
 }
 .banner.error {
-  color: var(--danger);
   border-color: var(--danger);
+  color: var(--danger);
 }
 .banner.notice {
-  color: var(--primary);
   border-color: var(--primary);
+  color: var(--primary-soft-text);
 }
 .week-head {
   display: grid;
-  grid-template-columns: repeat(7, 1fr);
-  padding: 8px 14px 4px;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  padding: 12px 14px 6px;
+  color: var(--text-muted);
   font-size: 11px;
-  color: var(--text-dim);
   text-align: center;
 }
 .month-grid {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: repeat(7, 1fr);
-  grid-template-rows: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 1px;
   margin: 0 14px 12px;
-  background: var(--border);
-  border: 1px solid var(--border);
-  border-radius: 8px;
   overflow: hidden;
-}
-.month-grid.week {
-  grid-template-rows: 1fr;
-}
-.month-grid.week .day {
-  padding: 8px 8px 6px;
-}
-.month-grid.week .event-chip {
-  font-size: 12px;
-  line-height: 20px;
-  margin-bottom: 2px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--border);
 }
 .day {
-  background: var(--surface);
-  padding: 3px 5px 2px;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
+  min-width: 0;
   min-height: 0;
+  padding: 4px 5px;
   overflow: hidden;
+  background: var(--surface);
 }
 .day.dim {
-  background: var(--panel);
+  background: color-mix(in srgb, var(--panel) 72%, var(--surface));
 }
 .day.dim .day-num {
-  color: var(--text-dim);
+  color: var(--text-muted);
+  opacity: 0.58;
 }
-.day.weekend .day-num {
-  color: var(--danger);
+.day.weekend:not(.today) .day-num {
+  color: var(--text-muted);
 }
 .day.today {
   box-shadow: inset 0 0 0 1px var(--primary);
-}
-.day-num {
-  align-self: flex-start;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 20px;
-  height: 20px;
-  border: none;
-  background: transparent;
-  color: var(--text);
-  font-size: 12px;
-  border-radius: 50%;
-  padding: 0 3px;
 }
 .day-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  min-height: 20px;
+  min-height: 24px;
+}
+.day-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 23px;
+  height: 23px;
+  padding: 0 3px;
+  border-radius: 50%;
+  color: var(--text);
+  font-size: 12px;
 }
 .day.today .day-num {
   background: var(--primary);
   color: #fff;
+  font-weight: 600;
+}
+.calendar-event {
+  border: none;
+  background: var(--event-bg);
+  color: var(--text);
 }
 .event-chip {
   display: block;
   width: 100%;
-  text-align: left;
-  border: none;
-  border-radius: 4px;
-  padding: 1px 4px;
-  font-size: 11px;
-  line-height: 15px;
-  background: var(--sidebar-active-bg);
-  color: var(--text);
+  flex-shrink: 0;
+  padding: 2px 4px;
   overflow: hidden;
+  border-left: 3px solid var(--event-color) !important;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 14px;
+  text-align: left;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.event-chip:hover {
+  box-shadow: inset 0 0 0 1px var(--event-color);
+}
 .event-chip.allday {
-  background: var(--primary);
-  color: #fff;
+  background: color-mix(in srgb, var(--event-color) 22%, var(--surface));
 }
 .event-chip.declined {
-  opacity: 0.6;
+  opacity: 0.55;
   text-decoration: line-through;
 }
 .chip-time {
-  color: var(--text-dim);
-  margin-right: 4px;
+  margin-right: 3px;
+  color: var(--text-muted);
 }
-.event-chip.allday .chip-time {
-  color: rgba(255, 255, 255, 0.85);
-}
-.more {
+.more,
+.day-add {
+  flex-shrink: 0;
+  height: 19px;
+  padding: 0 5px;
   border: none;
+  border-radius: 6px;
   background: var(--chip-bg);
   color: var(--chip-text);
   font-size: 10px;
-  line-height: 15px;
-  padding: 0 5px;
-  border-radius: 8px;
-  flex-shrink: 0;
+  line-height: 18px;
 }
 .more:hover {
   background: var(--primary-soft);
   color: var(--primary-soft-text);
 }
+.day-add {
+  width: 20px;
+  padding: 0;
+  background: transparent;
+  opacity: 0;
+}
+.day:hover .day-add,
+.day-add:focus-visible {
+  opacity: 1;
+}
+.day-add:hover {
+  background: var(--hover);
+  color: var(--primary);
+}
 .hint {
   margin: 0 18px 12px;
+  color: var(--text-muted);
   font-size: 12px;
-  color: var(--text-dim);
+}
+.agenda-view {
+  flex: 1;
+  min-height: 0;
+  margin: 12px 18px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.agenda-groups {
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 8px 22px 28px;
+}
+.agenda-group h4 {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 0;
+  padding: 17px 4px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--primary-soft-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+.agenda-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 54px;
+  padding: 8px 6px;
+  border: none;
+  border-bottom: 1px solid var(--divider);
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+}
+.agenda-item:hover {
+  background: var(--hover);
+}
+.agenda-time {
+  flex-shrink: 0;
+  width: 105px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+.agenda-color {
+  align-self: stretch;
+  flex-shrink: 0;
+  width: 4px;
+  border-radius: 3px;
+  background: var(--event-color);
+}
+.agenda-content {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.agenda-content strong,
+.agenda-location {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.agenda-content strong {
+  font-size: 13px;
+  font-weight: 500;
+}
+.agenda-location,
+.agenda-attendees {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.agenda-attendees,
+.agenda-cancelled {
+  flex-shrink: 0;
+}
+.agenda-cancelled {
+  color: var(--danger);
+  font-size: 11px;
+}
+.agenda-item.cancelled .agenda-content {
+  opacity: 0.55;
+  text-decoration: line-through;
+}
+.agenda-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  height: 100%;
+  min-height: 260px;
+  color: var(--text-muted);
+}
+.agenda-empty strong {
+  color: var(--text);
+  font-size: 15px;
+}
+.agenda-empty p {
+  margin: 8px 0 18px;
+  font-size: 12px;
+}
+.detail-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: color-mix(in srgb, var(--overlay) 45%, transparent);
 }
 .detail {
   position: absolute;
   top: 0;
   right: 0;
   bottom: 0;
-  width: 320px;
-  background: var(--panel);
-  border-left: 1px solid var(--border);
-  box-shadow: var(--shadow-2);
   display: flex;
   flex-direction: column;
-  z-index: 20;
+  width: 360px;
+  max-width: calc(100vw - 40px);
+  border-left: 1px solid var(--border);
+  background: var(--panel);
+  box-shadow: var(--shadow-2);
+}
+.detail-color {
+  flex-shrink: 0;
+  height: 4px;
+  background: var(--event-color);
 }
 .detail-head {
-  height: var(--titlebar-height);
-  padding: 0 10px 0 16px;
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: var(--titlebar-height);
+  padding: 0 10px 0 18px;
   border-bottom: 1px solid var(--border);
 }
 .detail-head h4 {
-  margin: 0;
   flex: 1;
-  font-size: 14px;
+  margin: 0;
   overflow: hidden;
+  font-size: 16px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .icon-btn {
+  padding: 5px;
   border: none;
+  border-radius: 6px;
   background: transparent;
-  color: var(--text-dim);
-  font-size: 13px;
-  padding: 4px 6px;
-  border-radius: 4px;
+  color: var(--text-muted);
 }
 .icon-btn:hover {
   background: var(--hover);
+  color: var(--text);
 }
 .detail-body {
   flex: 1;
+  padding: 18px;
   overflow: auto;
-  padding: 14px 16px;
   font-size: 12px;
 }
 .when {
-  margin: 0 0 10px;
-  color: var(--primary);
+  margin: 0 0 18px;
+  color: var(--primary-soft-text);
+  font-size: 13px;
   font-weight: 600;
+  line-height: 1.5;
 }
 .line {
-  margin: 0 0 6px;
+  display: flex;
+  gap: 10px;
+  margin: 0 0 12px;
+  line-height: 1.5;
+}
+.line-label {
+  flex-shrink: 0;
+  width: 48px;
+  color: var(--text-muted);
 }
 .line.warn {
-  color: var(--danger);
+  display: block;
+  padding: 8px 10px;
+  border-radius: 7px;
+  background: var(--warning-soft);
+  color: var(--warning-text);
+}
+.detail-section {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.detail-section h5 {
+  margin: 0 0 9px;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
 }
 .desc {
-  margin: 10px 0;
+  margin: 0;
+  color: var(--text);
+  line-height: 1.7;
   white-space: pre-wrap;
-  line-height: 1.6;
-  color: var(--text-dim);
-}
-.attendees {
-  border-top: 1px solid var(--border);
-  padding-top: 8px;
-  margin-top: 8px;
 }
 .attendee {
   display: flex;
   justify-content: space-between;
-  padding: 2px 0;
+  gap: 8px;
+  padding: 6px 0;
 }
 .who {
   overflow: hidden;
@@ -1381,69 +1811,157 @@ button:disabled {
   white-space: nowrap;
 }
 .state {
-  color: var(--text-dim);
-  margin-left: 8px;
   flex-shrink: 0;
+  color: var(--text-muted);
 }
 .forward-hint {
-  margin: 12px 0 0;
-  padding-top: 10px;
+  margin: 18px 0 0;
+  padding-top: 14px;
   border-top: 1px solid var(--border);
+  color: var(--text-muted);
   font-size: 12px;
   line-height: 1.6;
-  color: var(--text-dim);
-}
-.forward-subject {
-  margin: 0 0 4px;
-  font-size: 12px;
-  color: var(--text-dim);
-}
-.dialog input,
-.dialog textarea {
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--surface);
-  color: var(--text);
-  padding: 5px 8px;
-  font-size: 12px;
 }
 .detail-foot {
+  flex-shrink: 0;
+  padding: 12px 16px 16px;
   border-top: 1px solid var(--border);
-  padding: 10px 16px;
-  display: flex;
-  gap: 8px;
-  justify-content: flex-end;
-  align-items: center;
 }
 .foot-hint {
-  margin-right: auto;
-  font-size: 11px;
+  margin: 0 0 10px;
   color: var(--text-muted);
+  font-size: 11px;
   line-height: 1.4;
 }
-.detail-foot button.outline {
-  background: transparent;
-  color: var(--danger);
-  border: 1px solid var(--danger);
+.detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 7px;
 }
-.detail-foot button.outline:hover { background: var(--danger-soft); }
-button.danger {
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 6px;
-  font-size: 12px;
-  border: 1px solid var(--danger);
+button.danger,
+.detail-actions button.outline {
+  border-color: var(--danger);
   background: transparent;
   color: var(--danger);
+}
+.detail-actions button.outline:hover {
+  background: var(--danger-soft);
 }
 .mask {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.35);
+  z-index: 100;
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 100;
+  padding: 20px;
+  background: var(--overlay);
+}
+.dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  width: 520px;
+  max-width: calc(100vw - 32px);
+  max-height: 90vh;
+  padding: 20px 22px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--shadow-2);
+}
+.forward-dialog {
+  width: 460px;
+}
+.dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 7px;
+}
+.dialog h3 {
+  margin: 0;
+  font-size: 17px;
+}
+.dialog label {
+  margin-top: 5px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.dialog input,
+.dialog textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+.dialog input:focus,
+.dialog textarea:focus {
+  border-color: var(--primary);
+  outline: 2px solid var(--primary-soft);
+}
+.dialog label.check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text);
+  font-size: 12px;
+}
+.dialog label.check input {
+  width: auto;
+  margin: 0;
+}
+.all-day-check {
+  align-self: flex-start;
+}
+.date-time-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.date-time-grid fieldset {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+.date-time-grid legend {
+  margin-bottom: 6px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.date-time-grid fieldset > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 7px;
+}
+.date-time-grid fieldset > div.single-field {
+  grid-template-columns: 1fr;
+}
+.field-hint {
+  margin: -1px 0 2px;
+  color: var(--text-muted);
+  font-size: 10px;
+}
+.dialog .banner {
+  margin: 6px 0 0;
+}
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+.forward-subject {
+  margin: 0 0 5px;
+  color: var(--text-muted);
+  font-size: 12px;
 }
 .menu-mask {
   position: fixed;
@@ -1455,21 +1973,21 @@ button.danger {
   z-index: 111;
   min-width: 132px;
   padding: 4px;
-  background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 8px;
+  background: var(--panel);
   box-shadow: var(--shadow-2);
 }
 .context-menu button {
   display: block;
   width: 100%;
+  padding: 7px 10px;
   border: none;
+  border-radius: 5px;
   background: transparent;
   color: var(--text);
-  text-align: left;
   font-size: 12px;
-  padding: 7px 10px;
-  border-radius: 5px;
+  text-align: left;
 }
 .context-menu button:hover {
   background: var(--hover);
@@ -1477,46 +1995,46 @@ button.danger {
 .day-popover {
   position: fixed;
   z-index: 111;
-  width: 280px;
-  max-height: 360px;
   display: flex;
   flex-direction: column;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  box-shadow: var(--shadow-2);
+  width: 280px;
+  max-height: 360px;
   overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--panel);
+  box-shadow: var(--shadow-2);
 }
 .day-popover-head {
-  padding: 8px 12px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--divider);
   font-size: 12px;
   font-weight: 600;
-  color: var(--text);
-  border-bottom: 1px solid var(--divider);
 }
 .day-popover-list {
-  overflow-y: auto;
   padding: 4px;
+  overflow-y: auto;
 }
 .day-popover-item {
   display: flex;
   align-items: baseline;
   gap: 8px;
   width: 100%;
+  padding: 7px 8px;
   border: none;
-  background: transparent;
-  text-align: left;
-  padding: 6px 8px;
+  border-left: 3px solid var(--event-color);
   border-radius: 6px;
-  font-size: 12px;
+  background: transparent;
   color: var(--text);
+  font-size: 12px;
+  text-align: left;
 }
 .day-popover-item:hover {
   background: var(--hover);
 }
 .day-popover-item .time {
   flex-shrink: 0;
-  width: 40px;
+  width: 42px;
   color: var(--text-muted);
   font-size: 11px;
 }
@@ -1531,49 +2049,30 @@ button.danger {
   opacity: 0.6;
   text-decoration: line-through;
 }
-.dialog {
-  width: 420px;
-  max-height: 86vh;
-  overflow: auto;
-  background: var(--panel);
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  box-shadow: var(--shadow-2);
-  padding: 18px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+@media (prefers-color-scheme: dark) {
+  .calendar-layout {
+    --event-bg: color-mix(in srgb, var(--event-color) 24%, var(--surface));
+  }
 }
-.dialog h3 {
-  margin: 0 0 6px;
-  font-size: 15px;
+@media (max-width: 980px) {
+  .calendar-layout {
+    grid-template-columns: 56px 184px minmax(0, 1fr);
+  }
+  .cal-header {
+    gap: 5px;
+    padding-left: 12px;
+  }
+  .mode-switch button {
+    padding: 0 7px;
+  }
 }
-.dialog label {
-  font-size: 11px;
-  color: var(--text-dim);
-  margin-top: 4px;
-}
-.dialog label.check {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--text);
-}
-.grid-2 {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 10px;
-}
-.times {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-.dialog-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 10px;
+@media (prefers-reduced-motion: no-preference) {
+  .collection-item,
+  .calendar-event,
+  .agenda-item,
+  .mode-switch button,
+  .dialog {
+    transition: background-color 120ms ease, box-shadow 120ms ease;
+  }
 }
 </style>

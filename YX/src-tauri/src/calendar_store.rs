@@ -199,16 +199,24 @@ impl CalendarDb {
         .map_err(|e| format!("更新日程状态失败：{e}"))
     }
 
-    /// CalDAV 同步拿到真实 href 后，删掉同一 UID 的本地 iMIP 临时副本。
-    pub fn remove_imip_duplicate(&self, account: &str, uid: &str, href: &str) -> Result<u32, String> {
+    /// CalDAV 同步拿到服务端规范 href 后，删掉同一 UID 的本地 iMIP 临时副本，
+    /// 以及同一集合里因历史 href 编码不一致留下的重复行。
+    pub fn remove_duplicates(
+        &self,
+        account: &str,
+        uid: &str,
+        collection: &str,
+        href: &str,
+    ) -> Result<u32, String> {
         let conn = self.conn.lock().map_err(|_| "日程库被锁住".to_string())?;
         conn.execute(
             "DELETE FROM calendar_events
-              WHERE account_id = ?1 AND uid = ?2 AND href LIKE 'imip:%' AND href <> ?3",
-            params![account, uid, href],
+              WHERE account_id = ?1 AND uid = ?2 AND href <> ?4
+                AND (href LIKE 'imip:%' OR collection = ?3)",
+            params![account, uid, collection, href],
         )
         .map(|count| count as u32)
-        .map_err(|e| format!("清理日程临时副本失败：{e}"))
+        .map_err(|e| format!("清理日程重复副本失败：{e}"))
     }
 
     /// 本地日程搜索：摘要 / 地点 / 描述 / 组织者 / 参会人都参与匹配。
@@ -514,6 +522,37 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("初始化日程库失败：{e}"))?;
     }
+    if version < 2 {
+        // 旧版本新建事件时用未编码的 UID 拼 href（含 `@`），而 CalDAV 同步拿到的是
+        // `%40` 形式，同一 UID 在本地变成两行。清掉 iMIP 临时副本和同集合重复行，
+        // 保留最近更新的一条（通常是服务端返回的规范 href）。
+        conn.execute_batch(
+            "BEGIN;
+             DELETE FROM calendar_events
+              WHERE href LIKE 'imip:%'
+                AND EXISTS (
+                  SELECT 1 FROM calendar_events AS real
+                   WHERE real.account_id = calendar_events.account_id
+                     AND real.uid = calendar_events.uid
+                     AND real.href NOT LIKE 'imip:%'
+                );
+             DELETE FROM calendar_events
+              WHERE uid <> '' AND href NOT LIKE 'imip:%'
+                AND EXISTS (
+                  SELECT 1 FROM calendar_events AS newer
+                   WHERE newer.account_id = calendar_events.account_id
+                     AND newer.collection = calendar_events.collection
+                     AND newer.uid = calendar_events.uid
+                     AND newer.href NOT LIKE 'imip:%'
+                     AND (newer.updated_at > calendar_events.updated_at
+                          OR (newer.updated_at = calendar_events.updated_at
+                              AND newer.rowid > calendar_events.rowid))
+                );
+             PRAGMA user_version = 2;
+             COMMIT;",
+        )
+        .map_err(|e| format!("清理日程重复数据失败：{e}"))?;
+    }
     Ok(())
 }
 
@@ -681,6 +720,72 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
+    }
+
+    #[test]
+    fn remove_duplicates_cleans_same_collection_and_imip_rows() {
+        let db = CalendarDb::open_memory().unwrap();
+        let account = "me@example.com";
+        let collection = "https://example.com/cas/default/";
+        let mut raw = event("a@yx.ics", 1_000);
+        raw.uid = "a@yx".into();
+        let mut encoded = event("a%40yx.ics", 1_000);
+        encoded.uid = "a@yx".into();
+        let mut imip = event("imip:a@yx", 1_000);
+        imip.uid = "a@yx".into();
+        imip.collection = "imip:".into();
+        let mut other = event("other/b@yx.ics", 1_000);
+        other.uid = "a@yx".into();
+        other.collection = "https://example.com/cas/work/".into();
+        for item in [&raw, &encoded, &imip, &other] {
+            db.upsert_event(account, item).unwrap();
+        }
+        let removed = db
+            .remove_duplicates(account, "a@yx", collection, &encoded.href)
+            .unwrap();
+        assert_eq!(removed, 2);
+        let got = db.events_between(account, 0, 2_000, None).unwrap();
+        let hrefs: Vec<&str> = got.iter().map(|item| item.href.as_str()).collect();
+        assert!(hrefs.contains(&"a%40yx.ics"));
+        assert!(hrefs.contains(&"other/b@yx.ics"));
+        assert!(!hrefs.contains(&"a@yx.ics"));
+        assert!(!hrefs.contains(&"imip:a@yx"));
+    }
+
+    #[test]
+    fn migration_v2_dedupes_legacy_events() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        // 模拟旧库：同 UID 的未编码 href 与编码 href 各一条，另有 imip 副本。
+        conn.execute_batch(
+            "DELETE FROM calendar_events;
+             INSERT INTO calendar_events
+               (account_id, collection, href, etag, uid, summary, location, description,
+                start_at, end_at, all_day, organizer, status, rrule, attendees, raw_ics, updated_at)
+             VALUES
+               ('me@example.com', 'https://e/cas/default/', 'https://e/cas/default/a@yx.ics',
+                '', 'a@yx', '会议', '', '', 1000, 2000, 0, '', 'CONFIRMED', '', '[]', '', 10),
+               ('me@example.com', 'https://e/cas/default/', 'https://e/cas/default/a%40yx.ics',
+                '', 'a@yx', '会议', '', '', 1000, 2000, 0, '', 'CONFIRMED', '', '[]', '', 20),
+               ('me@example.com', 'imip:', 'imip:a@yx',
+                '', 'a@yx', '会议', '', '', 1000, 2000, 0, '', 'CONFIRMED', '', '[]', '', 30);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT href FROM calendar_events ORDER BY href")
+            .unwrap();
+        let hrefs: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(hrefs, vec!["https://e/cas/default/a%40yx.ics"]);
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
     }
 }

@@ -28,8 +28,10 @@ pub const AUTO_CHECK_UPDATES: &str = "ui.auto_check_updates";
 pub const UPDATE_ACTION: &str = "ui.update_action";
 /// 自动检查更新的间隔（小时）：缺省 `1`，支持小数（0.25 = 15 分钟），范围 0.1–24。
 pub const UPDATE_CHECK_INTERVAL: &str = "ui.update_check_interval";
+/// 左侧导航栏图标顺序与显隐（JSON 数组 `[{"id":"chat","visible":true},...]`）；缺省按内置顺序全部显示。
+pub const NAV_ITEMS: &str = "ui.nav_items";
 
-const KNOWN_KEYS: [&str; 11] = [
+const KNOWN_KEYS: [&str; 12] = [
     COMPONENT_URL,
     COMPONENT_CACHE_DIR,
     DOWNLOAD_DIR,
@@ -41,6 +43,7 @@ const KNOWN_KEYS: [&str; 11] = [
     AUTO_CHECK_UPDATES,
     UPDATE_ACTION,
     UPDATE_CHECK_INTERVAL,
+    NAV_ITEMS,
 ];
 
 /// 数据库位置：系统应用数据目录，不在 `.app` 包内。

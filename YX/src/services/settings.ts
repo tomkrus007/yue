@@ -26,6 +26,8 @@ export const SETTING_KEYS = {
   updateAction: 'ui.update_action',
   /** 自动检查间隔（小时），缺省 1，支持小数（0.25 = 15 分钟），范围 0.1–24。 */
   updateCheckInterval: 'ui.update_check_interval',
+  /** 左侧导航栏图标顺序与显隐（JSON 数组）。 */
+  navItems: 'ui.nav_items',
 } as const
 
 export async function settingsGetAll(): Promise<SettingView[]> {

@@ -11,7 +11,11 @@
     <aside class="folder-panel">
       <div class="panel-header" data-tauri-drag-region="deep">
         <h3>邮件</h3>
-        <button class="icon-btn" title="写信" :disabled="!folders.length" @click="openCompose" aria-label="写信"><AppIcon name="edit" /></button>
+      </div>
+      <div class="compose-entry">
+        <button class="compose-button" :disabled="!account || !folders.length" @click="openCompose">
+          <AppIcon name="edit" /> 写邮件
+        </button>
       </div>
       <ul class="folder-list">
         <li
@@ -20,10 +24,12 @@
           :class="{ active: folder.name === mailbox }"
           @click="openFolder(folder.name)"
         >
+          <AppIcon class="folder-icon" :name="mailFolderIcon(folder)" />
           <span class="folder-name">{{ folder.display }}</span>
           <span v-if="unreadOf(folder.name)" class="folder-badge">{{ unreadOf(folder.name) }}</span>
         </li>
         <li :class="{ active: isArchiveView }" title="只存在本机的归档" @click="openFolder(LOCAL_ARCHIVE)">
+          <AppIcon class="folder-icon" name="archive" />
           <span class="folder-name">本地归档</span>
           <span v-if="archiveBadge" class="folder-badge muted">{{ archiveBadge }}</span>
         </li>
@@ -77,7 +83,7 @@
     ></div>
 
     <!-- 邮件列表 -->
-    <section class="list-column" @keydown="onListKeydown">
+    <section class="list-column" :class="{ compact: density === 'compact' }" @keydown="onListKeydown">
       <header class="mail-header" data-tauri-drag-region="deep">
         <h4>{{ currentFolderLabel }}</h4>
         <span class="count">{{ total }} 封</span>
@@ -118,6 +124,51 @@
         </template>
       </header>
 
+      <div class="list-tools">
+        <div class="list-search" title="搜索当前文件夹已加载的邮件">
+          <AppIcon name="zoomIn" />
+          <input
+            ref="searchInput"
+            v-model="searchQuery"
+            type="search"
+            placeholder="搜索发件人或主题"
+            aria-label="搜索当前文件夹"
+            autocomplete="off"
+          />
+          <button
+            v-if="searchQuery"
+            type="button"
+            class="search-clear"
+            title="清除搜索"
+            aria-label="清除搜索"
+            @click="searchQuery = ''"
+          ><AppIcon name="close" /></button>
+        </div>
+        <div class="view-toggles">
+          <button
+            type="button"
+            class="tool-toggle"
+            :class="{ active: unreadOnly }"
+            :aria-pressed="unreadOnly"
+            title="只显示有未读邮件的会话"
+            @click="unreadOnly = !unreadOnly"
+          ><span class="unread-filter-dot" aria-hidden="true"></span>未读</button>
+          <button
+            type="button"
+            class="tool-toggle"
+            :title="sortOrder === 'newest' ? '当前最新优先，点击切换为最早优先' : '当前最早优先，点击切换为最新优先'"
+            @click="toggleSortOrder"
+          ><AppIcon name="history" />{{ sortOrder === 'newest' ? '最新优先' : '最早优先' }}</button>
+          <button
+            type="button"
+            class="tool-toggle density-toggle"
+            :title="density === 'standard' ? '切换为紧凑密度' : '切换为标准密度'"
+            :aria-label="density === 'standard' ? '切换为紧凑密度' : '切换为标准密度'"
+            @click="toggleDensity"
+          ><AppIcon name="list" />{{ density === 'standard' ? '标准' : '紧凑' }}</button>
+        </div>
+      </div>
+
       <p v-if="error" class="banner error">{{ error }}</p>
       <p v-else-if="offline" class="banner offline">离线：显示本地缓存，恢复网络后自动刷新</p>
       <p v-else-if="notice" class="banner notice">{{ notice }}</p>
@@ -155,81 +206,112 @@
           </ul>
         </div>
         <ul class="msg-list">
-          <li v-for="group in displayConversations" :key="group.key" class="thread">
-            <div
-              class="msg-row"
-              :class="{ unread: groupHasUnread(group), active: isCurrentGroup(group), chosen: groupChosen(group), threaded: group.items.length > 1 }"
-              :data-mail-keys="JSON.stringify(groupKeys(group))"
-              :title="group.items.length > 1 ? (isExpanded(group.key) ? '这条会话已展开，点开最新一封或点行尾箭头收起' : '展开这条会话并打开最新一封') : ''"
-              @click="openGroup(group)"
-            >
-              <span class="dot" aria-hidden="true"></span>
-              <div class="msg-main">
-                <div class="row">
-                  <span class="from">{{ latestOf(group).fromName || latestOf(group).from }}</span>
-                  <span class="date">{{ shortDate(latestOf(group).date) }}</span>
-                </div>
-                <div class="subject">
-                  {{ latestOf(group).subject }}
-                  <span v-if="group.items.length > 1" class="thread-count">{{ group.items.length }}</span>
-                </div>
-              </div>
-              <button
-                v-if="groupKeys(group).length"
-                class="row-delete"
-                :disabled="operating"
-                :title="group.items.length > 1 ? '删除当前文件夹中的会话邮件' : '删除邮件'"
-                :aria-label="group.items.length > 1 ? '删除当前文件夹中的会话邮件' : '删除邮件'"
-                @click.stop="requestDelete(groupKeys(group))"
-              ><AppIcon name="trash" /></button>
-              <button
-                v-if="group.items.length > 1"
-                class="chevron"
-                :class="{ open: isExpanded(group.key) }"
-                :title="isExpanded(group.key) ? '收起会话' : '展开会话（' + group.items.length + ' 封）'"
-                :aria-label="isExpanded(group.key) ? '收起会话' : '展开会话'"
-                :aria-expanded="isExpanded(group.key)"
-                @click.stop="toggleThread(group.key)"
-              >›</button>
-            </div>
-            <ul v-if="group.items.length > 1 && isExpanded(group.key)" class="thread-items">
-              <li
-                v-for="item in group.items"
-                :key="itemKeyOf(item)"
-                :class="{ unread: !item.seen, active: isCurrentItem(item), chosen: selection.has(itemKeyOf(item)) }"
-                :data-mail-keys="inCurrentFolder(item) && !staleExtraKeys.has(itemKeyOf(item)) ? JSON.stringify([itemKeyOf(item)]) : '[]'"
-                @click="openMessage(item)"
+          <template v-for="section in conversationSections" :key="section.key">
+            <li class="date-group" aria-hidden="true"><span>{{ section.label }}</span></li>
+            <li v-for="group in section.groups" :key="group.key" class="thread">
+              <div
+                class="msg-row"
+                :class="{ unread: groupHasUnread(group), active: isCurrentGroup(group), chosen: groupChosen(group), threaded: group.items.length > 1, 'keyboard-active': activeThreadKey === group.key }"
+                :data-mail-keys="JSON.stringify(groupKeys(group))"
+                :data-thread-key="group.key"
+                :title="group.items.length > 1 ? (isExpanded(group.key) ? '这条会话已展开，点开最新一封或点行尾箭头收起' : '展开这条会话并打开最新一封') : ''"
+                @click="openGroup(group)"
               >
+                <span class="mail-avatar" :style="mailAvatarStyle(latestOf(group).fromName || latestOf(group).from)" aria-hidden="true">
+                  {{ mailAvatarInitial(latestOf(group).fromName || latestOf(group).from) }}
+                </span>
                 <span class="dot" aria-hidden="true"></span>
                 <div class="msg-main">
                   <div class="row">
-                    <span class="from">{{ item.fromName || item.from }}</span>
-                    <span class="date">{{ shortDate(item.date) }}</span>
+                    <span class="from">{{ latestOf(group).fromName || latestOf(group).from }}</span>
+                    <span class="date">{{ shortDate(latestOf(group).date) }}</span>
                   </div>
                   <div class="subject">
-                    {{ item.subject }}
-                    <span v-if="item.mailbox && item.mailbox !== mailbox" class="thread-mailbox">
-                      {{ folderLabel(item.mailbox) }}
-                    </span>
+                    {{ latestOf(group).subject }}
+                    <span v-if="group.items.length > 1" class="thread-count">{{ group.items.length }}</span>
                   </div>
                 </div>
+                <div class="row-quick">
+                  <button
+                    v-if="!isArchiveView && latestSelectable(group)"
+                    class="row-action"
+                    :disabled="operating"
+                    :title="latestOf(group).seen ? '标记未读' : '标记已读'"
+                    :aria-label="latestOf(group).seen ? '标记未读' : '标记已读'"
+                    @click.stop="toggleMessageSeen(latestOf(group))"
+                  ><AppIcon name="mail" /></button>
+                  <button
+                    v-if="groupKeys(group).length"
+                    class="row-action row-delete"
+                    :disabled="operating"
+                    :title="group.items.length > 1 ? '删除当前文件夹中的会话邮件' : '删除邮件'"
+                    :aria-label="group.items.length > 1 ? '删除当前文件夹中的会话邮件' : '删除邮件'"
+                    @click.stop="requestDelete(groupKeys(group))"
+                  ><AppIcon name="trash" /></button>
+                </div>
                 <button
-                  class="row-delete"
-                  :disabled="operating"
-                  :title="inCurrentFolder(item) ? '删除邮件' : `从「${folderLabel(item.mailbox || mailbox)}」删除邮件`"
-                  :aria-label="inCurrentFolder(item) ? '删除邮件' : `从「${folderLabel(item.mailbox || mailbox)}」删除邮件`"
-                  @click.stop="requestDelete([itemKeyOf(item)])"
-                ><AppIcon name="trash" /></button>
-              </li>
-            </ul>
-          </li>
+                  v-if="group.items.length > 1"
+                  class="chevron"
+                  :class="{ open: isExpanded(group.key) }"
+                  :title="isExpanded(group.key) ? '收起会话' : '展开会话（' + group.items.length + ' 封）'"
+                  :aria-label="isExpanded(group.key) ? '收起会话' : '展开会话'"
+                  :aria-expanded="isExpanded(group.key)"
+                  @click.stop="toggleThread(group.key)"
+                >›</button>
+              </div>
+              <ul v-if="group.items.length > 1 && isExpanded(group.key)" class="thread-items">
+                <li
+                  v-for="item in group.items"
+                  :key="itemKeyOf(item)"
+                  :class="{ unread: !item.seen, active: isCurrentItem(item), chosen: selection.has(itemKeyOf(item)) }"
+                  :data-mail-keys="inCurrentFolder(item) && !staleExtraKeys.has(itemKeyOf(item)) ? JSON.stringify([itemKeyOf(item)]) : '[]'"
+                  @click="openMessage(item)"
+                >
+                  <span class="dot" aria-hidden="true"></span>
+                  <div class="msg-main">
+                    <div class="row">
+                      <span class="from">{{ item.fromName || item.from }}</span>
+                      <span class="date">{{ shortDate(item.date) }}</span>
+                    </div>
+                    <div class="subject">
+                      {{ item.subject }}
+                      <span v-if="item.mailbox && item.mailbox !== mailbox" class="thread-mailbox">
+                        {{ folderLabel(item.mailbox) }}
+                      </span>
+                    </div>
+                  </div>
+                  <div class="row-quick">
+                    <button
+                      v-if="!isArchiveView"
+                      class="row-action"
+                      :disabled="operating"
+                      :title="item.seen ? '标记未读' : '标记已读'"
+                      :aria-label="item.seen ? '标记未读' : '标记已读'"
+                      @click.stop="toggleMessageSeen(item)"
+                    ><AppIcon name="mail" /></button>
+                    <button
+                      class="row-action row-delete"
+                      :disabled="operating"
+                      :title="inCurrentFolder(item) ? '删除邮件' : `从「${folderLabel(item.mailbox || mailbox)}」删除邮件`"
+                      :aria-label="inCurrentFolder(item) ? '删除邮件' : `从「${folderLabel(item.mailbox || mailbox)}」删除邮件`"
+                      @click.stop="requestDelete([itemKeyOf(item)])"
+                    ><AppIcon name="trash" /></button>
+                  </div>
+                </li>
+              </ul>
+            </li>
+          </template>
         </ul>
-        <p
+        <div
           v-if="!displayConversations.length && !loading && !(isDraftsView && drafts.length)"
-          class="empty"
+          class="empty list-empty"
         >
-          这里还没有邮件
-        </p>
+          <template v-if="hasActiveFilters">
+            <p>没有符合当前搜索或筛选条件的邮件</p>
+            <button class="more" @click="clearListFilters">清除筛选</button>
+          </template>
+          <p v-else>这里还没有邮件</p>
+        </div>
         <p v-if="loading" class="empty">加载中…</p>
         <button
           v-if="pageFailed && messages.length < total"
@@ -260,47 +342,80 @@
 
       <p v-if="bodyLoading && !selected" class="empty reader-empty">正在加载邮件…</p>
       <article v-else-if="selected" class="reader">
-        <div class="reader-meta">
-          <div class="meta-row meta-head">
-            <MailAddresses
-              class="meta-from"
-              :value="selected.from"
-              inline
-              :account-id="account?.email || ''"
-            />
-            <span class="muted">{{ selected.date ? friendlyDate(selected.date) : '' }}</span>
-            <span class="spacer"></span>
-            <button class="ghost" @click="forwardOf(selected)" title="转发" aria-label="转发"><AppIcon name="forward" /></button>
-            <button class="ghost" @click="replyAllTo(selected)" title="回复所有" aria-label="回复所有"><AppIcon name="replyAll" /></button>
-            <button class="ghost" @click="replyTo(selected)" title="回复" aria-label="回复"><AppIcon name="reply" /></button>
-          </div>
-          <div v-if="selected.to" class="meta-row">
-            <span class="meta-label">收件人</span>
-            <MailAddresses :value="selected.to" :account-id="account?.email || ''" />
-          </div>
-          <div v-if="selected.cc" class="meta-row">
-            <span class="meta-label">抄送</span>
-            <MailAddresses :value="selected.cc" :account-id="account?.email || ''" />
+        <div class="reader-card">
+          <h2 class="reader-subject">{{ selected.subject || '(无主题)' }}</h2>
+          <div class="sender-card">
+            <span class="mail-avatar sender-avatar" :style="mailAvatarStyle(selected.fromName || selected.from)" aria-hidden="true">
+              {{ mailAvatarInitial(selected.fromName || selected.from) }}
+            </span>
+            <div class="sender-main">
+              <div class="sender-line">
+                <MailAddresses
+                  class="meta-from"
+                  :value="selected.from"
+                  inline
+                  :account-id="account?.email || ''"
+                />
+                <span class="sender-date">{{ selected.date ? friendlyDate(selected.date) : '' }}</span>
+              </div>
+              <div v-if="selected.to || selected.cc" class="recipient-block">
+                <button
+                  type="button"
+                  class="recipient-toggle"
+                  :aria-expanded="recipientsExpanded"
+                  @click="recipientsExpanded = !recipientsExpanded"
+                >
+                  <AppIcon name="chevronRight" :class="{ open: recipientsExpanded }" />
+                  {{ recipientsExpanded ? '收起收件人信息' : '收件人信息' }}
+                </button>
+                <MailAddresses
+                  v-if="!recipientsExpanded"
+                  class="recipient-preview"
+                  :value="selected.to || selected.cc"
+                  inline
+                  :account-id="account?.email || ''"
+                />
+                <div v-show="recipientsExpanded" class="recipient-details">
+                  <div v-if="selected.to" class="meta-row">
+                    <span class="meta-label">收件人</span>
+                    <MailAddresses :value="selected.to" :account-id="account?.email || ''" />
+                  </div>
+                  <div v-if="selected.cc" class="meta-row">
+                    <span class="meta-label">抄送</span>
+                    <MailAddresses :value="selected.cc" :account-id="account?.email || ''" />
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
         <div class="reader-actions">
-          <template v-if="!readingArchive">
-            <button class="ghost" :disabled="operating" @click="toggleSelectedSeen" :title="selectedSeen ? '标记未读' : '标记已读'" :aria-label="selectedSeen ? '标记未读' : '标记已读'"><AppIcon name="mail" /></button>
-            <select v-model="moveTarget" class="move-select" :disabled="operating">
-              <option value="" disabled>移动到…</option>
-              <option v-for="folder in moveTargets" :key="folder.name" :value="folder.name">
-                {{ folder.display }}
-              </option>
-            </select>
-            <button class="ghost" :disabled="operating || !moveTarget" @click="moveSelected" title="移动" aria-label="移动"><AppIcon name="move" /></button>
-            <button
-              v-if="canArchiveSelected"
-              class="ghost"
-              title="保存到本机并从服务端删除"
-              :disabled="operating"
-              @click="archiveCurrent" aria-label="归档到本地"><AppIcon name="archive" /></button>
-          </template>
-          <button class="ghost danger" :disabled="operating" @click="requestDelete([`${selectedMailbox}:${selected.uid}`])" title="删除" aria-label="删除"><AppIcon name="trash" /></button>
+          <div class="action-group">
+            <button class="ghost" @click="replyTo(selected)" title="回复" aria-label="回复"><AppIcon name="reply" /><span>回复</span></button>
+            <button class="ghost" @click="replyAllTo(selected)" title="回复所有" aria-label="回复所有"><AppIcon name="replyAll" /><span>回复所有</span></button>
+            <button class="ghost" @click="forwardOf(selected)" title="转发" aria-label="转发"><AppIcon name="forward" /><span>转发</span></button>
+          </div>
+          <div class="action-group">
+            <template v-if="!readingArchive">
+              <button class="ghost" :disabled="operating" @click="toggleSelectedSeen" :title="selectedSeen ? '标记未读' : '标记已读'" :aria-label="selectedSeen ? '标记未读' : '标记已读'"><AppIcon name="mail" /><span>{{ selectedSeen ? '标记未读' : '标记已读' }}</span></button>
+              <div class="move-control">
+                <select v-model="moveTarget" class="move-select" :disabled="operating" aria-label="移动到文件夹">
+                  <option value="" disabled>移动到…</option>
+                  <option v-for="folder in moveTargets" :key="folder.name" :value="folder.name">
+                    {{ folder.display }}
+                  </option>
+                </select>
+                <button class="ghost" :disabled="operating || !moveTarget" @click="moveSelected" title="移动" aria-label="移动"><AppIcon name="move" /></button>
+              </div>
+              <button
+                v-if="canArchiveSelected"
+                class="ghost"
+                title="保存到本机并从服务端删除"
+                :disabled="operating"
+                @click="archiveCurrent" aria-label="归档到本地"><AppIcon name="archive" /><span>归档到本地</span></button>
+            </template>
+            <button class="ghost danger" :disabled="operating" @click="requestDelete([`${selectedMailbox}:${selected.uid}`])" title="删除" aria-label="删除"><AppIcon name="trash" /><span>删除</span></button>
+          </div>
         </div>
         <div
           v-if="selected.calendar"
@@ -459,7 +574,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { save } from '@tauri-apps/plugin-dialog'
 import { openUrl } from '@tauri-apps/plugin-opener'
@@ -525,6 +640,24 @@ import {
   prepareReaderHtml,
   type MailLinkMessage,
 } from '../services/mailReader'
+import {
+  MAIL_FOLDER_WIDTH_DEFAULT,
+  MAIL_LIST_WIDTH_DEFAULT,
+  groupConversationsByDate,
+  mailAvatarInitial,
+  mailAvatarStyle,
+  mailFolderIcon,
+  readMailDensity,
+  readMailSortOrder,
+  readMailWidth,
+  saveMailDensity,
+  saveMailSortOrder,
+  saveMailWidth,
+  viewConversations,
+  type MailDensity,
+  type MailSortOrder,
+  type MailThread,
+} from '../services/mailView'
 import { loadCreds } from '../services/credentials'
 import { splitAddressList } from '../services/mailAddressBook'
 import {
@@ -546,9 +679,9 @@ const router = useRouter()
 /** 虚拟文件夹：本地归档（不在 IMAP 里，服务端已删除）。 */
 const LOCAL_ARCHIVE = '__local_archive__'
 const layoutEl = ref<HTMLElement | null>(null)
-/** 三列布局的列宽（像素），由分隔条拖动调整；默认取最小值，把空间尽量留给正文列。 */
-const folderWidth = ref(150)
-const listWidth = ref(240)
+/** 三列布局的列宽（像素），由分隔条拖动调整并持久化。 */
+const folderWidth = ref(MAIL_FOLDER_WIDTH_DEFAULT)
+const listWidth = ref(MAIL_LIST_WIDTH_DEFAULT)
 /** 拖动分隔条期间禁用正文 iframe 的指针事件，否则指针进入 iframe 后收不到移动事件。 */
 const resizing = ref(false)
 const account = ref<MailAccount | null>(loadAccount())
@@ -572,6 +705,7 @@ const notice = ref('')
 /** 当前提示是否来自「规则处理」：轮询时只允许覆盖它，不动用户动作的提示。 */
 let ruleNotice = ''
 const selected = ref<MailBody | null>(null)
+const recipientsExpanded = ref(false)
 /** 当前正文所在文件夹（跨文件夹会话里的邮件不一定等于 `mailbox`）。 */
 const selectedMailbox = ref('')
 /** 正文来自本地归档：不能移动/改已读/再归档，删除也不是删服务端。 */
@@ -662,18 +796,19 @@ const setup = reactive({
 
 const PAGE_SIZE = 50
 const listWrap = ref<HTMLElement | null>(null)
+const searchInput = ref<HTMLInputElement | null>(null)
 const pageFailed = ref(false)
+const searchQuery = ref('')
+const unreadOnly = ref(false)
+const sortOrder = ref<MailSortOrder>('newest')
+const density = ref<MailDensity>('standard')
+const activeThreadKey = ref('')
 
 const currentFolderLabel = computed(() => {
   if (isArchiveView.value) return '本地归档'
   const folder = folders.value.find((item) => item.name === mailbox.value)
   return folder?.display || '邮件'
 })
-
-interface MailThread {
-  key: string
-  items: MailSummary[]
-}
 
 /**
  * 列表按会话聚合。三组键任一相同即视为同一会话：
@@ -813,7 +948,7 @@ const isTrashView = computed(() => {
 })
 
 /** 草稿箱里把已同步到服务器的本地草稿行与 IMAP 副本去重，避免一封显示两次。 */
-const displayConversations = computed<MailThread[]>(() => {
+const baseDisplayConversations = computed<MailThread[]>(() => {
   if (!isDraftsView.value) return conversations.value
   const synced = new Set(
     drafts.value
@@ -830,6 +965,33 @@ const displayConversations = computed<MailThread[]>(() => {
     }))
     .filter((group) => group.items.length > 0)
 })
+
+/** 搜索、未读筛选和排序只作用于展示副本，原始邮件与相关会话回查保持不变。 */
+const displayConversations = computed<MailThread[]>(() =>
+  viewConversations(
+    baseDisplayConversations.value,
+    searchQuery.value,
+    unreadOnly.value,
+    sortOrder.value,
+  ),
+)
+const conversationSections = computed(() => groupConversationsByDate(displayConversations.value))
+const hasActiveFilters = computed(() => Boolean(searchQuery.value.trim()) || unreadOnly.value)
+
+function clearListFilters() {
+  searchQuery.value = ''
+  unreadOnly.value = false
+}
+
+function toggleSortOrder() {
+  sortOrder.value = sortOrder.value === 'newest' ? 'oldest' : 'newest'
+  saveMailSortOrder(mailbox.value, sortOrder.value)
+}
+
+function toggleDensity() {
+  density.value = density.value === 'standard' ? 'compact' : 'standard'
+  saveMailDensity(density.value)
+}
 
 const selectedCount = computed(() => selection.value.size)
 const loadedKeys = computed(() => isDraftsView.value ? [] : messages.value.map(itemKeyOf))
@@ -949,12 +1111,73 @@ function onListClick(event: MouseEvent) {
 }
 
 function onListKeydown(event: KeyboardEvent) {
-  if (event.key !== 'Delete' && event.key !== 'Backspace') return
-  if (!selection.value.size || operating.value || confirm.open || setup.open || folderDialog.open || rulesDialog.open) return
-  if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
-  if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable]')) return
-  event.preventDefault()
-  if (!event.repeat) requestDelete([...selection.value])
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+  if (confirm.open || setup.open || folderDialog.open || rulesDialog.open || linkMenu.open) return
+  if (
+    event.target instanceof Element &&
+    event.target.closest('input, textarea, select, button, [contenteditable], [role="dialog"]')
+  ) return
+
+  const key = event.key.toLowerCase()
+  if (key === 'delete' || key === 'backspace') {
+    if (!selection.value.size || operating.value) return
+    event.preventDefault()
+    if (!event.repeat) requestDelete([...selection.value])
+    return
+  }
+  if (key === 'escape') {
+    if (!selection.value.size && !selected.value) return
+    event.preventDefault()
+    if (selection.value.size) clearSelection()
+    else selected.value = null
+    return
+  }
+  if (key === '/') {
+    event.preventDefault()
+    searchInput.value?.focus()
+    searchInput.value?.select()
+    return
+  }
+  const groups = displayConversations.value
+  if (!groups.length) return
+  const currentIndex = groups.findIndex(
+    (group) => group.key === activeThreadKey.value || isCurrentGroup(group),
+  )
+  const openAt = (index: number) => {
+    const group = groups[index]
+    if (group) openKeyboardGroup(group)
+  }
+  if (key === 'arrowdown' || key === 'j' || key === 'arrowup' || key === 'k') {
+    event.preventDefault()
+    const forward = key === 'arrowdown' || key === 'j'
+    const nextIndex = currentIndex < 0
+      ? (forward ? 0 : groups.length - 1)
+      : Math.max(0, Math.min(groups.length - 1, currentIndex + (forward ? 1 : -1)))
+    openAt(nextIndex)
+    return
+  }
+  if (key === 'enter') {
+    event.preventDefault()
+    if (!event.repeat) openAt(currentIndex < 0 ? 0 : currentIndex)
+    return
+  }
+  if (key === 'u') {
+    event.preventDefault()
+    if (event.repeat || currentIndex < 0) return
+    const group = groups[currentIndex]
+    if (group && !isArchiveView.value) void toggleMessageSeen(latestOf(group))
+  }
+}
+
+function openKeyboardGroup(group: MailThread) {
+  activeThreadKey.value = group.key
+  openGroup(group)
+  void nextTick(() => {
+    const row = [...(listWrap.value?.querySelectorAll<HTMLElement>('.msg-row[data-thread-key]') ?? [])]
+      .find((item) => item.dataset.threadKey === group.key)
+    row?.scrollIntoView({ block: 'nearest' })
+  })
 }
 
 function clearSelection() {
@@ -1026,6 +1249,7 @@ function toggleThread(key: string) {
  *   收起交给行尾箭头或双击，否则点一下最新一封会被整体折叠，看起来像"打不开"。
  */
 function openGroup(group: MailThread) {
+  activeThreadKey.value = group.key
   if (group.items.length === 1) {
     void openMessage(group.items[0])
     return
@@ -1087,10 +1311,10 @@ function messageOf(value: unknown): string {
 /** 布局常量：与 `.mail-layout` 的栅格保持一致。 */
 const NAV_WIDTH = 56
 const SPLITTER_WIDTH = 6
-const FOLDER_MIN = 150
+const FOLDER_MIN = 160
 const FOLDER_MAX = 420
-const LIST_MIN = 240
-const READER_MIN = 280
+const LIST_MIN = 280
+const READER_MIN = 320
 
 /**
  * 拖动分隔条调整列宽。`folder` 调第一列（文件夹），`list` 调第二列（邮件列表），
@@ -1129,6 +1353,10 @@ function startResize(kind: 'folder' | 'list', event: PointerEvent) {
     window.removeEventListener('pointerup', end)
     window.removeEventListener('pointercancel', end)
     resizing.value = false
+    saveMailWidth(
+      kind === 'folder' ? 'yx.mail.view.folderWidth' : 'yx.mail.view.listWidth',
+      kind === 'folder' ? folderWidth.value : listWidth.value,
+    )
     document.body.style.cursor = ''
     document.body.style.userSelect = ''
   }
@@ -1297,6 +1525,9 @@ async function connectSaved(preferredMailbox?: string) {
 /** 缓存优先：先立刻显示本地内容，再增量同步后刷新。 */
 async function openFolder(name: string) {
   mailbox.value = name
+  searchQuery.value = ''
+  unreadOnly.value = false
+  activeThreadKey.value = ''
   cancelPendingBody()
   clearSelection()
   confirm.open = false
@@ -1544,6 +1775,10 @@ function syncSelectedFromList() {
 
 async function openMessage(item: MailSummary) {
   if (!account.value) return
+  const parentGroup = baseDisplayConversations.value.find((group) =>
+    group.items.some((entry) => itemKeyOf(entry) === itemKeyOf(item)),
+  )
+  if (parentGroup) activeThreadKey.value = parentGroup.key
   const current = account.value
   const seq = ++bodySeq
   // 跨文件夹补齐的邮件要按它自己的文件夹打开，不能用当前选中的文件夹。
@@ -1694,6 +1929,29 @@ const moveTargets = computed(() =>
 function markLocalSeen(mailboxName: string, uid: number, seen: boolean) {
   for (const item of [...messages.value, ...extraMessages.value]) {
     if (item.uid === uid && (item.mailbox || mailbox.value) === mailboxName) item.seen = seen
+  }
+}
+
+/** 列表悬浮快捷操作：服务端成功后同步页内、会话补齐和当前正文的已读状态。 */
+async function toggleMessageSeen(item: MailSummary) {
+  const current = account.value
+  const box = item.mailbox || mailbox.value
+  if (!current || operating.value || box === LOCAL_ARCHIVE) return
+  const uid = item.uid
+  const next = !item.seen
+  operating.value = true
+  clearTips()
+  try {
+    await mailSetSeen(current, box, uid, next)
+    markLocalSeen(box, uid, next)
+    if (selected.value && selectedMailbox.value === box && selected.value.uid === uid) {
+      selectedSeen.value = next
+    }
+    await refreshMailUnread()
+  } catch (e) {
+    error.value = messageOf(e)
+  } finally {
+    operating.value = false
   }
 }
 
@@ -2355,8 +2613,9 @@ function friendlyDate(value: string): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
-// 关闭详情时重置移动目标。
+// 换邮件时收起收件人信息；关闭详情时重置移动目标。
 watch(selected, (value) => {
+  recipientsExpanded.value = false
   if (value) return
   moveTarget.value = ''
 })
@@ -2448,10 +2707,30 @@ async function applyMailDeepLink(link: MailDeepLink): Promise<void> {
   if (route.query.uid || route.query.id) void router.replace({ path: '/mail' })
 }
 
-watch(mailbox, (name) => setMailInboxActive(name.toUpperCase() === 'INBOX'))
+watch(
+  mailbox,
+  (name) => {
+    sortOrder.value = readMailSortOrder(name)
+    setMailInboxActive(name.toUpperCase() === 'INBOX')
+  },
+  { immediate: true },
+)
 watch(mailAutoReplayRevision, () => void onRulesReplayed())
 
 onMounted(async () => {
+  folderWidth.value = readMailWidth(
+    'yx.mail.view.folderWidth',
+    MAIL_FOLDER_WIDTH_DEFAULT,
+    FOLDER_MIN,
+    FOLDER_MAX,
+  )
+  listWidth.value = readMailWidth(
+    'yx.mail.view.listWidth',
+    MAIL_LIST_WIDTH_DEFAULT,
+    LIST_MIN,
+    Number.MAX_SAFE_INTEGER,
+  )
+  density.value = readMailDensity()
   window.addEventListener('message', onMailFrameMessage)
   startPolling()
   // 写信窗口关窗/发信/存待发送后回传结果，这里刷新草稿与待发送
@@ -2529,7 +2808,7 @@ onUnmounted(() => {
 .mail-layout {
   display: grid;
   grid-template-columns:
-    56px var(--folder-w, 150px) 6px var(--list-w, 240px) 6px minmax(0, 1fr);
+    56px var(--folder-w, 200px) 6px var(--list-w, 330px) 6px minmax(0, 1fr);
   height: 100%;
   min-height: 0;
 }
@@ -2568,13 +2847,6 @@ onUnmounted(() => {
   border-bottom: 1px solid var(--border);
 }
 .panel-header h3 { font-size: 15px; font-weight: 600; }
-.icon-btn {
-  width: 26px; height: 26px; border-radius: 6px;
-  display: flex; align-items: center; justify-content: center;
-  font-size: 15px; color: var(--text-muted);
-  background: transparent; padding: 0;
-}
-.icon-btn:hover { background: var(--hover); color: var(--text); }
 .folder-list { list-style: none; flex: 1; overflow-y: auto; padding: 4px 0; }
 .folder-list li {
   padding: 8px 14px 8px 18px; font-size: 13px; cursor: pointer;
@@ -2738,7 +3010,7 @@ onUnmounted(() => {
   border-radius: 6px; background: var(--surface); color: var(--text);
   max-width: 160px;
 }
-.ghost.danger { color: var(--danger, #c0392b); }
+.ghost.danger { color: var(--danger); }
 .ghost:disabled { opacity: 0.5; cursor: default; }
 .mail-calendar-note {
   margin: 8px 16px 0; padding: 7px 10px; border-radius: 8px;
@@ -2757,7 +3029,7 @@ onUnmounted(() => {
 .mail-calendar-note.link:hover .note-text { text-decoration-thickness: 2px; }
 .mail-calendar-note.link:focus-visible { outline: 2px solid var(--link); outline-offset: 1px; }
 .mail-calendar-note .note-link { flex-shrink: 0; color: var(--link); font-weight: 600; }
-.mail-calendar-note.error { border-color: #c0392b; color: #c0392b; }
+.mail-calendar-note.error { border-color: var(--danger); color: var(--danger); }
 .attach-bar {
   display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 16px;
   border-bottom: 1px solid var(--divider); flex-shrink: 0;
@@ -2782,7 +3054,7 @@ onUnmounted(() => {
 .attach-save:disabled { opacity: 0.45; }
 .attach-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attach-size { color: var(--text-muted); font-size: 11px; flex-shrink: 0; }
-.mail-html { flex: 1; min-height: 0; width: 100%; border: 0; background: #fff; }
+.mail-html { flex: 1; min-height: 0; width: 100%; border: 0; background: var(--mail-paper); }
 /* 正文链接右键菜单：原生菜单的“打开链接”在沙箱 iframe 里不生效，这里自绘一个。 */
 .menu-mask { position: fixed; inset: 0; z-index: 90; }
 .link-menu {
@@ -2830,4 +3102,182 @@ onUnmounted(() => {
 .advanced summary { font-size: 12px; color: var(--text-muted); cursor: pointer; }
 .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
 .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+
+/* 邮件主界面：统一的卡片、工具条与列表密度。 */
+.compose-entry { padding: 10px 10px 8px; border-bottom: 1px solid var(--divider); }
+.compose-button {
+  width: 100%; min-height: 34px; display: flex; align-items: center; justify-content: center; gap: 7px;
+  padding: 7px 12px; border-radius: 8px; background: var(--primary); color: var(--mail-paper);
+  font-size: 13px; font-weight: 600; transition: background 0.16s ease, transform 0.16s ease;
+}
+.compose-button:hover:not(:disabled) { background: var(--primary-hover); }
+.compose-button:active:not(:disabled) { transform: translateY(1px); }
+.compose-button:disabled { opacity: 0.5; cursor: default; }
+.folder-list { padding: 6px; }
+.folder-list li {
+  min-height: 34px; margin: 1px 0; padding: 7px 9px; gap: 8px; border-radius: 7px;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.folder-list li.empty { padding-inline: 10px; }
+.folder-icon { width: 16px; height: 16px; color: var(--text-muted); }
+.folder-list li.active .folder-icon { color: var(--primary-soft-text); }
+.folder-badge { color: var(--mail-paper); }
+.folder-badge.muted { color: var(--text-muted); }
+.draft-section { background: var(--bg-subtle); }
+.draft-head { padding: 9px 12px 5px; font-weight: 600; }
+.draft-list li { margin: 0 6px; padding: 6px 7px; border-radius: 6px; }
+.folder-footer { padding: 8px 10px; background: var(--bg-subtle); }
+.folder-footer .link {
+  width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center;
+  flex: none; padding: 0; border-radius: 5px; color: var(--text-muted); background: transparent;
+}
+.folder-footer .link:hover { color: var(--text); background: var(--hover); }
+
+.mail-header { background: var(--surface); }
+.list-tools {
+  flex-shrink: 0; display: flex; flex-direction: column; gap: 7px; padding: 8px 10px;
+  border-bottom: 1px solid var(--divider); background: var(--bg-subtle);
+}
+.list-search {
+  height: 30px; display: flex; align-items: center; gap: 6px; padding: 0 7px;
+  border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text-muted);
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.list-search:focus-within { border-color: var(--primary); box-shadow: 0 0 0 2px var(--primary-soft); }
+.list-search input {
+  min-width: 0; flex: 1; height: 100%; padding: 0; border: 0; outline: 0;
+  background: transparent; color: var(--text); font-size: 12px;
+}
+.list-search input::-webkit-search-cancel-button { display: none; }
+.search-clear {
+  width: 20px; height: 20px; flex: none; display: inline-flex; align-items: center; justify-content: center;
+  padding: 0; border-radius: 50%; background: transparent; color: var(--text-muted);
+}
+.search-clear:hover { background: var(--hover); color: var(--text); }
+.view-toggles { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.tool-toggle {
+  min-width: 0; height: 26px; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  padding: 3px 7px; border: 1px solid transparent; border-radius: 6px;
+  background: transparent; color: var(--text-muted); font-size: 11px; white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.tool-toggle:hover { background: var(--hover); color: var(--text); }
+.tool-toggle.active { background: var(--primary-soft); color: var(--primary-soft-text); }
+.tool-toggle .app-icon { width: 13px; height: 13px; }
+.density-toggle { margin-left: auto; }
+.unread-filter-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: currentColor; }
+.list-wrap { outline: none; overscroll-behavior: contain; }
+.list-wrap:focus-visible { box-shadow: inset 0 0 0 2px var(--primary-soft); }
+.date-group {
+  position: sticky; top: 0; z-index: 4; height: 26px; display: flex; align-items: center;
+  padding: 0 12px; border-bottom: 1px solid var(--divider); background: var(--bg-subtle);
+  color: var(--text-muted); font-size: 10px; font-weight: 600; letter-spacing: 0.04em;
+}
+.date-group span { padding: 2px 6px; border-radius: 5px; background: var(--surface-2); }
+.msg-row, .thread-items li {
+  align-items: center; min-height: 62px; padding: 9px 10px 9px 12px;
+  transition: background 0.12s ease, box-shadow 0.12s ease;
+}
+.mail-avatar {
+  width: 32px; height: 32px; flex: 0 0 32px; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 50%; font-size: 13px; font-weight: 700; line-height: 1; user-select: none;
+}
+.msg-row .dot { margin-top: 0; }
+.msg-row.keyboard-active { box-shadow: inset 2px 0 var(--primary); }
+.msg-row.chosen.keyboard-active, .thread-items li.chosen { box-shadow: inset 3px 0 var(--primary); }
+.msg-row.threaded .msg-main { padding-right: 20px; }
+.row-quick {
+  position: absolute; top: 7px; right: 7px; z-index: 2; display: flex; align-items: center; gap: 2px;
+  padding: 1px; border-radius: 6px; background: var(--surface); box-shadow: var(--shadow-1);
+  opacity: 0; pointer-events: none; transition: opacity 0.12s ease;
+}
+.msg-row.threaded .row-quick { right: 30px; }
+.msg-row:hover .row-quick, .msg-row:focus-within .row-quick,
+.thread-items li:hover .row-quick, .thread-items li:focus-within .row-quick {
+  opacity: 1; pointer-events: auto;
+}
+.row-action, .row-quick .row-delete {
+  position: static; width: 24px; height: 24px; flex: 0 0 24px; display: inline-flex;
+  align-items: center; justify-content: center; align-self: auto; padding: 0; border-radius: 5px;
+  background: transparent; color: var(--text-muted); opacity: 1; pointer-events: auto;
+}
+.row-action:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.row-quick .row-delete:hover:not(:disabled) { color: var(--danger); background: var(--danger-soft); }
+.row-action:disabled, .row-quick .row-delete:disabled { opacity: 0.35; }
+.msg-row .from, .thread-items .from { font-weight: 500; }
+.msg-row.unread .from, .msg-row.unread .subject { font-weight: 700; }
+.msg-row.active .mail-avatar { box-shadow: 0 0 0 2px var(--primary-soft); }
+.thread-items li { min-height: 52px; padding-left: 38px; }
+.thread-items .row-quick { top: 5px; }
+.thread-items li .dot { margin-top: 0; }
+.list-column.compact .msg-row { min-height: 50px; padding-block: 6px; }
+.list-column.compact .mail-avatar { width: 28px; height: 28px; flex-basis: 28px; font-size: 12px; }
+.list-column.compact .subject { margin-top: 0; font-size: 12px; }
+.list-column.compact .from { font-size: 12px; }
+.list-column.compact .thread-items li { min-height: 44px; padding-block: 5px; }
+.list-column.compact .date-group { height: 23px; }
+.list-empty { margin: auto 0; }
+.list-empty p { margin: 0; }
+.list-empty .more { display: block; margin: 10px auto 0; }
+
+.reader-column { background: var(--bg-subtle); }
+.reader { overflow: hidden; }
+.reader-card {
+  flex-shrink: 0; margin: 12px 14px 0; padding: 15px 16px 13px;
+  border: 1px solid var(--border); border-radius: 10px 10px 0 0; background: var(--surface);
+}
+.reader-subject {
+  margin-bottom: 13px; color: var(--text); font-size: 18px; font-weight: 650; line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.sender-card { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.sender-avatar { width: 36px; height: 36px; flex-basis: 36px; margin-top: 1px; font-size: 14px; }
+.sender-main { min-width: 0; flex: 1; }
+.sender-line { min-width: 0; display: flex; align-items: baseline; gap: 10px; }
+.meta-from { min-width: 0; font-weight: 600; }
+.sender-date { margin-left: auto; flex: none; color: var(--text-muted); font-size: 11px; }
+.recipient-block { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px; margin-top: 5px; min-width: 0; }
+.recipient-toggle {
+  display: inline-flex; align-items: center; gap: 2px; flex: none; padding: 0;
+  background: transparent; color: var(--text-muted); font-size: 11px;
+}
+.recipient-toggle:hover { background: transparent; color: var(--text); }
+.recipient-toggle .app-icon { width: 12px; height: 12px; transition: transform 0.15s ease; }
+.recipient-toggle .app-icon.open { transform: rotate(90deg); }
+.recipient-preview { min-width: 0; color: var(--text-muted); }
+.recipient-details { flex: 1 0 100%; display: flex; flex-direction: column; gap: 5px; padding-top: 3px; }
+.meta-row { display: flex; align-items: baseline; gap: 8px; min-width: 0; font-size: 12px; }
+.meta-label { flex-shrink: 0; color: var(--text-muted); }
+.reader-actions {
+  flex-shrink: 0; justify-content: space-between; gap: 8px; margin: 0 14px; padding: 8px 10px;
+  border: 1px solid var(--border); border-top: 0; border-radius: 0 0 10px 10px; background: var(--surface);
+}
+.action-group, .move-control { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+.reader-actions .ghost {
+  min-height: 28px; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  padding: 4px 8px; border-color: transparent; background: transparent; color: var(--text-muted);
+}
+.reader-actions .ghost:hover:not(:disabled) { border-color: var(--border); background: var(--hover); color: var(--text); }
+.reader-actions .ghost.danger:hover:not(:disabled) { background: var(--danger-soft); color: var(--danger); }
+.move-control { flex-wrap: nowrap; }
+.move-select { height: 28px; max-width: 132px; padding: 3px 6px; }
+.mail-calendar-note { flex-shrink: 0; margin: 10px 14px 0; background: var(--surface); }
+.attach-bar { margin: 0 14px; padding: 10px 0; border-bottom: 0; }
+.attach-chip { background: var(--surface); }
+.mail-html { margin-top: 10px; }
+.mail-text {
+  margin: 10px 0 0; background: var(--mail-paper); color: var(--mail-ink);
+  font: 13px/1.7 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif;
+}
+.primary { color: var(--mail-paper); }
+
+@media (max-width: 1100px) {
+  .reader-actions .ghost span { display: none; }
+  .reader-subject { font-size: 16px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .compose-button, .folder-list li, .list-search, .tool-toggle, .msg-row, .thread-items li,
+  .row-quick, .recipient-toggle .app-icon, .chevron { transition: none; }
+}
 </style>

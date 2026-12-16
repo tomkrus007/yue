@@ -620,7 +620,7 @@ async fn sync_collection(
                 raw_ics: ics,
             };
             db.upsert_event(&account.email, &event)?;
-            db.remove_imip_duplicate(&account.email, &event.uid, &event.href)?;
+            db.remove_duplicates(&account.email, &event.uid, &event.collection, &event.href)?;
             fetched += 1;
         }
     }
@@ -722,7 +722,10 @@ pub async fn calendar_create(
         format!("{collection}/")
     };
     let uid = draft.uid.clone().unwrap_or_else(generate_uid);
-    let href = format!("{collection}{uid}.ics");
+    // 服务端返回的 href 会把路径段里的 `@` 编码成 `%40`；本地如果按原始 UID
+    // 拼 href，同步时同一事件就会以两个 href 各存一条。这里先把路径段规范化，
+    // 与 PROPFIND/MULTIGET 返回的形式保持一致。
+    let href = format!("{collection}{}.ics", encode_path_segment(&uid));
     let mut event = CalendarEvent {
         href: href.clone(),
         collection: collection.clone(),
@@ -1286,6 +1289,16 @@ fn generate_uid() -> String {
         .map(|value| value.as_nanos())
         .unwrap_or(0);
     format!("{nanos:x}-{}@yx", std::process::id())
+}
+
+/// 路径段按 RFC 3986 unreserved 编码（保留 `-._~`），与 Coremail 返回的 href 一致。
+fn encode_path_segment(value: &str) -> String {
+    const PATH_SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+    percent_encoding::utf8_percent_encode(value, PATH_SEGMENT).to_string()
 }
 
 fn parse_sequence(ics: &str) -> i64 {
@@ -2493,12 +2506,21 @@ END:VCALENDAR\r\n";
         let mut remote = stored.clone();
         remote.href = "https://example.com/cas/default/invite-1.ics".into();
         db.upsert_event(account, &remote).unwrap();
-        db.remove_imip_duplicate(account, &remote.uid, &remote.href).unwrap();
+        db.remove_duplicates(account, &remote.uid, &remote.collection, &remote.href)
+            .unwrap();
         let all = db
             .events_between(account, remote.start_at - 1, remote.start_at + 1, None)
             .unwrap();
         assert_eq!(all.len(), 1);
         assert!(all[0].href.starts_with("https://"));
+    }
+
+    #[test]
+    fn encode_path_segment_matches_server_form() {
+        assert_eq!(
+            encode_path_segment("18f1b1c8b810e8b0-91447@yx"),
+            "18f1b1c8b810e8b0-91447%40yx"
+        );
     }
 
     #[test]

@@ -48,6 +48,56 @@
         </section>
 
         <section class="group">
+          <h4>导航栏</h4>
+          <div class="row column">
+            <span class="row-text">
+              <strong>图标显示与顺序</strong>
+              <small>勾选要在左侧导航栏显示的图标，用上下箭头调整展示顺序；设置保存在本机并立即生效。</small>
+            </span>
+            <ul class="nav-config">
+              <li
+                v-for="(item, index) in prefs.navItems"
+                :key="item.id"
+                :class="{ hidden: !item.visible }"
+              >
+                <label>
+                  <input
+                    type="checkbox"
+                    :checked="item.visible"
+                    :disabled="navSaving"
+                    @change="onNavVisibleChange(item.id, $event)"
+                  />
+                  <span>{{ NAV_ITEM_LABELS[item.id] }}</span>
+                </label>
+                <div class="nav-order">
+                  <button
+                    class="secondary small"
+                    title="上移"
+                    aria-label="上移"
+                    :disabled="navSaving || index === 0"
+                    @click="moveNavItem(index, -1)"
+                  >↑</button>
+                  <button
+                    class="secondary small"
+                    title="下移"
+                    aria-label="下移"
+                    :disabled="navSaving || index === prefs.navItems.length - 1"
+                    @click="moveNavItem(index, 1)"
+                  >↓</button>
+                </div>
+              </li>
+            </ul>
+            <div class="row-actions">
+              <button
+                class="secondary small"
+                :disabled="navSaving || !prefs.navItemsCustomized"
+                @click="resetNavItems"
+              >恢复默认</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="group">
           <h4>应用</h4>
           <label class="row">
             <span class="row-text">
@@ -170,7 +220,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
-import { usePreferencesStore } from '../stores/preferences'
+import { usePreferencesStore, type NavItemId, type NavItemSetting } from '../stores/preferences'
 import { useUiStore } from '../stores/ui'
 import { useAiStore } from '../stores/ai'
 import { useCapabilities } from '../services/platform'
@@ -194,6 +244,20 @@ const { caps, loadCapabilities } = useCapabilities()
 const panel = ref<HTMLElement | null>(null)
 const status = ref('')
 const statusKind = ref<'ok' | 'error'>('ok')
+const navSaving = ref(false)
+const NAV_ITEM_LABELS: Record<NavItemId, string> = {
+  search: '全局搜索',
+  ai: 'AI 助手',
+  chat: '消息',
+  mentions: '@ 提醒中心',
+  mail: '邮件',
+  calendar: '日程',
+  contacts: '通讯录',
+  disk: '云盘',
+  apps: '我的应用',
+  wemeet: '会议',
+  zt: '零信任分流',
+}
 
 const AI_PRIVACY_KEY = 'yx.ai.privacyAck'
 const DEFAULT_AI_PROVIDER = AI_PROVIDERS.find(preset => preset.id === 'deepseek')!
@@ -484,6 +548,44 @@ async function clearAiConversations(): Promise<void> {
   }
 }
 
+async function persistNavItems(next: NavItemSetting[], message: string) {
+  navSaving.value = true
+  try {
+    await prefs.setNavItems(next)
+    note(message)
+  } catch (error) {
+    note(`保存失败：${errorText(error)}`, 'error')
+  } finally {
+    navSaving.value = false
+  }
+}
+
+function onNavVisibleChange(id: NavItemId, event: Event) {
+  const visible = (event.target as HTMLInputElement).checked
+  const next = prefs.navItems.map(item => (item.id === id ? { ...item, visible } : item))
+  void persistNavItems(next, visible ? `已显示「${NAV_ITEM_LABELS[id]}」` : `已隐藏「${NAV_ITEM_LABELS[id]}」`)
+}
+
+function moveNavItem(index: number, delta: number) {
+  const target = index + delta
+  if (target < 0 || target >= prefs.navItems.length) return
+  const next = prefs.navItems.map(item => ({ ...item }))
+  ;[next[index], next[target]] = [next[target], next[index]]
+  void persistNavItems(next, `已调整「${NAV_ITEM_LABELS[next[target].id]}」顺序`)
+}
+
+async function resetNavItems() {
+  navSaving.value = true
+  try {
+    await prefs.resetNavItems()
+    note('已恢复默认导航栏')
+  } catch (error) {
+    note(`保存失败：${errorText(error)}`, 'error')
+  } finally {
+    navSaving.value = false
+  }
+}
+
 async function toggleMention(event: Event) {
   const input = event.target as HTMLInputElement
   try {
@@ -604,6 +706,22 @@ h4 {
   overflow-wrap: anywhere;
 }
 .row-actions { display: flex; gap: 8px; }
+.nav-config { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.nav-config li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 8px;
+  border: 1px solid var(--divider);
+  border-radius: 6px;
+  background: var(--surface-2);
+}
+.nav-config li.hidden { opacity: 0.55; }
+.nav-config label { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text); cursor: pointer; }
+.nav-config input[type='checkbox'] { accent-color: var(--primary); }
+.nav-order { display: flex; gap: 4px; }
+.nav-order .small { padding: 2px 8px; line-height: 1.2; }
 .status { padding-top: 12px; font-size: 12px; color: var(--success); }
 .status.error { color: var(--danger); }
 .toggle {
