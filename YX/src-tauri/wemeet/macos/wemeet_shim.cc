@@ -305,6 +305,26 @@ int yx_wemeet_join(const char* meeting_code, const char* display_name,
                    const char* password, bool mic_on, bool camera_on,
                    bool face_beauty_on) {
   if (!g_sdk) return -1;
+  // 兜底再校验一次：TMSDK 的 meeting_code 只接受纯数字；带中文/多行/前缀的
+  // 原始日程文本传进去可能让原生层解析异常甚至闪退。
+  std::string code;
+  if (meeting_code) {
+    for (const char* p = meeting_code; *p; ++p) {
+      const unsigned char c = static_cast<unsigned char>(*p);
+      if (c >= '0' && c <= '9') {
+        code.push_back(static_cast<char>(c));
+      } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '-') {
+        continue;
+      } else {
+        emit_event("OnShimError", -3, "会议号只能包含数字、空格或短横线");
+        return -3;
+      }
+    }
+  }
+  if (code.size() < 8 || code.size() > 15) {
+    emit_event("OnShimError", -3, "会议号格式无效：应为 8–15 位数字");
+    return -3;
+  }
   wire_services();
   auto* pre = g_sdk->GetPreMeetingService();
   if (!pre) {
@@ -312,7 +332,7 @@ int yx_wemeet_join(const char* meeting_code, const char* display_name,
     return -2;
   }
   JoinMeetingParams params;
-  params.meeting_code = meeting_code ? meeting_code : "";
+  params.meeting_code = code.c_str();
   params.user_display_name = display_name ? display_name : "";
   params.password = password ? password : "";
   params.invite_url = "";

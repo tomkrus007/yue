@@ -27,6 +27,10 @@ import {
   type ComponentStatus,
 } from '../services/component'
 import {
+  extractMeetingCode,
+  MEETING_CODE_HINT,
+} from '../services/wemeet-code'
+import {
   fetchWeMeetAccount,
   listenWeMeetEvent,
   wemeetBringTop,
@@ -352,8 +356,14 @@ export const useWeMeetStore = defineStore('wemeet', () => {
 
   /** 加入指定会议。默认关麦克风/摄像头，与官方入会一致。 */
   async function joinMeeting(code: string): Promise<void> {
-    const target = code.trim()
-    if (!target) throw new Error('请填写会议号')
+    if (!code.trim()) throw fail('请填写会议号')
+    // 日程/邀请里复制来的文本先提取纯数字会议号，绝不把原始文本交给 TMSDK
+    const target = extractMeetingCode(code)
+    if (!target) {
+      throw fail(
+        `未识别到有效会议号（应为 ${MEETING_CODE_HINT}，可带短横线/空格或直接粘贴日程文本）`,
+      )
+    }
     await ensureReady()
     await wemeetJoin(target, displayName()).catch((e) => {
       throw fail(e)

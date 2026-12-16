@@ -114,6 +114,36 @@ fn check(rc: i32, action: &str) -> Result<(), String> {
     }
 }
 
+/// 原生侧兜底：TMSDK 的 `meeting_code` 只接受纯数字会议号（8–15 位）。
+/// 即使前端漏清洗也在这里拦住，避免把中文/多行文本传进 C++ 导致闪退。
+fn normalize_meeting_code(raw: &str) -> Result<String, String> {
+    let mut digits = String::new();
+    for ch in raw.chars() {
+        let ch = match ch {
+            '\u{FF10}'..='\u{FF19}' => {
+                char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch)
+            }
+            _ => ch,
+        };
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if ch.is_whitespace()
+            || matches!(
+                ch,
+                '-' | '\u{FF0D}' | '\u{FE63}' | '\u{2212}' | '\u{2010}'..='\u{2015}' | '\u{200B}'..='\u{200D}' | '\u{FEFF}'
+            )
+        {
+            continue;
+        } else {
+            return Err("会议号格式无效：只能包含数字、空格或短横线".to_string());
+        }
+    }
+    if !(8..=15).contains(&digits.len()) {
+        return Err("会议号格式无效：应为 8–15 位数字".to_string());
+    }
+    Ok(digits)
+}
+
 /// 初始化并（由调用方随后）登录。缓存目录按账号隔离。
 #[tauri::command]
 pub async fn wemeet_init(
@@ -216,7 +246,8 @@ pub async fn wemeet_join(
     camera_on: Option<bool>,
     face_beauty_on: Option<bool>,
 ) -> Result<(), String> {
-    let code = cstring(&meeting_code);
+    let normalized = normalize_meeting_code(&meeting_code)?;
+    let code = cstring(&normalized);
     let name = cstring(display_name.as_deref().unwrap_or(""));
     let pwd = cstring(password.as_deref().unwrap_or(""));
     let mic = mic_on.unwrap_or(false);

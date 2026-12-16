@@ -172,6 +172,7 @@ sudo launchctl bootout system/com.legendsec.trustdservice
 ### 会议（腾讯会议）
 - 直接链接官方 `TMSDK.framework`（C++ 接口），没有 Electron/Node 中间层；`src-tauri/wemeet/` 是唯一的原生桥
 - 入口在左侧导航「会议」：打开会前界面（设置／预约／历史都在这里）、快速会议、按会议号加入
+- 加入会议支持直接粘贴日程/邀请文本：前端 `services/wemeet-code.ts` 从「#腾讯会议：123-456-789」「会议号：…」、分组数字、多行邀请或会议链接中提取纯数字会议号（8–15 位），Rust `wemeet_join` 与 C++ shim `yx_wemeet_join` 再各校验一次，绝不把带中文/换行/前缀的原始文本传给 TMSDK，避免原生层解析异常闪退
 - 账号配置走配置中心 `rtcUri` 的 `v1/tencent/meeting/config`（`sdkKey/sdkToken/ssoUrlPrefix/idToken`），登录态与 YX 登录绑定
 - 首次操作才初始化（约 3–10 秒）；退出登录或退出应用时释放 SDK，避免 `TMSDKHelper` 残留
 - 缓存按账号隔离：`{app_cache_dir}/{Uid}/wemeet_cache`（与官方一致）；退出登录会删掉当前账号的缓存
