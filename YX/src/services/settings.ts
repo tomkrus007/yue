@@ -28,6 +28,10 @@ export const SETTING_KEYS = {
   updateCheckInterval: 'ui.update_check_interval',
   /** 左侧导航栏图标顺序与显隐（JSON 数组）。 */
   navItems: 'ui.nav_items',
+  /** '0' = 关闭日程提醒；缺省 = 开启。 */
+  calendarReminder: 'ui.calendar_reminder',
+  /** 日程提前提醒时间（分钟），缺省 15，范围 1–10080。 */
+  calendarReminderMinutes: 'ui.calendar_reminder_minutes',
 } as const
 
 export async function settingsGetAll(): Promise<SettingView[]> {

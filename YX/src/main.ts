@@ -15,6 +15,7 @@ import AppsView from './views/AppsView.vue'
 import ZtView from './views/ZtView.vue'
 import WemeetView from './views/WemeetView.vue'
 import ImagePreviewView from './views/ImagePreviewView.vue'
+import CalendarReminderView from './views/CalendarReminderView.vue'
 import { installLogCapture } from './services/app-log'
 import './assets/styles.css'
 
@@ -32,6 +33,8 @@ const router = createRouter({
     { path: '/compose', component: ComposeView },
     // 独立图片预览窗口：同样是 Rust 暂存图片元数据，窗口自己取图
     { path: '/preview', component: ImagePreviewView },
+    // 独立日程提醒窗口：内容由主窗口经 Rust 暂存，页面本身不需要 AccessToken
+    { path: '/reminder', component: CalendarReminderView },
     { path: '/calendar', component: CalendarView, meta: { requiresAuth: true } },
     { path: '/contacts', component: ContactsView, meta: { requiresAuth: true } },
     {

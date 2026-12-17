@@ -45,6 +45,44 @@
               @change="toggleSound"
             />
           </label>
+          <label class="row">
+            <span class="row-text">
+              <strong>日程提醒</strong>
+              <small>日程开始前为每个日程弹出独立提醒窗口，可在窗口中取消提醒或推迟提醒（推迟分钟数不超过这里的提前时间）；全天日程不提醒。</small>
+            </span>
+            <input
+              type="checkbox"
+              class="toggle"
+              role="switch"
+              :checked="prefs.calendarReminder"
+              @change="toggleCalendarReminder"
+            />
+          </label>
+          <div class="row column">
+            <span class="row-text">
+              <strong>日程提前提醒时间</strong>
+              <small>开始前多少分钟弹出提醒，默认 15 分钟；可设置 1–10080 分钟（7 天）。</small>
+            </span>
+            <div class="reminder-time">
+              <input
+                v-model="reminderMinutes"
+                type="number"
+                min="1"
+                max="10080"
+                step="1"
+                :disabled="!prefs.calendarReminder || reminderSaving"
+                aria-label="日程提前提醒分钟数"
+                @keydown.enter.prevent="saveCalendarReminderMinutes"
+              />
+              <span>分钟</span>
+              <button
+                class="secondary small"
+                :disabled="!prefs.calendarReminder || reminderSaving"
+                @click="saveCalendarReminderMinutes"
+              >{{ reminderSaving ? '保存中…' : '保存' }}</button>
+            </div>
+            <small class="muted">{{ reminderMinutesHint }}</small>
+          </div>
         </section>
 
         <section class="group">
@@ -220,7 +258,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { open } from '@tauri-apps/plugin-dialog'
-import { usePreferencesStore, type NavItemId, type NavItemSetting } from '../stores/preferences'
+import {
+  CALENDAR_REMINDER_MINUTES_MAX,
+  CALENDAR_REMINDER_MINUTES_MIN,
+  usePreferencesStore,
+  type NavItemId,
+  type NavItemSetting,
+} from '../stores/preferences'
 import { useUiStore } from '../stores/ui'
 import { useAiStore } from '../stores/ai'
 import { useCapabilities } from '../services/platform'
@@ -245,6 +289,14 @@ const panel = ref<HTMLElement | null>(null)
 const status = ref('')
 const statusKind = ref<'ok' | 'error'>('ok')
 const navSaving = ref(false)
+const reminderMinutes = ref('15')
+const reminderSaving = ref(false)
+const reminderMinutesHint = computed(() => {
+  const minutes = prefs.calendarReminderMinutes
+  if (minutes >= 60 && minutes % 60 === 0) return `当前：提前 ${minutes / 60} 小时`
+  if (minutes > 60) return `当前：提前 ${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`
+  return `当前：提前 ${minutes} 分钟`
+})
 const NAV_ITEM_LABELS: Record<NavItemId, string> = {
   search: '全局搜索',
   ai: 'AI 助手',
@@ -291,6 +343,7 @@ const aiKeyPlaceholder = computed(() => {
 onMounted(async () => {
   void loadCapabilities()
   await Promise.all([prefs.load(), loadAiProvider()])
+  reminderMinutes.value = String(prefs.calendarReminderMinutes)
   if (prefs.error) note(`读取配置失败：${prefs.error}`, 'error')
   panel.value?.focus()
 })
@@ -608,6 +661,42 @@ async function toggleSound(event: Event) {
   }
 }
 
+async function toggleCalendarReminder(event: Event) {
+  const input = event.target as HTMLInputElement
+  try {
+    await prefs.setCalendarReminder(input.checked)
+    note(input.checked ? '已开启日程提醒' : '已关闭日程提醒')
+  } catch (error) {
+    input.checked = prefs.calendarReminder
+    note(`保存失败：${errorText(error)}`, 'error')
+  }
+}
+
+async function saveCalendarReminderMinutes() {
+  const value = Number(reminderMinutes.value)
+  if (
+    !Number.isInteger(value) ||
+    value < CALENDAR_REMINDER_MINUTES_MIN ||
+    value > CALENDAR_REMINDER_MINUTES_MAX
+  ) {
+    note(
+      `提前时间需为 ${CALENDAR_REMINDER_MINUTES_MIN}–${CALENDAR_REMINDER_MINUTES_MAX} 之间的整数分钟`,
+      'error',
+    )
+    return
+  }
+  reminderSaving.value = true
+  try {
+    await prefs.setCalendarReminderMinutes(value)
+    reminderMinutes.value = String(prefs.calendarReminderMinutes)
+    note(`日程将提前 ${prefs.calendarReminderMinutes} 分钟提醒`)
+  } catch (error) {
+    note(`保存失败：${errorText(error)}`, 'error')
+  } finally {
+    reminderSaving.value = false
+  }
+}
+
 async function toggleAppOpenInBrowser(event: Event) {
   const input = event.target as HTMLInputElement
   try {
@@ -706,6 +795,14 @@ h4 {
   overflow-wrap: anywhere;
 }
 .row-actions { display: flex; gap: 8px; }
+.reminder-time { display: flex; align-items: center; gap: 8px; }
+.reminder-time input {
+  width: 110px;
+  padding: 6px 9px;
+  font-size: 12px;
+}
+.reminder-time > span { color: var(--text-muted); font-size: 12px; }
+.reminder-time button { margin-left: auto; }
 .nav-config { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .nav-config li {
   display: flex;
