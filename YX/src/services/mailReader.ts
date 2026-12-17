@@ -9,7 +9,7 @@
  * 挡掉，`target=_blank` 在沙箱里也不生效——所以由桥脚本 postMessage 出来。
  */
 
-import { textToHtml } from './mailHtml'
+import { escapeHtml, textToHtml } from './mailHtml'
 import { splitTextLinks } from './im/autolink'
 
 /** 整体丢弃的标签：能执行代码、加载别的文档或改掉整篇文档的都不要。 */
@@ -41,9 +41,16 @@ export type MailLinkMessage = {
   y?: number
 }
 
-function linkBridge(token: string): string {
+/**
+ * 链接桥脚本。脚本正文必须保持稳定：打包版里 Tauri 会给 `script-src` 追加产物 JS
+ * 的 sha256，导致 `'unsafe-inline'` 失效，这段内联脚本只能靠
+ * `tauri.conf.json` 中登记的同内容 sha256 放行。改动脚本文字后必须同步重算哈希
+ * （`printf %s "$script" | openssl dgst -sha256 -binary | base64`）。
+ */
+function linkBridge(): string {
   return `(function () {
-  var token = ${JSON.stringify(token)};
+  var token = '';
+  if (document.body) token = document.body.getAttribute('data-yx-mail-token') || '';
   function anchorOf(node) {
     while (node && node.nodeType === 1) {
       var tag = node.tagName ? node.tagName.toUpperCase() : '';
@@ -168,16 +175,17 @@ function stripUnsafe(doc: Document) {
  * `token` 由调用方每次渲染生成，用来校验 iframe 发回来的链接消息。
  */
 export function prepareReaderHtml(html: string, token: string): string {
-  const bridge = linkBridge(token)
+  const bridge = linkBridge()
   let doc: Document
   try {
     doc = new DOMParser().parseFromString(String(html), 'text/html')
   } catch {
-    return `<!doctype html><html><body>${textToHtml(String(html))}<script>${bridge}</script></body></html>`
+    return `<!doctype html><html><body data-yx-mail-token="${escapeHtml(token)}">${textToHtml(String(html))}<script>${bridge}</script></body></html>`
   }
   stripUnsafe(doc)
   linkifyTextNodes(doc)
   const body = doc.body ?? doc.documentElement
+  body.setAttribute('data-yx-mail-token', token)
   const script = doc.createElement('script')
   script.textContent = bridge
   body.appendChild(script)

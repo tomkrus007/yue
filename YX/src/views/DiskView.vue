@@ -68,7 +68,14 @@
                 :disabled="!disk.currentDirId"
                 @click="pickUpload"
               >
-                上传
+                上传文件
+              </button>
+              <button
+                class="action-btn"
+                :disabled="!disk.currentDirId || pickingDirectory"
+                @click="pickUploadDirectory"
+              >
+                {{ pickingDirectory ? '扫描中…' : '上传目录' }}
               </button>
               <input ref="uploadInput" type="file" multiple hidden @change="onUploadChange" />
             </template>
@@ -359,6 +366,7 @@
 <script setup lang="ts">
 import { ref, computed, nextTick, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { open } from '@tauri-apps/plugin-dialog'
 import SideNav from '../components/SideNav.vue'
 import ShareDialog from '../components/ShareDialog.vue'
 import DiskVersionDialog from '../components/DiskVersionDialog.vue'
@@ -368,6 +376,7 @@ import { OFFICE_EXT } from '../services/pan-client'
 import { useUploadStore } from '../stores/uploads'
 import { type DiskFile } from '../services/disk-client'
 import { authService } from '../services/auth'
+import { scanLocalUploadPaths } from '../services/disk-upload'
 import { shareInfo, type PanShareItem } from '../services/disk-pan'
 
 const auth = useAuthStore()
@@ -379,6 +388,7 @@ const keyword = ref('')
 const showMkdir = ref(false)
 const mkdirName = ref('')
 const uploadInput = ref<HTMLInputElement | null>(null)
+const pickingDirectory = ref(false)
 const uploads = useUploadStore()
 const dragging = ref(false)
 const isShareRoot = computed(
@@ -866,6 +876,40 @@ function pickUpload() {
   uploadInput.value?.click()
 }
 
+async function pickUploadDirectory() {
+  if (!canWrite.value || pickingDirectory.value) return
+  pickingDirectory.value = true
+  disk.error = ''
+  notice.value = ''
+  try {
+    const selected = await open({ directory: true, multiple: true })
+    const paths = Array.isArray(selected) ? selected : selected ? [selected] : []
+    if (!paths.length) return
+    await enqueueLocalPaths(paths, '所选目录为空，没有可上传的文件')
+  } catch (e: any) {
+    disk.error = '选择或扫描目录失败：' + (e?.message || String(e))
+  } finally {
+    pickingDirectory.value = false
+  }
+}
+
+/** Tauri 原生拖放与目录选择共用：普通文件路径不带子目录，目录路径保留根目录层级。 */
+async function enqueueLocalPaths(paths: string[], emptyMessage: string) {
+  const dirId = disk.currentDirId
+  if (!dirId || !canWrite.value) throw new Error('当前目录不可上传')
+  const dirLabel = `${disk.currentDrive?.name || '云盘'} · ${disk.currentPath}`
+  const files = await scanLocalUploadPaths(paths)
+  if (!files.length) {
+    notice.value = emptyMessage
+    return
+  }
+  uploads.enqueueLocal(files, dirId, dirLabel, () => {
+    disk.refresh()
+  })
+  disk.error = ''
+  notice.value = `已加入 ${files.length} 个文件，将保留目录结构上传`
+}
+
 function enqueueFiles(files: File[]) {
   if (!files.length) return
   if (disk.searchKeyword) {
@@ -890,6 +934,47 @@ function onUploadChange(event: Event) {
   enqueueFiles(files)
 }
 
+interface DroppedFile {
+  file: File
+  relativePath: string
+}
+
+function readDirectoryEntries(reader: FileSystemDirectoryReader): Promise<FileSystemEntry[]> {
+  return new Promise((resolve, reject) => {
+    const all: FileSystemEntry[] = []
+    const next = () => {
+      reader.readEntries((batch) => {
+        if (!batch.length) {
+          resolve(all)
+          return
+        }
+        all.push(...batch)
+        next()
+      }, reject)
+    }
+    next()
+  })
+}
+
+function entryToFile(entry: FileSystemFileEntry): Promise<File> {
+  return new Promise((resolve, reject) => entry.file(resolve, reject))
+}
+
+async function collectDroppedEntry(entry: FileSystemEntry, prefix: string, out: DroppedFile[]) {
+  if (entry.isFile) {
+    const file = await entryToFile(entry as FileSystemFileEntry)
+    out.push({ file, relativePath: prefix + entry.name })
+    return
+  }
+  if (!entry.isDirectory) return
+  const dir = entry as FileSystemDirectoryEntry
+  const dirPrefix = `${prefix}${entry.name}/`
+  const children = await readDirectoryEntries(dir.createReader())
+  for (const child of children) {
+    await collectDroppedEntry(child, dirPrefix, out)
+  }
+}
+
 function onDragLeave(event: DragEvent) {
   const target = event.currentTarget as HTMLElement | null
   const related = event.relatedTarget as Node | null
@@ -898,7 +983,58 @@ function onDragLeave(event: DragEvent) {
 
 function onDrop(event: DragEvent) {
   dragging.value = false
-  enqueueFiles(Array.from(event.dataTransfer?.files || []))
+  const transfer = event.dataTransfer
+  // webkitGetAsEntry 只能在 drop 事件同步阶段读取，必须先把条目抓出来再异步遍历。
+  const entries: FileSystemEntry[] = []
+  for (const item of Array.from(transfer?.items || [])) {
+    if (item.kind !== 'file') continue
+    const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null
+    if (entry) entries.push(entry)
+  }
+  const fallbackFiles = Array.from(transfer?.files || [])
+  void (async () => {
+    try {
+      let items: DroppedFile[] = []
+      if (entries.some((entry) => entry.isDirectory)) {
+        for (const entry of entries) await collectDroppedEntry(entry, '', items)
+      } else {
+        items = fallbackFiles.map((file) => ({ file, relativePath: file.name }))
+      }
+      if (!items.length) {
+        if (entries.some((entry) => entry.isDirectory)) {
+          notice.value = '拖入的目录为空，没有可上传的文件'
+        }
+        return
+      }
+      if (!canWrite.value) {
+        disk.error = '当前目录不可上传'
+        return
+      }
+      if (disk.searchKeyword) {
+        disk.error = '请先退出搜索再上传'
+        return
+      }
+      const dirId = disk.currentDirId
+      if (!dirId) {
+        disk.error = '请先进入一个目录'
+        return
+      }
+      disk.error = ''
+      uploads.enqueueWithPaths(
+        items,
+        dirId,
+        `${disk.currentDrive?.name || '云盘'} · ${disk.currentPath}`,
+        () => {
+          disk.refresh()
+        },
+      )
+      if (items.some((item) => item.relativePath.includes('/'))) {
+        notice.value = `已加入 ${items.length} 个文件，将保留目录结构上传`
+      }
+    } catch (e: any) {
+      disk.error = '拖拽上传失败：' + (e?.message || String(e))
+    }
+  })()
 }
 
 const pendingDelete = ref<DiskFile | null>(null)
@@ -949,8 +1085,8 @@ function canOnlineEdit(f: DiskFile): boolean {
   return f.type === 'F' && !!f.ext && OFFICE_EXT.has(f.ext.toLowerCase())
 }
 
-/** 预览只对文档类有效：图片/压缩包等 `/v1/files/{id}/preview` 会返回 430601 */
-const PREVIEW_EXT = new Set([...OFFICE_EXT, 'pdf'])
+/** 预览只对文档类有效：图片/压缩包等 `/v1/files/{id}/preview` 会返回 430601；编辑集合已含 PDF。 */
+const PREVIEW_EXT = new Set(OFFICE_EXT)
 
 function canPreview(f: DiskFile): boolean {
   return f.type === 'F' && !!f.ext && PREVIEW_EXT.has(f.ext.toLowerCase())

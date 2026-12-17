@@ -27,6 +27,8 @@ export const OFFICE_EXT = new Set([
   'txt',
   'csv',
   'rtf',
+  // 新版 link-module-document 的 canEdit 扩展名表包含 PDF，仍走 doc/open。
+  'pdf',
 ])
 
 function panBase(): string {

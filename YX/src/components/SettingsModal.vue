@@ -803,22 +803,58 @@ h4 {
 }
 .reminder-time > span { color: var(--text-muted); font-size: 12px; }
 .reminder-time button { margin-left: auto; }
-.nav-config { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.nav-config {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
 .nav-config li {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 5px 8px;
+  gap: 12px;
+  padding: 6px 8px;
+  min-width: 0;
   border: 1px solid var(--divider);
   border-radius: 6px;
   background: var(--surface-2);
 }
 .nav-config li.hidden { opacity: 0.55; }
-.nav-config label { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text); cursor: pointer; }
-.nav-config input[type='checkbox'] { accent-color: var(--primary); }
-.nav-order { display: flex; gap: 4px; }
-.nav-order .small { padding: 2px 8px; line-height: 1.2; }
+.nav-config label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text);
+  cursor: pointer;
+}
+.nav-config input[type='checkbox'] {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  margin: 0;
+  accent-color: var(--primary);
+}
+.nav-config label span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.nav-order { display: flex; gap: 4px; flex-shrink: 0; }
+.nav-order .small {
+  flex-shrink: 0;
+  min-width: 28px;
+  padding: 2px 8px;
+  line-height: 1.2;
+  white-space: nowrap;
+}
 .status { padding-top: 12px; font-size: 12px; color: var(--success); }
 .status.error { color: var(--danger); }
 .toggle {

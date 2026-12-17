@@ -90,7 +90,7 @@
 
 ### 云越通讯录（企业组织架构）
 - 入口：通讯录页顶部「云越通讯录」分栏，页内子标签「组织架构 / 好友 / 群组」，默认组织架构（`components/OrgDirectory.vue`）
-- 组织树：`GET /v1/organizations/list` 一次拉全（生产上万条）拿 12 个顶层板块并缓存；**层级按 `GET /v2/organizations/{orgId}/suborgs` 懒加载**——`list` 里有一批节点的 `parentId` 指向列表不存在的部门，直接拍树会冒出几百个顶层节点，`suborgs` 才能返回缺失的中间机构
+- 组织树：`GET /v1/organizations/list` 一次拉全（生产上万条）拿 12 个顶层板块并缓存；**层级按 `GET /v2/organizations/{orgId}/suborgs?limit=500` 懒加载**——`list` 里有一批节点的 `parentId` 指向列表不存在的部门，直接拍树会冒出几百个顶层节点，`suborgs` 才能返回缺失的中间机构；首请求与原版一致带 `limit=500`（避开默认只回 10 个），响应明确还有下一页时才追加 `offset`
 - 组织树缓存按账号存在 `yx.db` 的 `im_state`（scope `org`，v2 带 `fullCode`/`isBranch`）；打开先读缓存秒开，点「刷新」才回源
 - 部门成员：`GET /v1/organizations/users?orgId=&offset=1&limit=800&isCount=true`（官方单页 800 人），点部门按需拉取并留内存；超过一页可「加载更多」
 - 搜索：部门走 `v1/organizations/search`（能搜到列表里缺的中间机构）+ 本地树过滤，同事走 `v1/users/search`；点同事复用「好友」的完整资料卡（账号/手机/部门/公司/岗位/邮箱，可「发消息 / 写邮件」）
@@ -168,12 +168,13 @@ sudo launchctl bootout system/com.legendsec.trustdservice
 - 列目录 / 进入 / 返回 / 刷新（`panServerUri /v1/directories/{dirId}/items`）
 - 创建目录 / 删除 / 重命名 / 移动（`/v1/directories|files/*`，与「任务与文档 → 团队文档」同一套接口）
 - 上传文件（选择或拖拽；浮动窗口显示进度，失败可点击重试）
+- 上传目录：顶部「上传目录」选择系统目录（或拖入目录），递归扫描文件并保留相对路径，在当前目录逐级创建子目录后复用上传队列与 Rust 流式上传
 - 目录内即时筛选（按名称/扩展名过滤文档与子目录，不区分大小写），并显示条目总数及目录/文件数量
 - 云盘搜索（`panIndexServerUri /v2/search`，支持文件名/全文、整个云盘/当前文件夹；结果显示所在位置、支持加载更多，目录可打开，文件和目录都能定位到所在文件夹）
 - 文件下载（`/openapi/stream/download`，302 到 S3 签名地址）
 - 历史版本：文件行内「历史版本」按 `panServerUri /v1/files/{fileId}/versions` 分页列出（版本号、操作、操作人、时间、大小、备注，首行为当前版本），可下载任意历史版本；「还原」二次确认后调 `/v1/file/version/{versionId}/restore` 覆盖当前版本并刷新列表
 - 目录下载：递归列出目录树后逐文件保存到本机「下载目录/YX/<目录名>/…」（pan 没有打包下载接口，不生成 zip），带进度、取消、失败计数，完成后可打开落地文件夹；共享给我里的目录同样支持
-- 在线编辑（优先 `panDocUri /v1/doc/open`；仅旧 openapi 的历史文件退回 `driveWpsUri /v1/api/file/wps3rd`）
+- 在线编辑（优先 `panDocUri /v1/doc/open`；Office 与 PDF 均支持，仅旧 openapi 的历史文件退回 `driveWpsUri /v1/api/file/wps3rd`）
 - 团队盘入口按 `taskUri /v1/group/formal/page` 列出全部正式团队群（分页拉全），进入后按 groupId 浏览；旧实现走 `/openapi/team/list?filter={"onlyMember":true}`，只返回单独创建的云盘团队，团队数量远少于原版
 - 部门盘入口按 `panServerUri /v1/principals/departments` 列出用户可见的部门链；旧 `/openapi/org/list` 加 `fileNotEmpty` 会漏掉仍有文档的上级部门
 - 公开文档入口按 `/openapi/public/list_class` 列出文档库分类

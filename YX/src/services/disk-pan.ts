@@ -725,8 +725,67 @@ export function sharedPreviewUrl(fileId: string, shareId: string): Promise<strin
 }
 
 /** 新建目录 */
-export function createFolder(parentId: string, name: string): Promise<unknown> {
+export function createFolder(parentId: string, name: string): Promise<PanDiskItem> {
   return request('POST', '/v1/directories/create', { name, parentId })
+}
+
+async function findFolder(parentId: string, name: string): Promise<string> {
+  const items = await listDir(parentId)
+  const found = items.find((item) => item.type === 'D' && item.name === name)
+  return found?.id ? String(found.id) : ''
+}
+
+/**
+ * 为一批目录上传创建带缓存的目录解析器。
+ * 输入文件的相对路径，返回其父目录 id；并发任务共享创建 Promise，避免重复建目录。
+ */
+export function createDirectoryResolver(rootId: string) {
+  const pending = new Map<string, Promise<string>>([['', Promise.resolve(rootId)]])
+
+  function ensureChild(parentId: string, name: string): Promise<string> {
+    return (async () => {
+      const existing = await findFolder(parentId, name)
+      if (existing) return existing
+
+      let createError: unknown = null
+      try {
+        const created = await createFolder(parentId, name)
+        const id = typeof created === 'string' ? created : created?.id
+        if (id) return String(id)
+      } catch (error) {
+        // 另一窗口/并发批次可能已抢先创建；重查后复用同名目录。
+        createError = error
+      }
+
+      const afterCreate = await findFolder(parentId, name)
+      if (afterCreate) return afterCreate
+      if (createError) throw createError
+      throw new Error(`创建目录「${name}」后未找到该目录`)
+    })()
+  }
+
+  function ensureDir(relativeDir: string): Promise<string> {
+    const cached = pending.get(relativeDir)
+    if (cached) return cached
+    const separator = relativeDir.lastIndexOf('/')
+    const parentPath = separator < 0 ? '' : relativeDir.slice(0, separator)
+    const name = separator < 0 ? relativeDir : relativeDir.slice(separator + 1)
+    const promise = ensureDir(parentPath)
+      .then((parentId) => ensureChild(parentId, name))
+      .catch((error) => {
+        // 创建失败时允许通过上传任务的“重试”重新发起，而非永久缓存失败。
+        if (pending.get(relativeDir) === promise) pending.delete(relativeDir)
+        throw error
+      })
+    pending.set(relativeDir, promise)
+    return promise
+  }
+
+  return (relativeFilePath: string): Promise<string> => {
+    const parts = relativeFilePath.split('/').filter(Boolean)
+    parts.pop()
+    return ensureDir(parts.join('/'))
+  }
 }
 
 /** 删除文件或目录 */
