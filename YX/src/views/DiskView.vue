@@ -949,8 +949,8 @@ function canOnlineEdit(f: DiskFile): boolean {
   return f.type === 'F' && !!f.ext && OFFICE_EXT.has(f.ext.toLowerCase())
 }
 
-/** 预览只对文档类有效：图片/压缩包等 `/v1/files/{id}/preview` 会返回 430601 */
-const PREVIEW_EXT = new Set([...OFFICE_EXT, 'pdf'])
+/** 预览只对文档类有效：图片/压缩包等 `/v1/files/{id}/preview` 会返回 430601；编辑集合已含 PDF。 */
+const PREVIEW_EXT = new Set(OFFICE_EXT)
 
 function canPreview(f: DiskFile): boolean {
   return f.type === 'F' && !!f.ext && PREVIEW_EXT.has(f.ext.toLowerCase())
