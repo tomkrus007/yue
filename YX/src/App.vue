@@ -22,6 +22,7 @@
 import { onMounted, onUnmounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { getCurrentWindow } from '@tauri-apps/api/window'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { useAuthStore } from './stores/auth'
 import { useImStore, type ChatSession } from './stores/im'
@@ -31,8 +32,13 @@ import { useUiStore } from './stores/ui'
 import { useUpdatesStore } from './stores/updates'
 import { useAiStore } from './stores/ai'
 import { startMailBadge, stopMailBadge } from './stores/mailUnread'
+import { startCalendarReminders, stopCalendarReminders } from './stores/calendarReminders'
 import { authService } from './services/auth'
 import { initNotificationClick, showMainWindow } from './services/notifications'
+import {
+  CALENDAR_REMINDER_ACTION_EVENT,
+  type CalendarReminderActionPayload,
+} from './services/calendarReminderWindow'
 import type { ContactEntry } from './services/contact-client'
 import type { PersistedMessage } from './services/im/store'
 import type { DiskFile } from './services/disk-client'
@@ -213,6 +219,7 @@ async function runUpdateCheck() {
 }
 
 let updateTimer: ReturnType<typeof setInterval> | null = null
+let unlistenReminderAction: UnlistenFn | null = null
 
 /** 定时检查：间隔来自设置（默认 1 小时），配置变化时重建定时器。 */
 function scheduleUpdateChecks() {
@@ -231,6 +238,26 @@ onMounted(async () => {
   if (!isMainWindow) return
   window.addEventListener('keydown', onGlobalSearchKey)
   window.addEventListener('keydown', onAiPanelKey)
+  // 独立日程提醒窗口点「查看日程」：唤起主窗口并跳到对应日程详情。
+  void listen<CalendarReminderActionPayload>(CALENDAR_REMINDER_ACTION_EVENT, (event) => {
+    const payload = event.payload
+    if (!payload || payload.action !== 'open') return
+    void showMainWindow()
+    if (!auth.isLoggedIn) return
+    const query: Record<string, string> = {}
+    if (payload.href) query.event = payload.href
+    if (typeof payload.startAt === 'number' && payload.startAt > 0) {
+      query.start = String(payload.startAt)
+    }
+    if (payload.collection) query.collection = payload.collection
+    void router.push({ path: '/calendar', query }).catch(() => {})
+  })
+    .then((unlisten) => {
+      unlistenReminderAction = unlisten
+    })
+    .catch(() => {
+      // 监听失败不影响主窗口启动
+    })
   // 点击系统通知：先唤起窗口，再跳到对应会话并定位到那条消息。
   // 通知只负责唤起，找不到目标（通知已被回收）时就把窗口带到前台。
   initNotificationClick((target) => {
@@ -264,6 +291,8 @@ onMounted(async () => {
     void ai.init().catch(() => {})
     // 邮件未读并入托盘/Dock 角标（与 IM 合并），后台定时增量同步 INBOX
     startMailBadge()
+    // 日程提醒：后台定时检查本地日程，到点为每个日程打开独立提醒窗口
+    startCalendarReminders()
     // 会议只登记事件监听，真正初始化等到用户点「发起/加入」
     void wemeet.start()
   }
@@ -279,7 +308,10 @@ watch(
   (logged) => {
     if (!isMainWindow) return
     if (logged) {
-      void prefs.load().then(() => im.start())
+      void prefs.load().then(() => {
+        im.start()
+        startCalendarReminders()
+      })
       void ai.init().catch(() => {})
       startMailBadge()
       void wemeet.start()
@@ -289,6 +321,7 @@ watch(
       ai.reset()
       im.stop()
       stopMailBadge()
+      stopCalendarReminders()
       // 退出登录：释放 SDK 并清掉该账号的会议缓存（与官方 cleanWeMeetCache 一致）
       wemeet.stop(true)
     }
@@ -312,5 +345,8 @@ watch(
 onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalSearchKey)
   window.removeEventListener('keydown', onAiPanelKey)
+  unlistenReminderAction?.()
+  unlistenReminderAction = null
+  stopCalendarReminders()
 })
 </script>

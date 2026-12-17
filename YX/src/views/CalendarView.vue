@@ -191,6 +191,12 @@
         </header>
         <div class="detail-body">
           <p class="when">{{ fullRange(selected) }}</p>
+          <p
+            v-if="!selected.allDay && selected.status !== 'CANCELLED' && prefs.calendarReminder"
+            class="line"
+          >
+            <span class="line-label">提醒</span>开始前 {{ reminderLabel }}
+          </p>
           <p v-if="selected.location" class="line"><span class="line-label">地点</span>{{ selected.location }}</p>
           <p v-if="selected.organizer" class="line"><span class="line-label">组织者</span>{{ selected.organizer }}</p>
           <p v-if="selected.rrule" class="line warn">循环日程 · 编辑会应用到整个系列</p>
@@ -395,10 +401,12 @@ import {
   type CalendarDay,
   type CalendarViewMode,
 } from '../services/calendarView'
+import { usePreferencesStore } from '../stores/preferences'
 
 const weekLabels = ['一', '二', '三', '四', '五', '六', '日']
 const route = useRoute()
 const router = useRouter()
+const prefs = usePreferencesStore()
 const account = ref<MailAccount | null>(loadAccount())
 const collections = ref<CalendarCollection[]>([])
 const collection = ref('')
@@ -446,6 +454,12 @@ const dayList = reactive({ open: false, x: 0, y: 0, date: new Date(), events: []
 const dayListLabel = computed(() => dayLabel(dayList.date))
 /** 填了参会人，主按钮就是「发送邀请」（保存 + iMIP）；否则只是「保存」。 */
 const formHasAttendees = computed(() => splitAddresses(form.attendees).length > 0)
+const reminderLabel = computed(() => {
+  const minutes = prefs.calendarReminderMinutes
+  if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60} 小时`
+  if (minutes > 60) return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分钟`
+  return `${minutes} 分钟`
+})
 
 const weekCells = computed(() => buildWeekDays(anchorDate.value, events.value))
 const monthCells = computed(() => buildMonthDays(anchorDate.value, events.value))

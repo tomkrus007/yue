@@ -10,6 +10,11 @@ import { SETTING_KEYS, settingsGetAll, settingsSet, type SettingView } from '../
 
 export type UpdateAction = 'badge' | 'prompt' | 'silent'
 
+/** 日程提前提醒分钟数：默认 15，范围 1–10080（7 天）。 */
+export const CALENDAR_REMINDER_MINUTES_DEFAULT = 15
+export const CALENDAR_REMINDER_MINUTES_MIN = 1
+export const CALENDAR_REMINDER_MINUTES_MAX = 10080
+
 /** 左侧导航栏可配置的图标（内置顺序即默认顺序）。 */
 export const NAV_ITEM_IDS = [
   'search',
@@ -90,6 +95,17 @@ export const usePreferencesStore = defineStore('preferences', () => {
   const downloadDirCustomized = computed(() => Boolean(items.value[SETTING_KEYS.downloadDir]?.value))
   const appOpenInBrowser = computed(() => effective(SETTING_KEYS.appOpenInBrowser) === '1')
   const autoCheckUpdates = computed(() => effective(SETTING_KEYS.autoCheckUpdates) !== '0')
+  const calendarReminder = computed(() => effective(SETTING_KEYS.calendarReminder) !== '0')
+  const calendarReminderMinutes = computed(() => {
+    const value = effective(SETTING_KEYS.calendarReminderMinutes)
+    if (value === null || value.trim() === '') return CALENDAR_REMINDER_MINUTES_DEFAULT
+    const raw = Number(value)
+    if (!Number.isFinite(raw)) return CALENDAR_REMINDER_MINUTES_DEFAULT
+    return Math.min(
+      CALENDAR_REMINDER_MINUTES_MAX,
+      Math.max(CALENDAR_REMINDER_MINUTES_MIN, Math.round(raw)),
+    )
+  })
 
   /** 归一化：忽略未知/重复 id，缺失的新图标按默认顺序追加并默认显示。 */
   function normalizeNavItems(raw: string | null): NavItemSetting[] {
@@ -169,6 +185,17 @@ export const usePreferencesStore = defineStore('preferences', () => {
     return update(SETTING_KEYS.autoCheckUpdates, enabled ? '1' : '0')
   }
 
+  function setCalendarReminder(enabled: boolean): Promise<void> {
+    return update(SETTING_KEYS.calendarReminder, enabled ? '1' : '0')
+  }
+
+  function setCalendarReminderMinutes(minutes: number): Promise<void> {
+    const next = Number.isFinite(minutes)
+      ? Math.min(CALENDAR_REMINDER_MINUTES_MAX, Math.max(CALENDAR_REMINDER_MINUTES_MIN, Math.round(minutes)))
+      : CALENDAR_REMINDER_MINUTES_DEFAULT
+    return update(SETTING_KEYS.calendarReminderMinutes, String(next))
+  }
+
   return {
     items,
     loaded,
@@ -194,5 +221,9 @@ export const usePreferencesStore = defineStore('preferences', () => {
     setDownloadDir,
     setAppOpenInBrowser,
     setAutoCheckUpdates,
+    calendarReminder,
+    calendarReminderMinutes,
+    setCalendarReminder,
+    setCalendarReminderMinutes,
   }
 })

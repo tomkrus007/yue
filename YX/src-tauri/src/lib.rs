@@ -14,6 +14,7 @@ mod component;
 mod app_window;
 mod compose_window;
 mod preview_window;
+mod calendar_reminder_window;
 mod im_store;
 mod mail;
 mod mail_rules;
@@ -244,6 +245,13 @@ pub fn run() {
                         .state::<preview_window::PreviewWindows>()
                         .forget();
                 }
+            } else if window.label().starts_with("calendar-reminder") {
+                if let tauri::WindowEvent::Destroyed = event {
+                    window
+                        .app_handle()
+                        .state::<calendar_reminder_window::CalendarReminderWindows>()
+                        .forget(window.label());
+                }
             }
         })
         .setup(|app| {
@@ -277,6 +285,7 @@ pub fn run() {
             app.manage(component::InstallState::default());
             app.manage(compose_window::ComposeWindows::default());
             app.manage(preview_window::PreviewWindows::default());
+            app.manage(calendar_reminder_window::CalendarReminderWindows::default());
             app.manage(store_upload::UploadSpool::default());
             app.manage(store_download::Downloads::default());
             app.manage(media_stream::MediaStreams::default());
@@ -388,6 +397,9 @@ pub fn run() {
             preview_window::image_preview_seed,
             preview_window::image_preview_close,
             preview_window::save_data_url,
+            calendar_reminder_window::calendar_reminder_open,
+            calendar_reminder_window::calendar_reminder_seed,
+            calendar_reminder_window::calendar_reminder_close,
             calendar::calendar_verify,
             calendar::calendar_sync,
             calendar::calendar_events,

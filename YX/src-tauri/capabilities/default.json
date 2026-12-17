@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window, mail compose and image preview windows",
-  "windows": ["main", "mail-compose*", "image-preview"],
+  "description": "Capability for the main window, mail compose, image preview and calendar reminder windows",
+  "windows": ["main", "mail-compose*", "image-preview", "calendar-reminder*"],
   "permissions": [
     "dialog:default",
     "core:default",

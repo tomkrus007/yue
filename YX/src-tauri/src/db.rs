@@ -30,8 +30,12 @@ pub const UPDATE_ACTION: &str = "ui.update_action";
 pub const UPDATE_CHECK_INTERVAL: &str = "ui.update_check_interval";
 /// 左侧导航栏图标顺序与显隐（JSON 数组 `[{"id":"chat","visible":true},...]`）；缺省按内置顺序全部显示。
 pub const NAV_ITEMS: &str = "ui.nav_items";
+/// 日程提醒：缺省（`1`）= 开启；`0` = 关闭。
+pub const CALENDAR_REMINDER: &str = "ui.calendar_reminder";
+/// 日程提前提醒时间（分钟）：缺省 `15`，范围 1–10080。
+pub const CALENDAR_REMINDER_MINUTES: &str = "ui.calendar_reminder_minutes";
 
-const KNOWN_KEYS: [&str; 12] = [
+const KNOWN_KEYS: [&str; 14] = [
     COMPONENT_URL,
     COMPONENT_CACHE_DIR,
     DOWNLOAD_DIR,
@@ -44,6 +48,8 @@ const KNOWN_KEYS: [&str; 12] = [
     UPDATE_ACTION,
     UPDATE_CHECK_INTERVAL,
     NAV_ITEMS,
+    CALENDAR_REMINDER,
+    CALENDAR_REMINDER_MINUTES,
 ];
 
 /// 数据库位置：系统应用数据目录，不在 `.app` 包内。
@@ -468,6 +474,8 @@ fn platform_default(app: &AppHandle, key: &str) -> Option<String> {
         AUTO_CHECK_UPDATES => "1".to_string(),
         UPDATE_ACTION => "prompt".to_string(),
         UPDATE_CHECK_INTERVAL => "1".to_string(),
+        CALENDAR_REMINDER => "1".to_string(),
+        CALENDAR_REMINDER_MINUTES => "15".to_string(),
         COMPONENT_URL => default_component_url()?,
         _ => return None,
     })
@@ -525,6 +533,18 @@ mod tests {
         assert_eq!(db.get(APP_OPEN_IN_BROWSER).as_deref(), Some("1"));
         db.set(APP_OPEN_IN_BROWSER, None).unwrap();
         assert_eq!(db.get(APP_OPEN_IN_BROWSER), None);
+    }
+
+    #[test]
+    fn accepts_calendar_reminder_settings() {
+        let db = Db::in_memory().unwrap();
+        db.set(CALENDAR_REMINDER, Some("0")).unwrap();
+        assert_eq!(db.get(CALENDAR_REMINDER).as_deref(), Some("0"));
+        db.set(CALENDAR_REMINDER_MINUTES, Some("30")).unwrap();
+        assert_eq!(db.get(CALENDAR_REMINDER_MINUTES).as_deref(), Some("30"));
+        db.set(CALENDAR_REMINDER_MINUTES, None).unwrap();
+        assert_eq!(db.get(CALENDAR_REMINDER_MINUTES), None);
+        assert!(db.set("ui.unknown_key", Some("1")).is_err());
     }
 
     #[test]
