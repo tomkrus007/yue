@@ -835,11 +835,15 @@ h4 {
   cursor: pointer;
 }
 .nav-config input[type='checkbox'] {
-  flex-shrink: 0;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  padding: 0;
   margin: 0;
   accent-color: var(--primary);
 }
 .nav-config label span {
+  flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
 }
