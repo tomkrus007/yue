@@ -468,7 +468,12 @@
           referrerpolicy="no-referrer"
           :srcdoc="reader.html"
         ></iframe>
-        <pre v-else class="mail-text">{{ selected.text || '（无正文）' }}</pre>
+        <pre v-else class="mail-text"><template v-for="(segment, index) in plainSegments" :key="index"><a
+          v-if="segment.href"
+          class="plain-link"
+          :href="segment.href"
+          @click.prevent="openMailLink(segment.href)"
+        >{{ segment.text }}</a><template v-else>{{ segment.text }}</template></template></pre>
       </article>
       <p v-else class="empty reader-empty">从左侧列表选择一封邮件查看详情</p>
     </section>
@@ -529,16 +534,6 @@
 
     <!-- 写信在独立窗口里进行（ComposeView），这里只负责组装预填内容 -->
 
-    <ConfirmDialog
-      :open="confirm.open"
-      :title="confirm.title"
-      :message="confirm.message"
-      :ok-text="confirm.okText"
-      danger
-      @close="confirm.open = false"
-      @confirm="onConfirm"
-    />
-
     <MailFoldersDialog
       :open="folderDialog.open"
       :account="account"
@@ -584,7 +579,6 @@ import SignatureEditor from '../components/SignatureEditor.vue'
 import MailAddresses from '../components/MailAddresses.vue'
 import MailFoldersDialog from '../components/MailFoldersDialog.vue'
 import MailRulesDialog from '../components/MailRulesDialog.vue'
-import ConfirmDialog from '../components/ConfirmDialog.vue'
 import {
   MAIL_DEFAULTS,
   deriveMailAccount,
@@ -660,6 +654,7 @@ import {
 } from '../services/mailView'
 import { loadCreds } from '../services/credentials'
 import { splitAddressList } from '../services/mailAddressBook'
+import { splitTextLinks } from '../services/im/autolink'
 import {
   COMPOSE_RESULT_EVENT,
   openComposeWindow,
@@ -724,6 +719,8 @@ const selectedSeen = ref(true)
 const mailFrame = ref<HTMLIFrameElement | null>(null)
 /** 读信正文：净化后的 HTML + 本次渲染的 postMessage token。 */
 const reader = ref({ html: '', token: '' })
+/** 纯文本正文的链接分段：URL 在 `<pre>` 里也直接可点。 */
+const plainSegments = computed(() => splitTextLinks(selected.value?.text || '（无正文）'))
 /** 正文链接的右键菜单（原生菜单的打开动作在沙箱 iframe 里不生效）。 */
 const linkMenu = reactive({ open: false, x: 0, y: 0, href: '' })
 /** 会议邀请提示里能跳转的本地日程；只有已回写/已导入/本地已有的动作才有对应事件。 */
@@ -770,14 +767,6 @@ const outboxBusy = ref('')
 const outboxFocus = ref('')
 /** 列表多选：值是 `mailbox:uid`。 */
 const selection = ref<Set<string>>(new Set())
-/** 批量删除 / 清空垃圾箱的二次确认。 */
-const confirm = reactive({
-  open: false,
-  action: null as (() => void) | null,
-  title: '',
-  message: '',
-  okText: '确认',
-})
 /** 写信窗口的错误由窗口自己展示，主面板只保留自己的提示。 */
 let pollTimer: ReturnType<typeof setInterval> | undefined
 /** 写信窗口回传结果的事件解绑函数。 */
@@ -1113,7 +1102,7 @@ function onListClick(event: MouseEvent) {
 function onListKeydown(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229) return
   if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
-  if (confirm.open || setup.open || folderDialog.open || rulesDialog.open || linkMenu.open) return
+  if (setup.open || folderDialog.open || rulesDialog.open || linkMenu.open) return
   if (
     event.target instanceof Element &&
     event.target.closest('input, textarea, select, button, [contenteditable], [role="dialog"]')
@@ -1530,7 +1519,6 @@ async function openFolder(name: string) {
   activeThreadKey.value = ''
   cancelPendingBody()
   clearSelection()
-  confirm.open = false
   // 记住当前账号停留的文件夹，重启后优先恢复。
   if (account.value) {
     localStorage.setItem(`yx.mail.mailbox.${account.value.email.toLowerCase()}`, name)
@@ -1865,7 +1853,8 @@ watch(
   { immediate: true },
 )
 
-async function openMailLink(href: string) {
+async function openMailLink(href: string | null) {
+  if (!href) return
   clearTips()
   try {
     await openUrl(href)
@@ -2014,43 +2003,18 @@ async function moveSelected() {
   }
 }
 
+/**
+ * 删除邮件：草稿箱、已发送、已删除等文件夹都直接执行，不再弹确认弹窗；
+ * 真正执行仍由 `deleteMailKeys` 按文件夹合并 UID 批量处理。
+ */
 function requestDelete(keys: string[]) {
-  if (!keys.length || operating.value || confirm.open) return
-  const inbox = folders.value.find((folder) =>
-    folder.name.toUpperCase() === 'INBOX' || folder.display === '收件箱' ||
-    folder.attributes.some((attribute) => attribute.toLowerCase() === '\\inbox'),
-  )?.name ?? 'INBOX'
-  const localDraftKeys = new Set(drafts.value.map((draft) => draftKey(draft.id)))
-  const trash = new Set(folders.value.filter(isTrashFolder).map((folder) => folder.name))
-  if (keys.every((key) => {
-    const box = key.slice(0, key.lastIndexOf(':'))
-    return localDraftKeys.has(key) || box === inbox || trash.has(box)
-  })) {
-    void deleteMailKeys(keys)
-    return
-  }
-  confirm.action = () => void deleteMailKeys(keys)
-  confirm.title = '删除邮件'
-  confirm.message = keys.some((key) => key.startsWith(`${LOCAL_ARCHIVE}:`))
-    ? `确定从本地归档删除这 ${keys.length} 封邮件吗？此操作不可恢复。`
-    : `确定删除这 ${keys.length} 封邮件吗？`
-  confirm.okText = '删除'
-  confirm.open = true
+  if (!keys.length || operating.value) return
+  void deleteMailKeys(keys)
 }
 
 function askClearTrash() {
-  confirm.action = () => void clearTrash()
-  confirm.title = '清空垃圾箱'
-  confirm.message = '确定清空「已删除」文件夹吗？此操作不可恢复。'
-  confirm.okText = '清空'
-  confirm.open = true
-}
-
-function onConfirm() {
-  const action = confirm.action
-  confirm.open = false
-  confirm.action = null
-  action?.()
+  if (operating.value) return
+  void clearTrash()
 }
 
 /** 每个文件夹用一个 UID 集合删除，行内按钮只处理传入的邮件。 */
@@ -3072,6 +3036,10 @@ onUnmounted(() => {
   flex: 1; min-height: 0; margin: 0; padding: 16px; overflow: auto;
   font: 13px/1.7 -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif;
   white-space: pre-wrap; word-break: break-word;
+}
+.plain-link {
+  color: var(--link); text-decoration: underline; text-underline-offset: 2px;
+  word-break: break-all; cursor: pointer;
 }
 .ghost { padding: 4px 10px; font-size: 12px; border: 1px solid var(--border); border-radius: 6px; color: var(--text); background: var(--surface); }
 .ghost:hover { background: var(--hover); }
