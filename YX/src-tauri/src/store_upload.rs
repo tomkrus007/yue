@@ -8,7 +8,7 @@
 //! 所以这里把整条链路放到 Rust：前端按 8MB 分片把字节写进临时文件，
 //! 再由 Rust 流式读这个文件发 multipart 请求，内存占用与文件大小无关。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,96 @@ pub struct UploadProgress {
 pub struct UploadResponse {
     pub status: u16,
     pub text: String,
+}
+
+/// 本地目录扫描结果。只返回路径与元数据，不把文件内容读进 WebView。
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalUploadEntry {
+    pub path: String,
+    pub name: String,
+    pub relative_path: String,
+    pub size: u64,
+}
+
+fn path_name(path: &Path) -> Result<String, String> {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| format!("无法识别文件名：{}", path.display()))
+}
+
+fn push_local_file(
+    path: &Path,
+    relative_path: String,
+    size: u64,
+    out: &mut Vec<LocalUploadEntry>,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<(), String> {
+    if !seen.insert(path.to_path_buf()) {
+        return Ok(());
+    }
+    out.push(LocalUploadEntry {
+        path: path.to_string_lossy().into_owned(),
+        name: path_name(path)?,
+        relative_path,
+        size,
+    });
+    Ok(())
+}
+
+fn scan_local_dir(
+    dir: &Path,
+    relative_dir: &str,
+    out: &mut Vec<LocalUploadEntry>,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("读取目录「{}」失败：{e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("读取目录「{}」失败：{e}", dir.display()))?;
+        let path = entry.path();
+        // 不跟随目录符号链接，避免循环递归；其它特殊文件也不上传。
+        let metadata = entry
+            .metadata()
+            .map_err(|e| format!("读取文件信息「{}」失败：{e}", path.display()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let relative_path = if relative_dir.is_empty() {
+            name
+        } else {
+            format!("{relative_dir}/{name}")
+        };
+        if metadata.is_dir() {
+            scan_local_dir(&path, &relative_path, out, seen)?;
+        } else if metadata.is_file() {
+            push_local_file(&path, relative_path, metadata.len(), out, seen)?;
+        }
+    }
+    Ok(())
+}
+
+/// 递归扫描用户选择的路径；目录本身作为相对路径的第一级保留下来。
+#[tauri::command]
+pub async fn store_upload_scan(paths: Vec<String>) -> Result<Vec<LocalUploadEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in paths {
+            let path = PathBuf::from(raw);
+            let metadata = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("读取「{}」失败：{e}", path.display()))?;
+            let name = path_name(&path)?;
+            if metadata.is_dir() {
+                scan_local_dir(&path, &name, &mut out, &mut seen)?;
+            } else if metadata.is_file() {
+                push_local_file(&path, name, metadata.len(), &mut out, &mut seen)?;
+            }
+        }
+        out.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("扫描目录失败：{e}"))?
 }
 
 #[derive(Default)]
@@ -203,6 +293,30 @@ pub async fn store_upload_commit(
     state: State<'_, UploadSpool>,
 ) -> Result<UploadResponse, String> {
     let path = lookup(&state, &id)?;
+    let progress = on_progress.clone();
+    let notify = Arc::new(move |sent: u64, total: u64| {
+        let _ = progress.send(UploadProgress { sent, total });
+    });
+    post_multipart(&path, &url, &token, &file_name, notify).await
+}
+
+/// 目录上传直接读取用户选择的本地文件，省去“WebView 分片 → 临时文件”的往返。
+/// 与分片上传共用流式 multipart 实现，文件内容不会经过 JS/IPC。
+#[tauri::command]
+pub async fn store_upload_path(
+    path: String,
+    url: String,
+    token: String,
+    file_name: String,
+    on_progress: Channel<UploadProgress>,
+) -> Result<UploadResponse, String> {
+    let path = PathBuf::from(path);
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("读取本地文件失败：{e}"))?;
+    if !metadata.is_file() {
+        return Err("上传路径不是文件".into());
+    }
     let progress = on_progress.clone();
     let notify = Arc::new(move |sent: u64, total: u64| {
         let _ = progress.send(UploadProgress { sent, total });
