@@ -448,6 +448,12 @@
   注入桥脚本前必须净化邮件 HTML（`src/services/mailReader.ts`），否则等于执行邮件里的脚本。
   另外，沙箱里不做 `allow-popups` 时 `target=_blank` 和原生右键「Open Link in New Window」
   都不会有反应，宿主只能自己接管点击与右键菜单。
+- **打包版 CSP 会忽略 `'unsafe-inline'`**：Tauri 构建时会把 dist 里每个 JS 产物的
+  `'sha256-...'` 追加进响应头的 `script-src`；按 CSP 规则，`script-src` 一旦出现 hash/nonce，
+  `'unsafe-inline'` 就整体失效。开发时（dev URL 没这条响应头）邮件正文的桥脚本能跑，打包后
+  却被静默拦截，表现为点链接/右键都只弹原生菜单、什么也不发生。桥脚本因此不能带每次渲染的
+  token 插值，必须是固定文本（token 放在 `body[data-yx-mail-token]` 里），并把这段固定脚本的
+  sha256 写进 `src-tauri/tauri.conf.json` 的 `script-src`；改桥脚本文本必须同步重算 hash。
 - **独立窗口里的右键菜单必须自绘**：图片预览窗口（`image-preview`）没有系统菜单栏，
   WebView 自带的右键菜单（复制/存储图片等）在这里不可靠，⌘C 之类的快捷键也没人转发。
   凡是开在独立窗口里的页面，右键菜单一律用前端 DOM 菜单实现（配遮罩层防穿透），并在
