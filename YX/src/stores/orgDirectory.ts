@@ -56,6 +56,9 @@ const CACHE_KEY = 'tree'
 const CACHE_VERSION = 2
 const EXPANDED_KEY = 'orgDirectory.expanded'
 const PAGE_SIZE = 800
+/** 原版 otherOtherEnterpriseTree 调 suborgs 时使用 limit=500，避开服务端默认 10 条。 */
+const SUBORG_PAGE_SIZE = 500
+const MAX_SUBORG_PAGES = 1000
 const MAX_DEPT_HITS = 200
 
 function messageOf(error: unknown): string {
@@ -431,7 +434,7 @@ export const useOrgDirectoryStore = defineStore('orgDirectory', () => {
     initialized.value = false
   }
 
-  /** 拉某个部门的直属子部门（权威层级，能补全全量列表里缺失的中间机构）。 */
+  /** 拉某个部门的全部直属子部门（权威层级，能补全全量列表里缺失的中间机构）。 */
   async function loadChildren(orgId: string, force = false): Promise<void> {
     if (!orgId || childrenLoading.value[orgId]) return
     if (isChildrenLoaded(orgId) && !force) return
@@ -440,21 +443,49 @@ export const useOrgDirectoryStore = defineStore('orgDirectory', () => {
     try {
       const base = uamBase()
       if (!base) throw new Error('缺少 UAM 服务地址，请重新登录')
-      const json = await httpJson<any>(
-        base + '/v2/organizations/' + encodeURIComponent(orgId) + '/suborgs',
-      )
-      if (json && typeof json.code === 'number' && json.code !== 200) {
-        throw new Error(json.message || `子部门接口返回 code=${json.code}`)
-      }
       const list: OrgUnit[] = []
       const seen = new Set<string>()
-      for (const raw of pickList(json)) {
-        // suborgs 的 parentId 是空的，父级就是当前部门
-        const unit = toUnit(raw, orgId)
-        if (!unit || seen.has(unit.id) || unit.id === orgId) continue
-        seen.add(unit.id)
-        unit.parentId = orgId
-        list.push(unit)
+      let offset = 1
+      for (let page = 0; page < MAX_SUBORG_PAGES; page += 1) {
+        const query = new URLSearchParams({
+          offset: String(offset),
+          limit: String(SUBORG_PAGE_SIZE),
+        })
+        const json = await httpJson<any>(
+          base +
+            '/v2/organizations/' +
+            encodeURIComponent(orgId) +
+            '/suborgs?' +
+            query.toString(),
+        )
+        if (json && typeof json.code === 'number' && json.code !== 200) {
+          throw new Error(json.message || `子部门接口返回 code=${json.code}`)
+        }
+        const rawList = pickList(json)
+        if (!rawList.length) break
+        let freshCount = 0
+        for (const raw of rawList) {
+          // suborgs 的 parentId 是空的，父级就是当前部门
+          const unit = toUnit(raw, orgId)
+          if (!unit || seen.has(unit.id) || unit.id === orgId) continue
+          seen.add(unit.id)
+          unit.parentId = orgId
+          list.push(unit)
+          freshCount += 1
+        }
+        // 服务端忽略 offset 时会反复返回同一页，不能靠 total 无限追下去。
+        if (!freshCount) break
+
+        const rawHasMore =
+          json?.hasMore ?? json?.data?.hasMore ?? json?.hasNext ?? json?.data?.hasNext
+        const hasMore = rawHasMore === true || rawHasMore === 1 || rawHasMore === 'true'
+        const explicitlyDone = rawHasMore === false || rawHasMore === 0 || rawHasMore === 'false'
+        if (explicitlyDone) break
+        const total = Number(json?.total ?? json?.count ?? json?.data?.total)
+        const hasTotal = Number.isFinite(total) && total >= 0
+        if (hasTotal && list.length >= total) break
+        if (!hasTotal && !hasMore && rawList.length < SUBORG_PAGE_SIZE) break
+        offset += rawList.length
       }
       childrenCache.value = { ...childrenCache.value, [orgId]: list }
     } catch (e) {
