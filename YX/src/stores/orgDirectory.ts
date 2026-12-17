@@ -445,12 +445,11 @@ export const useOrgDirectoryStore = defineStore('orgDirectory', () => {
       if (!base) throw new Error('缺少 UAM 服务地址，请重新登录')
       const list: OrgUnit[] = []
       const seen = new Set<string>()
-      let offset = 1
+      let offset = 0
       for (let page = 0; page < MAX_SUBORG_PAGES; page += 1) {
-        const query = new URLSearchParams({
-          offset: String(offset),
-          limit: String(SUBORG_PAGE_SIZE),
-        })
+        // 原版首请求只带 limit=500；offset 从 0 起始，仅在响应明确表示还有下一页时追加。
+        const query = new URLSearchParams({ limit: String(SUBORG_PAGE_SIZE) })
+        if (page > 0) query.set('offset', String(offset))
         const json = await httpJson<any>(
           base +
             '/v2/organizations/' +
@@ -483,8 +482,7 @@ export const useOrgDirectoryStore = defineStore('orgDirectory', () => {
         if (explicitlyDone) break
         const total = Number(json?.total ?? json?.count ?? json?.data?.total)
         const hasTotal = Number.isFinite(total) && total >= 0
-        if (hasTotal && list.length >= total) break
-        if (!hasTotal && !hasMore && rawList.length < SUBORG_PAGE_SIZE) break
+        if (!hasMore && (!hasTotal || list.length >= total)) break
         offset += rawList.length
       }
       childrenCache.value = { ...childrenCache.value, [orgId]: list }
