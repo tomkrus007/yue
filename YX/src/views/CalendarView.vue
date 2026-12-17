@@ -4,7 +4,7 @@
 
     <aside class="calendar-sidebar">
       <div class="sidebar-create">
-        <button class="primary create-button" :disabled="!account" @click="openCreate(anchorDate)">
+        <button class="primary create-button" :disabled="!account" @click="openCreate(createDate)">
           <span>＋</span> 新建日程
         </button>
       </div>
@@ -96,7 +96,13 @@
             v-for="cell in cells"
             :key="cell.key"
             class="day"
-            :class="{ dim: !cell.inMonth, today: cell.isToday, weekend: cell.weekend }"
+            :class="{
+              dim: !cell.inMonth,
+              today: cell.isToday,
+              selected: cell.key === selectedDay,
+              weekend: cell.weekend,
+            }"
+            @click="selectDay(cell)"
             @contextmenu.prevent="openDayMenu($event, cell.date)"
             @dblclick="createFromDoubleClick($event, cell.date)"
           >
@@ -129,7 +135,7 @@
               :class="{ allday: event.allDay, declined: event.status === 'CANCELLED' }"
               :style="eventColorStyle(event)"
               :title="`${event.summary}${event.location ? ' @ ' + event.location : ''}`"
-              @click.stop="select(event)"
+              @click.stop="selectCellEvent(cell, event)"
               @dblclick.stop
               @contextmenu.prevent.stop
             >
@@ -191,7 +197,12 @@
           <p v-if="selected.status === 'CANCELLED'" class="line warn">该日程已被组织者取消</p>
           <section v-if="selected.description" class="detail-section">
             <h5>说明</h5>
-            <p class="desc">{{ selected.description }}</p>
+            <p class="desc"><template v-for="(segment, index) in descriptionSegments" :key="index"><a
+              v-if="segment.href"
+              class="desc-link"
+              :href="segment.href"
+              @click.prevent="openDescriptionLink(segment.href)"
+            >{{ segment.text }}</a><template v-else>{{ segment.text }}</template></template></p>
           </section>
           <section v-if="selected.attendees.length" class="detail-section attendees">
             <h5>参会人（{{ selected.attendees.length }}）</h5>
@@ -200,9 +211,6 @@
               <span class="state">{{ partstatLabel(person.partstat) }}</span>
             </div>
           </section>
-          <p v-if="!isOrganizer" class="forward-hint">
-            这是别人发来的日程。接受或拒绝会用邮件回复组织者（下方按钮）；需要把会议转给别人时用「转发」。
-          </p>
         </div>
         <footer class="detail-foot">
           <p v-if="canCancel" class="foot-hint">撤销会通知 {{ cancelTargets }} 位参会人</p>
@@ -345,12 +353,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import { openUrl } from '@tauri-apps/plugin-opener'
 import SideNav from '../components/SideNav.vue'
 import AppIcon from '../components/AppIcon.vue'
 import RecipientField from '../components/RecipientField.vue'
 import MiniCalendar from '../components/calendar/MiniCalendar.vue'
 import WeekGrid from '../components/calendar/WeekGrid.vue'
 import { loadAccount, type MailAccount } from '../services/mail'
+import { splitTextLinks } from '../services/im/autolink'
 import {
   calendarCancel,
   calendarCreate,
@@ -395,6 +405,8 @@ const collection = ref('')
 const events = ref<CalendarEvent[]>([])
 const selected = ref<CalendarEvent | null>(null)
 const anchorDate = ref(new Date())
+/** 月视图当前选中的日期（橙色框跟随它；侧栏「新建日程」也按它预填）。 */
+const selectedDay = ref(formatDay(new Date()))
 const miniMonth = ref(new Date(new Date().getFullYear(), new Date().getMonth(), 1))
 const mode = ref<CalendarViewMode>(readViewMode())
 const error = ref('')
@@ -437,6 +449,19 @@ const formHasAttendees = computed(() => splitAddresses(form.attendees).length > 
 
 const weekCells = computed(() => buildWeekDays(anchorDate.value, events.value))
 const monthCells = computed(() => buildMonthDays(anchorDate.value, events.value))
+/** 详情「说明」里的裸链接也渲染成可点击锚点。 */
+const descriptionSegments = computed(() => splitTextLinks(selected.value?.description || ''))
+/** 月视图「新建日程」用选中单元格的日期，其它视图沿用当前锚点日期。 */
+const createDate = computed(() => {
+  if (mode.value !== 'month') return anchorDate.value
+  return dayFromKey(selectedDay.value) ?? anchorDate.value
+})
+
+function dayFromKey(key: string): Date | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key)
+  if (!match) return null
+  return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]))
+}
 /** 当月实际需要的周数（4–6）：5 周就能放下时不必留第 6 行。 */
 const monthRows = computed(() => {
   const list = monthCells.value
@@ -719,16 +744,24 @@ function selectCollection(href: string): void {
 function shiftMonth(delta: number): void {
   if (mode.value === 'week') {
     anchorDate.value = addDays(anchorDate.value, delta * 7)
+    selectedDay.value = formatDay(anchorDate.value)
   } else {
-    anchorDate.value = new Date(anchorDate.value.getFullYear(), anchorDate.value.getMonth() + delta, 1)
+    const next = new Date(anchorDate.value.getFullYear(), anchorDate.value.getMonth() + delta, 1)
+    anchorDate.value = next
+    const today = new Date()
+    selectedDay.value = formatDay(
+      today.getFullYear() === next.getFullYear() && today.getMonth() === next.getMonth() ? today : next,
+    )
   }
   miniMonth.value = new Date(anchorDate.value.getFullYear(), anchorDate.value.getMonth(), 1)
   void load()
 }
 
 function goToday(): void {
-  anchorDate.value = new Date()
-  miniMonth.value = new Date(anchorDate.value.getFullYear(), anchorDate.value.getMonth(), 1)
+  const today = new Date()
+  anchorDate.value = today
+  selectedDay.value = formatDay(today)
+  miniMonth.value = new Date(today.getFullYear(), today.getMonth(), 1)
   void load()
 }
 
@@ -736,12 +769,24 @@ function setMode(next: CalendarViewMode): void {
   if (mode.value === next) return
   mode.value = next
   saveViewMode(next)
+  if (next === 'month') {
+    const current = dayFromKey(selectedDay.value)
+    const anchor = anchorDate.value
+    if (
+      !current ||
+      current.getFullYear() !== anchor.getFullYear() ||
+      current.getMonth() !== anchor.getMonth()
+    ) {
+      selectedDay.value = formatDay(anchor)
+    }
+  }
   void nextTick(measureChipCapacity)
   void load()
 }
 
 function pickMiniDate(date: Date): void {
   anchorDate.value = date
+  selectedDay.value = formatDay(date)
   miniMonth.value = new Date(date.getFullYear(), date.getMonth(), 1)
   void load()
 }
@@ -767,12 +812,30 @@ function closeDetail(): void {
   selected.value = null
 }
 
+/** 月视图点选日期单元格：橙色选中状态跟随它，而不是固定「今天」。 */
+function selectDay(cell: CalendarDay): void {
+  selectedDay.value = cell.key
+}
+
+function selectCellEvent(cell: CalendarDay, event: CalendarEvent): void {
+  selectedDay.value = cell.key
+  select(event)
+}
+
+function openDescriptionLink(href: string | null): void {
+  if (!href) return
+  void openUrl(href).catch(() => {
+    error.value = '打开链接失败，请重试'
+  })
+}
+
 /** 展开某天被折叠的日程：浮层里列全，点哪条就选中哪条。 */
 function openDayList(event: MouseEvent, cell: CalendarDay): void {
   menu.open = false
   dayList.open = true
   dayList.date = cell.date
   dayList.events = cell.events
+  selectedDay.value = cell.key
   const width = 280
   const height = Math.min(360, 48 + cell.events.length * 32)
   dayList.x = Math.min(event.clientX, window.innerWidth - width - 12)
@@ -785,11 +848,13 @@ function closeDayList(): void {
 
 function pickDayEvent(event: CalendarEvent): void {
   dayList.open = false
+  selectedDay.value = formatDay(dayList.date)
   select(event)
 }
 
 function openDayMenu(event: MouseEvent, date: Date): void {
   if (!account.value) return
+  selectedDay.value = formatDay(date)
   dayList.open = false
   menu.open = true
   menu.date = date
@@ -809,10 +874,12 @@ function createFromMenu(): void {
 
 function createFromDoubleClick(event: MouseEvent, date: Date): void {
   if ((event.target as HTMLElement).closest('button')) return
+  selectedDay.value = formatDay(date)
   openCreate(date)
 }
 
 function openCreate(date: Date): void {
+  if (mode.value === 'month') selectedDay.value = formatDay(date)
   openCreateAt(date, 9 * 60, false)
 }
 
@@ -1064,6 +1131,7 @@ function applyEventDeepLink(): boolean {
   const found = findDeepLinkEvent(href, uid, Number(route.query.start || 0))
   if (!found) return false
   select(found)
+  selectedDay.value = formatDay(new Date(found.startAt))
   void router.replace({ path: '/calendar' })
   return true
 }
@@ -1074,6 +1142,7 @@ function goToDeepLinkMonth(): void {
   const date = new Date(start)
   if (Number.isNaN(date.getTime())) return
   anchorDate.value = date
+  selectedDay.value = formatDay(date)
   miniMonth.value = new Date(date.getFullYear(), date.getMonth(), 1)
 }
 
@@ -1488,6 +1557,7 @@ button:disabled {
   padding: 4px 5px;
   overflow: hidden;
   background: var(--surface);
+  cursor: pointer;
 }
 .day.dim {
   background: color-mix(in srgb, var(--panel) 72%, var(--surface));
@@ -1496,11 +1566,11 @@ button:disabled {
   color: var(--text-muted);
   opacity: 0.58;
 }
-.day.weekend:not(.today) .day-num {
+.day.weekend:not(.today):not(.selected) .day-num {
   color: var(--text-muted);
 }
-.day.today {
-  box-shadow: inset 0 0 0 1px var(--primary);
+.day.selected {
+  box-shadow: inset 0 0 0 2px var(--primary);
 }
 .day-head {
   display: flex;
@@ -1520,7 +1590,11 @@ button:disabled {
   color: var(--text);
   font-size: 12px;
 }
-.day.today .day-num {
+.day.today:not(.selected) .day-num {
+  color: var(--primary);
+  font-weight: 600;
+}
+.day.selected .day-num {
   background: var(--primary);
   color: #fff;
   font-weight: 600;
@@ -1798,6 +1872,17 @@ button:disabled {
   color: var(--text);
   line-height: 1.7;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.desc-link {
+  color: var(--link);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  word-break: break-all;
+  cursor: pointer;
+}
+.desc-link:hover {
+  color: var(--primary-hover);
 }
 .attendee {
   display: flex;
@@ -1813,14 +1898,6 @@ button:disabled {
 .state {
   flex-shrink: 0;
   color: var(--text-muted);
-}
-.forward-hint {
-  margin: 18px 0 0;
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
-  color: var(--text-muted);
-  font-size: 12px;
-  line-height: 1.6;
 }
 .detail-foot {
   flex-shrink: 0;

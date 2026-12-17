@@ -10,6 +10,7 @@
  */
 
 import { textToHtml } from './mailHtml'
+import { splitTextLinks } from './im/autolink'
 
 /** 整体丢弃的标签：能执行代码、加载别的文档或改掉整篇文档的都不要。 */
 const DROP_TAGS = new Set([
@@ -89,6 +90,51 @@ function linkBridge(token: string): string {
 })();`
 }
 
+/** 不把文字再包成链接的容器：已有链接、脚本、样式和表单文本。 */
+const NO_LINKIFY_TAGS = new Set(['A', 'SCRIPT', 'STYLE', 'TEXTAREA', 'TITLE', 'OPTION'])
+
+/**
+ * 把正文里裸露的 URL 文本转成 `<a>`（很多通知邮件只写网址不给 href）。
+ *
+ * 只改文本节点，已有链接和标签结构不动；点这些新锚点仍由链接桥统一回传宿主。
+ */
+function linkifyTextNodes(doc: Document): void {
+  if (!doc.body) return
+  const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT)
+  const textNodes: Text[] = []
+  while (walker.nextNode()) textNodes.push(walker.currentNode as Text)
+  for (const node of textNodes) {
+    const parent = node.parentElement
+    if (!parent) continue
+    let ancestor: Element | null = parent
+    let skip = false
+    while (ancestor) {
+      if (NO_LINKIFY_TAGS.has(ancestor.tagName.toUpperCase())) {
+        skip = true
+        break
+      }
+      ancestor = ancestor.parentElement
+    }
+    if (skip) continue
+    const segments = splitTextLinks(node.nodeValue ?? '')
+    if (!segments.some((segment) => segment.href)) continue
+    const fragment = doc.createDocumentFragment()
+    for (const segment of segments) {
+      if (!segment.href) {
+        fragment.appendChild(doc.createTextNode(segment.text))
+        continue
+      }
+      const anchor = doc.createElement('a')
+      anchor.setAttribute('href', segment.href)
+      anchor.setAttribute('target', '_blank')
+      anchor.setAttribute('rel', 'noopener noreferrer')
+      anchor.textContent = segment.text
+      fragment.appendChild(anchor)
+    }
+    node.parentNode?.replaceChild(fragment, node)
+  }
+}
+
 /** 去掉正文里能执行的东西；排版标签、`<style>` 和内嵌图片都保留，尽量不改观感。 */
 function stripUnsafe(doc: Document) {
   for (const element of Array.from(doc.querySelectorAll('*'))) {
@@ -130,6 +176,7 @@ export function prepareReaderHtml(html: string, token: string): string {
     return `<!doctype html><html><body>${textToHtml(String(html))}<script>${bridge}</script></body></html>`
   }
   stripUnsafe(doc)
+  linkifyTextNodes(doc)
   const body = doc.body ?? doc.documentElement
   const script = doc.createElement('script')
   script.textContent = bridge
