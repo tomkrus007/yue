@@ -453,6 +453,8 @@ pub fn run() {
             store_upload::store_upload_begin,
             store_upload::store_upload_chunk,
             store_upload::store_upload_commit,
+            store_upload::store_upload_path,
+            store_upload::store_upload_scan,
             store_upload::store_upload_cancel,
             store_download::attachment_download_begin,
             store_download::attachment_download_chunk,

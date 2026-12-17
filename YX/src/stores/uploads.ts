@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { ref } from 'vue'
-import { uploadFileToDir } from '../services/disk-upload'
+import { uploadFileToDir, uploadLocalFileToDir, type LocalUploadEntry } from '../services/disk-upload'
+import { createDirectoryResolver } from '../services/disk-pan'
 
 export type UploadStatus = 'queued' | 'uploading' | 'saving' | 'done' | 'error'
 
@@ -9,7 +10,10 @@ export interface UploadTask {
   name: string
   dirId: string
   dirLabel: string
-  file: File
+  file?: File
+  localFile?: LocalUploadEntry
+  /** 目录上传按需逐级建目录；同批任务共享缓存 */
+  resolveDirId?: () => Promise<string>
   status: UploadStatus
   /** 上传进度 0-100 */
   progress: number
@@ -49,6 +53,64 @@ export const useUploadStore = defineStore('uploads', () => {
     pump()
   }
 
+  /** 拖入目录时按相对路径逐级建目录，文件仍走现有 File 分片上传链路。 */
+  function enqueueWithPaths(
+    items: { file: File; relativePath: string }[],
+    dirId: string,
+    dirLabel: string,
+    onSettled?: () => void,
+  ) {
+    if (!items.length) return
+    if (!dirId) throw new Error('请先进入一个目录')
+    const resolveDirectory = createDirectoryResolver(dirId)
+    for (const { file, relativePath } of items) {
+      const rel = relativePath || file.name
+      tasks.value.push({
+        id: `u${Date.now()}-${++seq}`,
+        name: rel,
+        dirId,
+        dirLabel,
+        file,
+        resolveDirId: () => resolveDirectory(rel),
+        status: 'queued',
+        progress: 0,
+        error: '',
+        onSettled,
+      })
+    }
+    visible.value = true
+    collapsed.value = false
+    pump()
+  }
+
+  function enqueueLocal(
+    files: LocalUploadEntry[],
+    dirId: string,
+    dirLabel: string,
+    onSettled?: () => void,
+  ) {
+    if (!files.length) return
+    if (!dirId) throw new Error('请先进入一个目录')
+    const resolveDirectory = createDirectoryResolver(dirId)
+    for (const file of files) {
+      tasks.value.push({
+        id: `u${Date.now()}-${++seq}`,
+        name: file.relativePath,
+        dirId,
+        dirLabel,
+        localFile: file,
+        resolveDirId: () => resolveDirectory(file.relativePath),
+        status: 'queued',
+        progress: 0,
+        error: '',
+        onSettled,
+      })
+    }
+    visible.value = true
+    collapsed.value = false
+    pump()
+  }
+
   function pump() {
     while (active < MAX_CONCURRENT) {
       const task = tasks.value.find((t) => t.status === 'queued')
@@ -63,10 +125,23 @@ export const useUploadStore = defineStore('uploads', () => {
     task.error = ''
     active += 1
     try {
-      await uploadFileToDir(task.file, task.dirId, (pct) => {
+      const onProgress = (pct: number) => {
         task.progress = Math.min(99, pct)
         if (pct >= 100) task.status = 'saving'
-      })
+      }
+      if (task.localFile) {
+        const targetDirId = task.resolveDirId
+          ? await task.resolveDirId()
+          : task.dirId
+        await uploadLocalFileToDir(task.localFile, targetDirId, onProgress)
+      } else if (task.file) {
+        const targetDirId = task.resolveDirId
+          ? await task.resolveDirId()
+          : task.dirId
+        await uploadFileToDir(task.file, targetDirId, onProgress)
+      } else {
+        throw new Error('上传文件不存在')
+      }
       task.status = 'done'
       task.progress = 100
       task.onSettled?.()
@@ -131,6 +206,8 @@ export const useUploadStore = defineStore('uploads', () => {
     visible,
     collapsed,
     enqueue,
+    enqueueWithPaths,
+    enqueueLocal,
     retry,
     retryAll,
     remove,
