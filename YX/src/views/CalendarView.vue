@@ -210,11 +210,20 @@
               @click.prevent="openDescriptionLink(segment.href)"
             >{{ segment.text }}</a><template v-else>{{ segment.text }}</template></template></p>
           </section>
+          <section v-if="selectedInviteHtml" class="detail-section invite-section">
+            <h5>邀请正文</h5>
+            <div class="invite-rich" v-html="selectedInviteHtml"></div>
+          </section>
           <section v-if="selected.attendees.length" class="detail-section attendees">
             <h5>参会人（{{ selected.attendees.length }}）</h5>
             <div v-for="person in selected.attendees" :key="person.email" class="attendee">
               <span class="who">{{ person.name || person.email }}</span>
-              <span class="state">{{ partstatLabel(person.partstat) }}</span>
+              <span class="attendee-meta">
+                <span class="role-tag" :class="{ optional: isOptionalRole(person.role) }">
+                  {{ roleLabel(person.role) }}
+                </span>
+                <span class="state">{{ partstatLabel(person.partstat) }}</span>
+              </span>
             </div>
           </section>
         </div>
@@ -287,8 +296,20 @@
         <p v-if="form.allDay" class="field-hint">全天日程的结束日期包含当天。</p>
         <label>地点</label>
         <input v-model="form.location" placeholder="会议室 / 线上" />
-        <label>参会人</label>
-        <RecipientField v-model="form.attendees" placeholder="输入姓名或邮箱联想" :limit="6" />
+        <label>必需参会人</label>
+        <RecipientField v-model="form.requiredAttendees" placeholder="输入姓名或邮箱联想" :limit="6" />
+        <label>可选参会人</label>
+        <RecipientField v-model="form.optionalAttendees" placeholder="可留空，输入姓名或邮箱联想" :limit="6" />
+        <p v-if="duplicateAttendees.length" class="field-hint warn">
+          以下邮箱同时出现在必需与可选名单，保存时将按「必需」处理并从可选移除：{{ duplicateAttendees.join('、') }}
+        </p>
+        <template v-if="form.canInvite">
+          <label>邀请正文</label>
+          <InviteBodyEditor v-model="form.inviteHtml" />
+          <p class="field-hint">
+            邀请正文会随日程保存；发送邀请时以富文本发出并自动附带纯文本回退。
+          </p>
+        </template>
         <label>说明</label>
         <textarea v-model="form.description" rows="3" placeholder="补充日程说明"></textarea>
         <p v-if="form.error" class="banner error">{{ form.error }}</p>
@@ -313,7 +334,11 @@
         <label>收件人</label>
         <RecipientField v-model="forward.to" placeholder="输入姓名或邮箱联想" :limit="6" />
         <label>附言</label>
-        <input v-model="forward.message" placeholder="可选" />
+        <InviteBodyEditor
+          v-model="forward.htmlMessage"
+          placeholder="可选：填写转发附言（富文本）"
+          aria-label="转发附言"
+        />
         <p v-if="forward.error" class="banner error">{{ forward.error }}</p>
         <div class="dialog-actions">
           <button type="button" class="ghost" :disabled="forward.sending" @click="closeForward">取消</button>
@@ -365,7 +390,9 @@ import AppIcon from '../components/AppIcon.vue'
 import RecipientField from '../components/RecipientField.vue'
 import MiniCalendar from '../components/calendar/MiniCalendar.vue'
 import WeekGrid from '../components/calendar/WeekGrid.vue'
+import InviteBodyEditor from '../components/calendar/InviteBodyEditor.vue'
 import { loadAccount, type MailAccount } from '../services/mail'
+import { sanitizeMailHtml } from '../services/mailHtml'
 import { splitTextLinks } from '../services/im/autolink'
 import {
   calendarCancel,
@@ -380,6 +407,7 @@ import {
   calendarVerify,
   type CalendarCollection,
   type CalendarDraft,
+  type CalendarDraftAttendee,
   type CalendarEvent,
 } from '../services/calendar'
 import {
@@ -423,7 +451,7 @@ const syncing = ref(false)
 const lastSync = ref('')
 /** 正在接受的会议回复（'ACCEPTED' / 'DECLINED'），空串表示空闲。 */
 const responding = ref('')
-const forward = reactive({ open: false, to: '', message: '', sending: false, error: '' })
+const forward = reactive({ open: false, to: '', htmlMessage: '', sending: false, error: '' })
 const deleteArmed = ref(false)
 let deleteTimer: ReturnType<typeof setTimeout> | null = null
 const cancelArmed = ref(false)
@@ -441,7 +469,9 @@ const form = reactive({
   allDay: false,
   location: '',
   description: '',
-  attendees: '',
+  requiredAttendees: '',
+  optionalAttendees: '',
+  inviteHtml: '',
   canInvite: true,
   saving: false,
   error: '',
@@ -452,8 +482,25 @@ const menu = reactive({ open: false, x: 0, y: 0, date: new Date() })
 /** 「+N」打开的当日日程浮层：一次看全当天所有日程，点条目直接选中。 */
 const dayList = reactive({ open: false, x: 0, y: 0, date: new Date(), events: [] as CalendarEvent[] })
 const dayListLabel = computed(() => dayLabel(dayList.date))
+const requiredAttendeeEmails = computed(() => splitAddresses(form.requiredAttendees))
+const optionalAttendeeEmails = computed(() => splitAddresses(form.optionalAttendees))
+/** 跨栏重复的邮箱：显示提示并在保存时按必需优先去重。 */
+const duplicateAttendees = computed(() => {
+  const required = new Set(requiredAttendeeEmails.value.map((email) => email.toLowerCase()))
+  const seen = new Set<string>()
+  return optionalAttendeeEmails.value
+    .filter((email) => required.has(email.toLowerCase()))
+    .filter((email) => {
+      const key = email.toLowerCase()
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+})
 /** 填了参会人，主按钮就是「发送邀请」（保存 + iMIP）；否则只是「保存」。 */
-const formHasAttendees = computed(() => splitAddresses(form.attendees).length > 0)
+const formHasAttendees = computed(
+  () => requiredAttendeeEmails.value.length + optionalAttendeeEmails.value.length > 0,
+)
 const reminderLabel = computed(() => {
   const minutes = prefs.calendarReminderMinutes
   if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60} 小时`
@@ -465,6 +512,8 @@ const weekCells = computed(() => buildWeekDays(anchorDate.value, events.value))
 const monthCells = computed(() => buildMonthDays(anchorDate.value, events.value))
 /** 详情「说明」里的裸链接也渲染成可点击锚点。 */
 const descriptionSegments = computed(() => splitTextLinks(selected.value?.description || ''))
+/** 详情里的邀请正文来自 ICS/本地库，渲染前必须再净化一次。 */
+const selectedInviteHtml = computed(() => sanitizeMailHtml(selected.value?.inviteHtml || ''))
 /** 月视图「新建日程」用选中单元格的日期，其它视图沿用当前锚点日期。 */
 const createDate = computed(() => {
   if (mode.value !== 'month') return anchorDate.value
@@ -623,6 +672,18 @@ function agendaGroupLabel(date: Date): string {
   if (sameDay(date, today)) return '今天'
   if (sameDay(date, addDays(today, 1))) return '明天'
   return `${date.getMonth() + 1} 月 ${date.getDate()} 日 周${weekLabels[(date.getDay() + 6) % 7]}`
+}
+
+function isOptionalRole(role: string): boolean {
+  return role.trim().toUpperCase() === 'OPT-PARTICIPANT'
+}
+
+function roleLabel(role: string): string {
+  const value = role.trim().toUpperCase()
+  if (value === 'OPT-PARTICIPANT') return '可选'
+  if (value === 'CHAIR') return '主持人'
+  if (value === 'NON-PARTICIPANT') return '非参会'
+  return '必需'
 }
 
 function partstatLabel(value: string): string {
@@ -915,7 +976,9 @@ function openCreateAt(date: Date, minutes: number, allDay: boolean): void {
   form.allDay = allDay
   form.location = ''
   form.description = ''
-  form.attendees = ''
+  form.requiredAttendees = ''
+  form.optionalAttendees = ''
+  form.inviteHtml = ''
   form.canInvite = true
   form.error = ''
 }
@@ -932,7 +995,15 @@ function openEdit(event: CalendarEvent): void {
   else form.endDate = event.endAt ? dateValue(event.endAt) : formatDay(new Date(event.startAt))
   form.location = event.location
   form.description = event.description
-  form.attendees = event.attendees.map((person) => person.email).join(', ')
+  form.requiredAttendees = event.attendees
+    .filter((person) => !isOptionalRole(person.role))
+    .map((person) => person.email)
+    .join(', ')
+  form.optionalAttendees = event.attendees
+    .filter((person) => isOptionalRole(person.role))
+    .map((person) => person.email)
+    .join(', ')
+  form.inviteHtml = event.inviteHtml || ''
   // 与 `isOrganizer` 一致：老数据没有 ORGANIZER 时按自己组织处理。
   const organizer = organizerEmail(event)
   const self = account.value?.email.trim().toLowerCase() || ''
@@ -948,6 +1019,30 @@ function splitAddresses(value: string): string[] {
   return value.split(/[,;，；\s]+/).map((item) => item.trim()).filter(Boolean)
 }
 
+/** 合并两组参会人：必需在前，可选里与必需重复的自动移除（并回写输入框）。 */
+function collectFormAttendees(): CalendarDraftAttendee[] {
+  const required = splitAddresses(form.requiredAttendees)
+  const optional = splitAddresses(form.optionalAttendees)
+  const seen = new Set<string>()
+  const out: CalendarDraftAttendee[] = []
+  for (const email of required) {
+    const key = email.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push({ email, role: 'REQ-PARTICIPANT' })
+  }
+  const keptOptional: string[] = []
+  for (const email of optional) {
+    const key = email.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    keptOptional.push(email)
+    out.push({ email, role: 'OPT-PARTICIPANT' })
+  }
+  if (keptOptional.length !== optional.length) form.optionalAttendees = keptOptional.join(', ')
+  return out
+}
+
 async function save(): Promise<void> {
   if (!account.value) return
   if (!form.summary.trim()) {
@@ -958,7 +1053,7 @@ async function save(): Promise<void> {
     form.error = '请选择开始和结束日期'
     return
   }
-  const attendees = splitAddresses(form.attendees)
+  const attendees = collectFormAttendees()
   let startAt: number
   let endAt: number
   if (form.allDay) {
@@ -980,6 +1075,7 @@ async function save(): Promise<void> {
       return
     }
   }
+  const inviteHtmlValue = form.canInvite ? sanitizeMailHtml(form.inviteHtml) : undefined
   const draft: CalendarDraft = {
     summary: form.summary.trim(),
     location: form.location.trim(),
@@ -988,6 +1084,7 @@ async function save(): Promise<void> {
     endAt,
     allDay: form.allDay,
     attendees,
+    inviteHtml: inviteHtmlValue,
   }
   form.saving = true
   form.error = ''
@@ -999,7 +1096,7 @@ async function save(): Promise<void> {
     // 有参会人时主按钮就是「发送邀请」：先落库，再用同一份参会人名单发 iMIP。
     if (form.canInvite && attendees.length) {
       try {
-        await calendarSendInvite(account.value, saved.href, attendees)
+        await calendarSendInvite(account.value, saved.href, attendees, undefined, inviteHtmlValue || undefined)
         notice.value = created ? '日程已保存，会议邀请已发送' : '日程已更新，会议邀请已发送'
       } catch (e) {
         notice.value = `${created ? '日程已保存' : '日程已更新'}，但邀请发送失败：${messageOf(e)}`
@@ -1041,7 +1138,7 @@ async function respond(partstat: 'ACCEPTED' | 'DECLINED'): Promise<void> {
 function openForward(): void {
   forward.open = true
   forward.to = ''
-  forward.message = ''
+  forward.htmlMessage = ''
   forward.error = ''
   notice.value = ''
 }
@@ -1060,7 +1157,8 @@ async function submitForward(): Promise<void> {
   forward.sending = true
   forward.error = ''
   try {
-    await calendarForward(account.value, selected.value.href, to, forward.message)
+    const html = sanitizeMailHtml(forward.htmlMessage)
+    await calendarForward(account.value, selected.value.href, to, undefined, html || undefined)
     forward.open = false
     notice.value = '日程已转发'
   } catch (e) {
@@ -1898,9 +1996,29 @@ button:disabled {
 .desc-link:hover {
   color: var(--primary-hover);
 }
+.invite-rich {
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.invite-rich :deep(p) {
+  margin: 0 0 6px;
+}
+.invite-rich :deep(ul),
+.invite-rich :deep(ol) {
+  margin: 0 0 6px;
+  padding-left: 20px;
+}
+.invite-rich :deep(a) {
+  color: var(--link);
+  text-decoration: underline;
+  word-break: break-all;
+}
 .attendee {
   display: flex;
   justify-content: space-between;
+  align-items: center;
   gap: 8px;
   padding: 6px 0;
 }
@@ -1908,6 +2026,23 @@ button:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.attendee-meta {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+}
+.role-tag {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 10px;
+}
+.role-tag.optional {
+  background: var(--warning-soft);
+  color: var(--warning-text);
 }
 .state {
   flex-shrink: 0;
@@ -2039,6 +2174,9 @@ button.danger,
   margin: -1px 0 2px;
   color: var(--text-muted);
   font-size: 10px;
+}
+.field-hint.warn {
+  color: var(--warning-text);
 }
 .dialog .banner {
   margin: 6px 0 0;

@@ -36,6 +36,8 @@ export interface CalendarEvent {
   summary: string
   location: string
   description: string
+  /** 会议邀请正文（富文本 HTML，已净化；旧事件为空串）。 */
+  inviteHtml: string
   /** Unix 毫秒（UTC） */
   startAt: number
   endAt: number | null
@@ -47,6 +49,14 @@ export interface CalendarEvent {
   rawIcs: string
 }
 
+/** 新建/更新/发邀请时的参会人：旧调用可直接传邮箱字符串（默认必需）。 */
+export interface CalendarDraftAttendee {
+  email: string
+  role?: string
+}
+
+export type CalendarAttendeeInput = string | CalendarDraftAttendee
+
 export interface CalendarDraft {
   summary: string
   location: string
@@ -54,8 +64,10 @@ export interface CalendarDraft {
   startAt: number
   endAt: number | null
   allDay: boolean
-  attendees: string[]
+  attendees: CalendarAttendeeInput[]
   uid?: string | null
+  /** 会议邀请正文 HTML；更新时不传表示保留原值，传空串表示清空。 */
+  inviteHtml?: string
 }
 
 export interface CalendarSyncResult {
@@ -142,14 +154,16 @@ export function calendarDelete(account: MailAccount, href: string): Promise<void
 export function calendarSendInvite(
   account: MailAccount,
   href: string,
-  to: string[],
+  to: CalendarAttendeeInput[],
   message?: string,
+  htmlMessage?: string,
 ): Promise<void> {
   return call('发送邀请', 'calendar_send_invite', {
     account,
     href,
     to,
     message: message || null,
+    htmlMessage: htmlMessage || null,
     password: null,
   })
 }
@@ -158,14 +172,16 @@ export function calendarSendInvite(
 export function calendarForward(
   account: MailAccount,
   href: string,
-  to: string[],
+  to: CalendarAttendeeInput[],
   message?: string,
+  htmlMessage?: string,
 ): Promise<void> {
   return call('转发日程', 'calendar_forward', {
     account,
     href,
     to,
     message: message || null,
+    htmlMessage: htmlMessage || null,
     password: null,
   })
 }
@@ -179,11 +195,13 @@ export function calendarCancel(
   account: MailAccount,
   href: string,
   message?: string,
+  htmlMessage?: string,
 ): Promise<{ event: CalendarEvent | null; notified: number; warning: string | null }> {
   return call('撤销会议', 'calendar_cancel', {
     account,
     href,
     message: message || null,
+    htmlMessage: htmlMessage || null,
     password: null,
   })
 }

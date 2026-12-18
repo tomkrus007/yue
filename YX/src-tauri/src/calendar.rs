@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
+use dom_query::Document;
 use lettre::message::header::ContentType;
 use lettre::message::{Mailbox, MultiPart, SinglePart};
 use lettre::{Message, Transport};
@@ -24,16 +25,17 @@ use url::Url;
 
 use crate::db::Db;
 use crate::calendar_store::{
-    CalendarAttendee, CalendarCollectionRow, CalendarDb, CalendarDraft, CalendarEvent,
-    CalendarSyncResult,
+    normalize_role, CalendarAttendee, CalendarAttendeeInput, CalendarCollectionRow, CalendarDb,
+    CalendarDraft, CalendarEvent, CalendarSyncResult,
 };
-use crate::mail::{resolve_password, MailAccount};
+use crate::mail::{html_to_text, resolve_password, MailAccount};
 use crate::mail_transport::smtp_transport;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MULTIGET_BATCH: usize = 40;
 const PROPFIND_ETAG: &str = "<d:getetag/>";
 const PROPFIND_COLLECTION: &str = "<d:resourcetype/><d:displayname/><cs:getctag/>";
+const INVITE_HTML_PROPERTY: &str = "X-YX-INVITE-HTML";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -618,6 +620,7 @@ async fn sync_collection(
                 rrule: parsed.rrule,
                 attendees: parsed.attendees,
                 raw_ics: ics,
+                invite_html: parsed.invite_html,
             };
             db.upsert_event(&account.email, &event)?;
             db.remove_duplicates(&account.email, &event.uid, &event.collection, &event.href)?;
@@ -740,18 +743,9 @@ pub async fn calendar_create(
         organizer: account.email.clone(),
         status: "CONFIRMED".into(),
         rrule: String::new(),
-        attendees: draft
-            .attendees
-            .iter()
-            .filter(|value| !value.trim().is_empty())
-            .map(|value| CalendarAttendee {
-                name: String::new(),
-                email: value.trim().to_string(),
-                partstat: "NEEDS-ACTION".into(),
-                role: "REQ-PARTICIPANT".into(),
-            })
-            .collect(),
+        attendees: attendees_from_inputs(&draft.attendees),
         raw_ics: String::new(),
+        invite_html: clean_invite_html(draft.invite_html.as_deref().unwrap_or("")),
     };
     event.raw_ics = build_ics(&event, 0);
     put_event(&client, &href, &event.raw_ics, true).await?;
@@ -783,25 +777,7 @@ pub async fn calendar_update(
     let client = CaldavClient::new(&account.username, &password)?;
     let sequence = parse_sequence(&existing.raw_ics) + 1;
     let mut event = existing.clone();
-    event.summary = draft.summary.trim().to_string();
-    event.location = draft.location;
-    event.description = draft.description;
-    event.start_at = draft.start_at;
-    event.end_at = draft.end_at;
-    event.all_day = draft.all_day;
-    if !draft.attendees.is_empty() {
-        event.attendees = draft
-            .attendees
-            .iter()
-            .filter(|value| !value.trim().is_empty())
-            .map(|value| CalendarAttendee {
-                name: String::new(),
-                email: value.trim().to_string(),
-                partstat: "NEEDS-ACTION".into(),
-                role: "REQ-PARTICIPANT".into(),
-            })
-            .collect();
-    }
+    apply_draft_update(&mut event, &draft);
     event.raw_ics = build_ics(&event, sequence);
     // Coremail 的 CalDAV 前置对 `If-Match` 返回 nginx 412（包成 403），
     // 更新时不带条件头；冲突由“最后写入胜出”承担（Stage 2 已知限制）。
@@ -849,10 +825,12 @@ pub async fn calendar_send_invite(
     account: MailAccount,
     password: Option<String>,
     href: String,
-    to: Vec<String>,
+    to: Vec<CalendarAttendeeInput>,
     message: Option<String>,
+    html_message: Option<String>,
 ) -> Result<(), String> {
-    if to.is_empty() {
+    let invitees = attendees_from_inputs(&to);
+    if invitees.is_empty() {
         return Err("邀请收件人不能为空".into());
     }
     let password = resolve_password(&credentials, &account.email, password)?;
@@ -862,27 +840,25 @@ pub async fn calendar_send_invite(
     if event.href.starts_with("imip:") {
         return Err("这是别人发来的邀请，等 CalDAV 同步后再转发".into());
     }
-    let invitees: Vec<String> = to
-        .iter()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .collect();
+    let recipients: Vec<String> = invitees.iter().map(|item| item.email.clone()).collect();
     let body = message
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| format!("{} 邀请您参加会议。", account.email));
-    send_imip(
+    // 本次调用显式传的富文本优先；否则沿用日程上已保存的邀请正文。
+    let html = clean_invite_html_opt(html_message.as_deref())
+        .or_else(|| clean_invite_html_opt(Some(event.invite_html.as_str())));
+    let sequence = parse_sequence(&event.raw_ics);
+    let ics = build_invite_ics(&event, &to, &account.email, "REQUEST", sequence);
+    deliver_invite_message(
         &account,
         &password,
-        &event,
-        &invitees,
-        "REQUEST",
-        // 邀请描述的是「当前存的那一版」，不能 +1：递增只发生在真正改事件时，
-        // 否则下一次 `calendar_update` 会撞上同一个序号，客户端就当没更新过。
-        parse_sequence(&event.raw_ics),
+        &recipients,
         &format!("邀请：{}", event.summary),
         &body,
-    )?;
-    Ok(())
+        html.as_deref(),
+        &ics,
+        "REQUEST",
+    )
 }
 
 /// 撤销（取消）已发出的会议：发 iMIP `METHOD:CANCEL` 通知参会人，并把事件标成
@@ -905,6 +881,7 @@ pub async fn calendar_cancel(
     password: Option<String>,
     href: String,
     message: Option<String>,
+    html_message: Option<String>,
 ) -> Result<CalendarCancel, String> {
     let password = resolve_password(&credentials, &account.email, password)?;
     let existing = db
@@ -932,6 +909,7 @@ pub async fn calendar_cancel(
     if invitees.is_empty() {
         return Err("这场日程没有参会人，直接删除即可".into());
     }
+    let recipients: Vec<String> = invitees.iter().map(|item| item.email.clone()).collect();
     let sequence = parse_sequence(&existing.raw_ics) + 1;
     let mut event = existing.clone();
     event.status = "CANCELLED".into();
@@ -946,20 +924,21 @@ pub async fn calendar_cancel(
     let body = message
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| format!("{} 取消了这场会议。", account.email));
+    let html = clean_invite_html_opt(html_message.as_deref());
     let subject = format!("已取消：{}", event.summary);
     // 日程本身已经取消成功了（CalDAV 已写入）：通知失败只降级成 warning，
     // 报错会让人以为没撤销，重复点一遍反而更糟。
-    let (notified, warning) = match send_imip(
+    let (notified, warning) = match deliver_invite_message(
         &account,
         &password,
-        &event,
-        &invitees,
-        "CANCEL",
-        sequence,
+        &recipients,
         &subject,
         &body,
+        html.as_deref(),
+        &event.raw_ics,
+        "CANCEL",
     ) {
-        Ok(()) => (invitees.len(), None),
+        Ok(()) => (recipients.len(), None),
         Err(error) => (
             0,
             Some(format!("{error}（日程已标记为取消，可手动发邮件告知参会人）")),
@@ -983,14 +962,11 @@ pub async fn calendar_forward(
     account: MailAccount,
     password: Option<String>,
     href: String,
-    to: Vec<String>,
+    to: Vec<CalendarAttendeeInput>,
     message: Option<String>,
+    html_message: Option<String>,
 ) -> Result<(), String> {
-    let invitees: Vec<String> = to
-        .iter()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .collect();
+    let invitees = attendees_from_inputs(&to);
     if invitees.is_empty() {
         return Err("转发收件人不能为空".into());
     }
@@ -1004,13 +980,23 @@ pub async fn calendar_forward(
     } else {
         organizer
     };
+    let recipients: Vec<String> = invitees.iter().map(|item| item.email.clone()).collect();
     let sequence = parse_sequence(&event.raw_ics);
-    let ics = build_invite_ics(&event, &invitees, &organizer, "REQUEST", sequence);
+    let ics = build_invite_ics(&event, &to, &organizer, "REQUEST", sequence);
     let subject = format!("转发：{}", event.summary);
     let body = message
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| format!("{} 转发了会议邀请。", account.email));
-    let email = build_invite_message(&account.email, &invitees, &subject, &body, &ics, "REQUEST")?;
+    let html = clean_invite_html_opt(html_message.as_deref());
+    let email = build_invite_message(
+        &account.email,
+        &recipients,
+        &subject,
+        &body,
+        html.as_deref(),
+        &ics,
+        "REQUEST",
+    )?;
     let transport = smtp_transport(&account, &password)?;
     transport
         .send(&email)
@@ -1076,6 +1062,7 @@ pub async fn calendar_respond(
         std::slice::from_ref(&organizer),
         &subject,
         &body,
+        None,
         &ics,
         "REPLY",
     )?;
@@ -1219,6 +1206,7 @@ pub fn ingest_imip(
                 rrule: event.rrule.clone(),
                 attendees: event.attendees.clone(),
                 raw_ics: ics.to_string(),
+                invite_html: event.invite_html.clone(),
             };
             db.upsert_event(account, &row)?;
             Ok(Some(MailCalendar {
@@ -1330,6 +1318,7 @@ struct ParsedEvent {
     status: String,
     rrule: String,
     attendees: Vec<CalendarAttendee>,
+    invite_html: String,
     recurrence_id: bool,
     /// `RECURRENCE-ID` 指向的原实例开始时间（Unix 毫秒）。
     recurrence_at: Option<i64>,
@@ -1544,6 +1533,11 @@ fn parse_events(ics: &str) -> Vec<ParsedEvent> {
                     event.description = unescape_text(value.trim());
                 }
             }
+            "X-YX-INVITE-HTML" => {
+                if let Some(event) = current.as_mut() {
+                    event.invite_html = unescape_text(value.trim());
+                }
+            }
             "DTSTART" => {
                 if let Some(event) = current.as_mut() {
                     if let Ok((start_at, all_day)) = parse_date(value, &params) {
@@ -1592,7 +1586,10 @@ fn parse_events(ics: &str) -> Vec<ParsedEvent> {
                                 .get("PARTSTAT")
                                 .cloned()
                                 .unwrap_or_else(|| "NEEDS-ACTION".into()),
-                            role: params.get("ROLE").cloned().unwrap_or_default(),
+                            role: params
+                                .get("ROLE")
+                                .map(|value| normalize_role(value).to_string())
+                                .unwrap_or_else(|| "REQ-PARTICIPANT".into()),
                         });
                     }
                 }
@@ -1916,6 +1913,26 @@ fn parse_reply(ics: &str) -> Result<ParsedReply, String> {
     })
 }
 
+fn fold_ics_line(line: &str) -> String {
+    if line.len() <= 75 {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len() + line.len() / 70 * 3);
+    let mut line_len = 0usize;
+    let mut limit = 75usize;
+    for ch in line.chars() {
+        let width = ch.len_utf8();
+        if line_len > 0 && line_len + width > limit {
+            out.push_str("\r\n ");
+            line_len = 0;
+            limit = 74;
+        }
+        out.push(ch);
+        line_len += width;
+    }
+    out
+}
+
 fn build_ics(event: &CalendarEvent, sequence: i64) -> String {
     let mut lines = vec![
         "BEGIN:VCALENDAR".to_string(),
@@ -1954,6 +1971,13 @@ fn build_ics(event: &CalendarEvent, sequence: i64) -> String {
             escape_text(&event.description)
         ));
     }
+    let invite_html = sanitize_invite_html(&event.invite_html);
+    if !invite_html.is_empty() {
+        lines.push(fold_ics_line(&format!(
+            "{INVITE_HTML_PROPERTY}:{}",
+            escape_text(&invite_html)
+        )));
+    }
     lines.push(format!("STATUS:{}", if event.status.is_empty() {
         "CONFIRMED"
     } else {
@@ -1968,6 +1992,7 @@ fn build_ics(event: &CalendarEvent, sequence: i64) -> String {
     }
     for attendee in &event.attendees {
         let mut params = vec![
+            format!("ROLE={}", normalize_role(&attendee.role)),
             format!(
                 "PARTSTAT={}",
                 if attendee.partstat.is_empty() {
@@ -1992,23 +2017,58 @@ fn build_ics(event: &CalendarEvent, sequence: i64) -> String {
     lines.join("\r\n") + "\r\n"
 }
 
+/// 把前端/旧调用传入的参会人结构统一成带角色的 `CalendarAttendee`：
+/// 纯字符串默认必需；同一邮箱只保留第一次出现（前端按必需在前排序）。
+fn attendees_from_inputs(inputs: &[CalendarAttendeeInput]) -> Vec<CalendarAttendee> {
+    let mut out: Vec<CalendarAttendee> = Vec::new();
+    for item in inputs {
+        let email = item.email().trim();
+        if email.is_empty() {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|existing| existing.email.eq_ignore_ascii_case(email))
+        {
+            continue;
+        }
+        out.push(CalendarAttendee {
+            name: String::new(),
+            email: email.to_string(),
+            partstat: "NEEDS-ACTION".into(),
+            role: normalize_role(item.role()).to_string(),
+        });
+    }
+    out
+}
+
+/// 把草稿改到已有事件上（更新路径独立成纯函数，便于单测「未带参会人不误清空」）。
+/// 空参会人名单 = 草稿没带参会人，保留原名单与角色；`inviteHtml` 为 `None` 时保留原文。
+fn apply_draft_update(event: &mut CalendarEvent, draft: &CalendarDraft) {
+    event.summary = draft.summary.trim().to_string();
+    event.location = draft.location.clone();
+    event.description = draft.description.clone();
+    event.start_at = draft.start_at;
+    event.end_at = draft.end_at;
+    event.all_day = draft.all_day;
+    let next_attendees = attendees_from_inputs(&draft.attendees);
+    if !next_attendees.is_empty() {
+        event.attendees = next_attendees;
+    }
+    if let Some(html) = draft.invite_html.as_deref() {
+        event.invite_html = clean_invite_html(html);
+    }
+}
+
 fn build_invite_ics(
     event: &CalendarEvent,
-    attendees: &[String],
+    attendees: &[CalendarAttendeeInput],
     organizer: &str,
     method: &str,
     sequence: i64,
 ) -> String {
     let mut invite = event.clone();
-    invite.attendees = attendees
-        .iter()
-        .map(|email| CalendarAttendee {
-            name: String::new(),
-            email: email.clone(),
-            partstat: "NEEDS-ACTION".into(),
-            role: "REQ-PARTICIPANT".into(),
-        })
-        .collect();
+    invite.attendees = attendees_from_inputs(attendees);
     invite.organizer = organizer.to_string();
     let base = build_ics(&invite, sequence);
     base.replace(
@@ -2017,10 +2077,10 @@ fn build_invite_ics(
     )
 }
 
-/// 撤销要通知谁：所有参会人，去掉自己。
-fn cancel_recipients(event: &CalendarEvent) -> Vec<String> {
+/// 撤销要通知谁：所有参会人，去掉自己；保留原参会人角色。
+fn cancel_recipients(event: &CalendarEvent) -> Vec<CalendarAttendee> {
     let organizer = organizer_address(event);
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<CalendarAttendee> = Vec::new();
     for attendee in &event.attendees {
         let email = attendee.email.trim();
         if email.is_empty()
@@ -2029,30 +2089,44 @@ fn cancel_recipients(event: &CalendarEvent) -> Vec<String> {
         {
             continue;
         }
-        if !out.iter().any(|item| item.eq_ignore_ascii_case(email)) {
-            out.push(email.to_string());
+        if !out
+            .iter()
+            .any(|item| item.email.eq_ignore_ascii_case(email))
+        {
+            out.push(CalendarAttendee {
+                name: attendee.name.clone(),
+                email: email.to_string(),
+                partstat: "NEEDS-ACTION".into(),
+                role: normalize_role(&attendee.role).to_string(),
+            });
         }
     }
     out
 }
 
-/// 统一的 iMIP 发信（`REQUEST` 邀请 / `CANCEL` 撤销）。
+/// 统一的 iMIP 发信（`REQUEST` 邀请 / `CANCEL` 撤销 / 转发）。
 ///
 /// `Content-Type` 里的 `method=` 必须是真实方法名：Outlook 一类客户端会按它决定
 /// 把邮件当邀请还是当取消处理，`REQUEST` 硬编码成常量会让取消邮件被当成新邀请。
-fn send_imip(
+fn deliver_invite_message(
     account: &MailAccount,
     password: &str,
-    event: &CalendarEvent,
     recipients: &[String],
-    method: &str,
-    sequence: i64,
     subject: &str,
     body: &str,
+    html: Option<&str>,
+    ics: &str,
+    method: &str,
 ) -> Result<(), String> {
-    // `SEQUENCE` 必须跟着递增：客户端会丢掉序号更小的 CANCEL / REQUEST。
-    let ics = build_invite_ics(event, recipients, &account.email, method, sequence);
-    let email = build_invite_message(&account.email, recipients, subject, body, &ics, method)?;
+    let email = build_invite_message(
+        &account.email,
+        recipients,
+        subject,
+        body,
+        html,
+        ics,
+        method,
+    )?;
     let transport = smtp_transport(account, password)?;
     transport
         .send(&email)
@@ -2063,14 +2137,20 @@ fn send_imip(
 /// 回复用的 ICS：只带自己的 `ATTENDEE`（`PARTSTAT` 为接受/拒绝）+ `METHOD:REPLY`。
 ///
 /// iMIP 规定回复邮件收件人是组织者，`ATTENDEE` 只列回复人；`SEQUENCE` 沿用原邀请，
-/// 参会人不能替组织者改序号。
+/// 参会人不能替组织者改序号。角色沿用原邀请里的角色（缺省按必需）。
 fn build_reply_ics(event: &CalendarEvent, self_email: &str, partstat: &str) -> String {
     let mut reply = event.clone();
+    let role = event
+        .attendees
+        .iter()
+        .find(|item| item.email.eq_ignore_ascii_case(self_email))
+        .map(|item| normalize_role(&item.role))
+        .unwrap_or("REQ-PARTICIPANT");
     reply.attendees = vec![CalendarAttendee {
         name: String::new(),
         email: self_email.to_string(),
         partstat: partstat.to_string(),
-        role: "REQ-PARTICIPANT".into(),
+        role: role.into(),
     }];
     reply.organizer = organizer_address(event);
     let base = build_ics(&reply, parse_sequence(&event.raw_ics));
@@ -2084,18 +2164,18 @@ fn build_reply_ics(event: &CalendarEvent, self_email: &str, partstat: &str) -> S
 fn build_cancel_ics(
     event: &CalendarEvent,
     sequence: i64,
-    attendees: &[String],
+    attendees: &[CalendarAttendee],
     organizer: &str,
 ) -> String {
     let mut cancelled = event.clone();
     cancelled.status = "CANCELLED".into();
     cancelled.attendees = attendees
         .iter()
-        .map(|email| CalendarAttendee {
-            name: String::new(),
-            email: email.clone(),
+        .map(|attendee| CalendarAttendee {
+            name: attendee.name.clone(),
+            email: attendee.email.clone(),
             partstat: "NEEDS-ACTION".into(),
-            role: "REQ-PARTICIPANT".into(),
+            role: normalize_role(&attendee.role).into(),
         })
         .collect();
     cancelled.organizer = organizer.to_string();
@@ -2106,11 +2186,113 @@ fn build_cancel_ics(
     )
 }
 
+fn sanitize_invite_html(html: &str) -> String {
+    let doc = Document::from(html);
+    for tag in [
+        "script", "style", "iframe", "frame", "object", "embed", "form", "input", "button",
+        "select", "textarea", "link", "meta", "base", "svg", "math", "noscript", "template",
+    ] {
+        doc.select(tag).remove();
+    }
+    let nodes: Vec<_> = doc.select("*").nodes().to_vec();
+    for node in nodes {
+        let attrs: Vec<(String, String)> = node
+            .attrs()
+            .into_iter()
+            .map(|attr| {
+                (
+                    attr.name.local.to_string().to_ascii_lowercase(),
+                    attr.value.to_string(),
+                )
+            })
+            .collect();
+        for (name, value) in attrs {
+            let keep = match name.as_str() {
+                "href" => is_safe_invite_url(&value),
+                "title" | "alt" | "width" | "height" | "align" | "colspan" | "rowspan"
+                | "start" | "style" => true,
+                _ => false,
+            };
+            if !keep {
+                node.remove_attr(&name);
+                continue;
+            }
+            if name == "href" {
+                node.set_attr("href", value.trim());
+            } else if name == "style" {
+                let filtered = filter_invite_style(&value);
+                if filtered.is_empty() {
+                    node.remove_attr("style");
+                } else {
+                    node.set_attr("style", &filtered);
+                }
+            }
+        }
+    }
+    let body = doc.select("body");
+    if body.length() > 0 {
+        body.inner_html().to_string()
+    } else {
+        doc.inner_html().to_string()
+    }
+}
+
+fn is_safe_invite_url(value: &str) -> bool {
+    let compact: String = value
+        .chars()
+        .filter(|ch| !ch.is_control() && !ch.is_whitespace())
+        .collect();
+    let lower = compact.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+}
+
+fn filter_invite_style(style: &str) -> String {
+    style
+        .split(';')
+        .map(|item| item.trim())
+        .filter(|item| {
+            if item.is_empty() {
+                return false;
+            }
+            let lower = item.to_ascii_lowercase();
+            !(lower.contains("expression(")
+                || lower.contains("javascript:")
+                || lower.contains("url(")
+                || lower.contains("behavior")
+                || lower.contains("-moz-binding")
+                || lower.contains("position:")
+                || lower.contains("z-index:")
+                || lower.contains("@import")
+                || lower.contains("top:")
+                || lower.contains("left:")
+                || lower.contains("right:")
+                || lower.contains("bottom:"))
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// 发送前/落库前净化邀请正文 HTML；只剩空标签/脚本时视为未填写。
+fn clean_invite_html(html: &str) -> String {
+    let clean = sanitize_invite_html(html);
+    if html_to_text(&clean).trim().is_empty() {
+        String::new()
+    } else {
+        clean
+    }
+}
+
+fn clean_invite_html_opt(html: Option<&str>) -> Option<String> {
+    html.map(clean_invite_html)
+        .filter(|value| !value.is_empty())
+}
+
 fn build_invite_message(
     from: &str,
     attendees: &[String],
     subject: &str,
     body: &str,
+    html: Option<&str>,
     ics: &str,
     method: &str,
 ) -> Result<Message, String> {
@@ -2123,16 +2305,36 @@ fn build_invite_message(
             .parse::<Mailbox>()
             .map_err(|e| format!("收件地址无效（{attendee}）：{e}"))?);
     }
-    let text = SinglePart::plain(body.to_string());
     let calendar = SinglePart::builder()
         .header(
             ContentType::parse(&format!("text/calendar; method={method}; charset=utf-8"))
                 .map_err(|e| format!("构造日历 MIME 失败：{e}"))?,
         )
         .body(ics.to_string());
-    builder
-        .multipart(MultiPart::alternative().singlepart(text).singlepart(calendar))
-        .map_err(|e| format!("构造邀请邮件失败：{e}"))
+    let clean_html = html
+        .map(sanitize_invite_html)
+        .filter(|value| !html_to_text(value).trim().is_empty());
+    if let Some(html_body) = clean_html {
+        let plain = html_to_text(&html_body);
+        let text = if plain.trim().is_empty() {
+            body.to_string()
+        } else {
+            plain
+        };
+        let alternative = MultiPart::alternative()
+            .singlepart(SinglePart::plain(text))
+            .singlepart(SinglePart::html(html_body));
+        // 富文本 + 纯文本放进 alternative，日历作为独立 part 由 mixed 包住，
+        // 与 Coremail/Outlook 常见的 iMIP 结构兼容。
+        builder
+            .multipart(MultiPart::mixed().multipart(alternative).singlepart(calendar))
+            .map_err(|e| format!("构造邀请邮件失败：{e}"))
+    } else {
+        let text = SinglePart::plain(body.to_string());
+        builder
+            .multipart(MultiPart::alternative().singlepart(text).singlepart(calendar))
+            .map_err(|e| format!("构造邀请邮件失败：{e}"))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2174,6 +2376,7 @@ END:VCALENDAR\r\n";
         assert_eq!(event.attendees.len(), 1);
         assert_eq!(event.attendees[0].email, "zhangsan@example.com");
         assert_eq!(event.attendees[0].partstat, "ACCEPTED");
+        assert_eq!(event.attendees[0].role, "REQ-PARTICIPANT");
         // 2026-01-02 09:00 Asia/Shanghai = 01:00 UTC
         assert_eq!(
             Utc.timestamp_millis_opt(event.start_at).unwrap().to_rfc3339(),
@@ -2233,6 +2436,7 @@ END:VCALENDAR\r\n";
             rrule: String::new(),
             attendees: vec![],
             raw_ics: String::new(),
+            invite_html: String::new(),
         };
         let ics = build_ics(&event, 3);
         assert!(ics.contains("UID:a"));
@@ -2279,6 +2483,7 @@ END:VCALENDAR\r\n";
             rrule: rule.into(),
             attendees: vec![],
             raw_ics: raw_ics.into(),
+            invite_html: String::new(),
         }
     }
 
@@ -2370,23 +2575,37 @@ END:VCALENDAR\r\n";
                 },
             ],
             raw_ics: "BEGIN:VCALENDAR\r\nSEQUENCE:2\r\nEND:VCALENDAR\r\n".into(),
+            invite_html: String::new(),
+        }
+    }
+
+    fn participant(email: &str, role: &str) -> CalendarAttendee {
+        CalendarAttendee {
+            name: String::new(),
+            email: email.into(),
+            partstat: "NEEDS-ACTION".into(),
+            role: role.into(),
         }
     }
 
     #[test]
     fn cancel_ics_marks_status_and_bumps_sequence() {
         let event = meeting();
-        let ics = build_cancel_ics(&event, 3, &["zhangsan@example.com".to_string()], "boss@example.com");
+        let attendees = vec![participant("zhangsan@example.com", "REQ-PARTICIPANT")];
+        let ics = build_cancel_ics(&event, 3, &attendees, "boss@example.com");
         assert!(ics.contains("METHOD:CANCEL"));
         assert!(ics.contains("STATUS:CANCELLED"));
         assert!(ics.contains("SEQUENCE:3"));
         assert!(ics.contains("UID:abc-123@example.com"));
         assert!(ics.contains("ORGANIZER:mailto:boss@example.com"));
-        // 收件人只带撤销要通知的人，不当成新邀请
-        assert!(ics.contains("ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:zhangsan@example.com"));
+        // 收件人只带撤销要通知的人，不当成新邀请，且保留角色参数
+        assert!(ics.contains(
+            "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:zhangsan@example.com"
+        ));
         // 解析回来必须仍是「已取消」，否则服务端/别人客户端会当成重新邀请
         let parsed = parse_master(&ics).expect("撤销 ICS 应可解析");
         assert_eq!(parsed.status, "CANCELLED");
+        assert_eq!(parsed.attendees[0].role, "REQ-PARTICIPANT");
         assert_eq!(parse_sequence(&ics), 3);
     }
 
@@ -2398,10 +2617,13 @@ END:VCALENDAR\r\n";
         assert!(ics.contains("ORGANIZER:mailto:boss@example.com"));
         // 回复只带自己的参会人行，且状态就是这次的选择
         assert_eq!(ics.matches("ATTENDEE").count(), 1);
-        assert!(ics.contains("ATTENDEE;PARTSTAT=DECLINED;RSVP=TRUE:mailto:zhangsan@example.com"));
+        assert!(ics.contains(
+            "ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=DECLINED;RSVP=TRUE:mailto:zhangsan@example.com"
+        ));
         let parsed = parse_master(&ics).expect("回复 ICS 应可解析");
         assert_eq!(parsed.attendees.len(), 1);
         assert_eq!(parsed.attendees[0].partstat, "DECLINED");
+        assert_eq!(parsed.attendees[0].role, "REQ-PARTICIPANT");
     }
 
     #[test]
@@ -2434,19 +2656,27 @@ END:VCALENDAR\r\n";
                 role: String::new(),
             },
         ];
-        assert_eq!(cancel_recipients(&event), vec!["zhangsan@example.com"]);
+        let recipients = cancel_recipients(&event);
+        let emails: Vec<&str> = recipients
+            .iter()
+            .map(|item| item.email.as_str())
+            .collect();
+        assert_eq!(emails, vec!["zhangsan@example.com"]);
+        assert_eq!(recipients[0].role, "REQ-PARTICIPANT");
     }
 
     #[test]
     fn cancel_message_declares_cancel_method() {
         // Content-Type 的 method 是客户端判定的依据，写死成 REQUEST 会让取消被当邀请
         let event = meeting();
-        let ics = build_cancel_ics(&event, 1, &["zhangsan@example.com".to_string()], "boss@example.com");
+        let attendees = vec![participant("zhangsan@example.com", "REQ-PARTICIPANT")];
+        let ics = build_cancel_ics(&event, 1, &attendees, "boss@example.com");
         let email = build_invite_message(
             "boss@example.com",
             &["zhangsan@example.com".to_string()],
             "已取消：项目周会",
             "会议取消",
+            None,
             &ics,
             "CANCEL",
         )
@@ -2455,6 +2685,227 @@ END:VCALENDAR\r\n";
         assert!(raw.contains("text/calendar; method=CANCEL"), "{raw}");
         assert!(raw.contains("METHOD:CANCEL"));
         assert!(!raw.contains("method=REQUEST"));
+    }
+
+    #[test]
+    fn attendee_role_roundtrip_and_defaults() {
+        let raw = "BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:role-1@example.com\r\nDTSTART:20260102T010000Z\r\nATTENDEE;CN=无角色;PARTSTAT=NEEDS-ACTION:mailto:no-role@example.com\r\nATTENDEE;CN=可选;ROLE=OPT-PARTICIPANT;PARTSTAT=NEEDS-ACTION:mailto:optional@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let parsed = parse_master(raw).unwrap();
+        assert_eq!(parsed.attendees[0].role, "REQ-PARTICIPANT");
+        assert_eq!(parsed.attendees[1].role, "OPT-PARTICIPANT");
+
+        let mut event = meeting();
+        event.attendees = vec![
+            CalendarAttendee {
+                name: String::new(),
+                email: "legacy@example.com".into(),
+                partstat: String::new(),
+                role: String::new(),
+            },
+            participant("optional@example.com", "OPT-PARTICIPANT"),
+        ];
+        let ics = build_ics(&event, 0);
+        assert!(ics.contains("ATTENDEE;ROLE=REQ-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:legacy@example.com"));
+        assert!(ics.contains("ATTENDEE;ROLE=OPT-PARTICIPANT;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:optional@example.com"));
+        let back = parse_master(&ics).unwrap();
+        assert_eq!(back.attendees[0].role, "REQ-PARTICIPANT");
+        assert_eq!(back.attendees[1].role, "OPT-PARTICIPANT");
+    }
+
+    #[test]
+    fn invite_ics_preserves_required_and_optional_roles() {
+        let event = meeting();
+        let attendees = vec![
+            CalendarAttendeeInput::Email("required@example.com".into()),
+            CalendarAttendeeInput::Detail {
+                email: "optional@example.com".into(),
+                role: "OPT-PARTICIPANT".into(),
+            },
+        ];
+        let ics = build_invite_ics(&event, &attendees, "boss@example.com", "REQUEST", 1);
+        assert!(ics.contains("METHOD:REQUEST"));
+        assert!(ics.contains("ROLE=REQ-PARTICIPANT"));
+        assert!(ics.contains("ROLE=OPT-PARTICIPANT"));
+        let parsed = parse_master(&ics).unwrap();
+        assert_eq!(parsed.attendees.len(), 2);
+        assert_eq!(parsed.attendees[0].email, "required@example.com");
+        assert_eq!(parsed.attendees[0].role, "REQ-PARTICIPANT");
+        assert_eq!(parsed.attendees[1].email, "optional@example.com");
+        assert_eq!(parsed.attendees[1].role, "OPT-PARTICIPANT");
+    }
+
+    #[test]
+    fn cancel_and_reply_ics_keep_optional_role() {
+        let mut event = meeting();
+        event.attendees = vec![participant("zhangsan@example.com", "OPT-PARTICIPANT")];
+        let recipients = cancel_recipients(&event);
+        assert_eq!(recipients[0].role, "OPT-PARTICIPANT");
+        let cancel = build_cancel_ics(&event, 2, &recipients, "boss@example.com");
+        assert!(cancel.contains("ROLE=OPT-PARTICIPANT"));
+        assert!(!cancel.contains("ROLE=REQ-PARTICIPANT"));
+        let reply = build_reply_ics(&event, "zhangsan@example.com", "ACCEPTED");
+        assert!(reply.contains("ROLE=OPT-PARTICIPANT"));
+        let parsed = parse_master(&reply).unwrap();
+        assert_eq!(parsed.attendees[0].role, "OPT-PARTICIPANT");
+    }
+
+    #[test]
+    fn invite_html_persists_in_ics_and_parses_back() {
+        let mut event = meeting();
+        event.description = "纯文本说明".into();
+        event.invite_html = "<p>请<strong>准时</strong>参加 &amp; 提前十分钟到场，详情见 <a href=\"https://example.com/meeting\">会议链接</a>，这是一段故意写得很长很长用来验证折行与还原的邀请正文。</p>".into();
+        let ics = build_ics(&event, 0);
+        assert!(ics.contains("DESCRIPTION:纯文本说明"));
+        assert!(ics.contains("X-YX-INVITE-HTML:"));
+        // 长行应按 RFC 5545 折行，避免服务端/客户端截断。
+        assert!(ics.lines().any(|line| line.starts_with(' ')));
+        let parsed = parse_master(&ics).unwrap();
+        assert_eq!(parsed.description, "纯文本说明");
+        assert_eq!(parsed.invite_html, event.invite_html);
+    }
+
+    #[test]
+    fn draft_accepts_legacy_string_and_new_role_attendees() {
+        let legacy: CalendarDraft = serde_json::from_str(
+            r#"{"summary":"旧调用","startAt":1000,"endAt":2000,"attendees":["a@example.com","A@example.com"]}"#,
+        )
+        .unwrap();
+        let list = attendees_from_inputs(&legacy.attendees);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].email, "a@example.com");
+        assert_eq!(list[0].role, "REQ-PARTICIPANT");
+        assert!(legacy.invite_html.is_none());
+
+        let modern: CalendarDraft = serde_json::from_str(
+            r#"{"summary":"新调用","startAt":1000,"endAt":null,"attendees":[{"email":"a@example.com","role":"REQ-PARTICIPANT"},{"email":"b@example.com","role":"OPT-PARTICIPANT"},{"email":"c@example.com"}],"inviteHtml":"<p><b>请参加</b></p>"}"#,
+        )
+        .unwrap();
+        let list = attendees_from_inputs(&modern.attendees);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].role, "REQ-PARTICIPANT");
+        assert_eq!(list[1].role, "OPT-PARTICIPANT");
+        assert_eq!(list[2].role, "REQ-PARTICIPANT");
+        assert_eq!(modern.invite_html.as_deref(), Some("<p><b>请参加</b></p>"));
+    }
+
+    #[test]
+    fn update_draft_without_attendees_or_invite_html_keeps_existing() {
+        let mut event = meeting();
+        event.invite_html = "<p>原邀请正文</p>".into();
+        let draft = CalendarDraft {
+            summary: "改名后".into(),
+            location: "新地点".into(),
+            description: "新说明".into(),
+            start_at: event.start_at + 60_000,
+            end_at: event.end_at,
+            all_day: false,
+            attendees: vec![],
+            uid: None,
+            invite_html: None,
+        };
+        apply_draft_update(&mut event, &draft);
+        assert_eq!(event.summary, "改名后");
+        assert_eq!(event.attendees.len(), 2);
+        assert_eq!(event.attendees[0].role, "CHAIR");
+        assert_eq!(event.attendees[1].email, "zhangsan@example.com");
+        assert_eq!(event.attendees[1].role, "REQ-PARTICIPANT");
+        assert_eq!(event.invite_html, "<p>原邀请正文</p>");
+
+        let next = CalendarDraft {
+            summary: "改名后".into(),
+            location: String::new(),
+            description: String::new(),
+            start_at: event.start_at,
+            end_at: event.end_at,
+            all_day: false,
+            attendees: vec![
+                CalendarAttendeeInput::Email("new@example.com".into()),
+                CalendarAttendeeInput::Detail {
+                    email: "opt@example.com".into(),
+                    role: "OPT-PARTICIPANT".into(),
+                },
+            ],
+            uid: None,
+            invite_html: Some("<p>新正文<script>alert(1)</script></p>".into()),
+        };
+        apply_draft_update(&mut event, &next);
+        assert_eq!(event.attendees.len(), 2);
+        assert_eq!(event.attendees[0].role, "REQ-PARTICIPANT");
+        assert_eq!(event.attendees[1].role, "OPT-PARTICIPANT");
+        assert!(event.invite_html.contains("新正文"));
+        assert!(!event.invite_html.contains("script"));
+
+        let clear = CalendarDraft {
+            invite_html: Some(String::new()),
+            ..next
+        };
+        apply_draft_update(&mut event, &clear);
+        assert!(event.invite_html.is_empty());
+    }
+
+    #[test]
+    fn sanitize_invite_html_strips_scripts_events_and_javascript_links() {
+        let dirty = r#"<p onclick="evil()" style="color:red;position:fixed">你好 <a href="javascript:alert(1)">点我</a> <a href="https://example.com">好链接</a></p><script>alert(1)</script><iframe src="https://evil"></iframe><img src="x" onerror="alert(2)">"#;
+        let clean = sanitize_invite_html(dirty);
+        let lower = clean.to_lowercase();
+        assert!(clean.contains("你好"));
+        assert!(clean.contains("https://example.com"));
+        assert!(clean.contains("color:red"));
+        assert!(!lower.contains("<script"));
+        assert!(!lower.contains("<iframe"));
+        assert!(!lower.contains("onclick"));
+        assert!(!lower.contains("onerror"));
+        assert!(!lower.contains("javascript:"));
+        assert!(!lower.contains("position:"));
+        assert!(clean_invite_html("<script>alert(1)</script><p><br></p>").is_empty());
+    }
+
+    #[test]
+    fn rich_invite_message_contains_plain_html_and_calendar_parts() {
+        let event = meeting();
+        let ics = build_invite_ics(
+            &event,
+            &[CalendarAttendeeInput::Email("zhangsan@example.com".into())],
+            "boss@example.com",
+            "REQUEST",
+            1,
+        );
+        let html = "<p onclick=\"evil()\">请准时参加</p><script>alert(1)</script><p><a href=\"javascript:alert(2)\">坏链接</a> <a href=\"https://example.com/meeting\">会议链接</a></p>";
+        let email = build_invite_message(
+            "boss@example.com",
+            &["zhangsan@example.com".to_string()],
+            "邀请：项目周会",
+            "纯文本兜底说明",
+            Some(html),
+            &ics,
+            "REQUEST",
+        )
+        .unwrap();
+        let raw = String::from_utf8_lossy(&email.formatted()).to_string();
+        let lower = raw.to_lowercase();
+        assert!(raw.contains("text/plain"), "{raw}");
+        assert!(raw.contains("text/html"), "{raw}");
+        assert!(raw.contains("text/calendar; method=REQUEST"), "{raw}");
+        assert!(raw.contains("multipart/mixed"), "{raw}");
+        assert!(raw.contains("multipart/alternative"), "{raw}");
+        assert!(!lower.contains("<script"));
+        assert!(!lower.contains("onclick"));
+        assert!(!lower.contains("javascript:alert"));
+
+        let parsed = mail_parser::MessageParser::default()
+            .parse(raw.as_bytes())
+            .expect("构造出的邮件应能被 MIME 解析");
+        let html_part = parsed.body_html(0).map(|v| v.into_owned()).unwrap_or_default();
+        let text_part = parsed.body_text(0).map(|v| v.into_owned()).unwrap_or_default();
+        assert!(html_part.contains("请准时参加"), "{html_part}");
+        assert!(html_part.contains("https://example.com/meeting"), "{html_part}");
+        assert!(!html_part.to_lowercase().contains("script"));
+        assert!(!html_part.to_lowercase().contains("onclick"));
+        assert!(!html_part.to_lowercase().contains("javascript:"));
+        assert!(text_part.contains("请准时参加"), "{text_part}");
+        assert!(!text_part.contains("<p>"));
+        // 日历部分仍应保留（作为独立 part，method 头正确）。
+        assert!(raw.contains("METHOD:REQUEST"));
     }
 
     #[test]
@@ -2634,6 +3085,7 @@ END:VCALENDAR\r\n";
             rrule: String::new(),
             attendees: vec![],
             raw_ics: String::new(),
+            invite_html: String::new(),
         };
         let ics = build_ics(&event, 0);
         let created = put_event(&client, &href, &ics, true).await.is_ok();
@@ -2710,11 +3162,17 @@ END:VCALENDAR\r\n";
                 role: "REQ-PARTICIPANT".into(),
             }],
             raw_ics: String::new(),
+            invite_html: String::new(),
         };
         let created = put_event(&client, &href, &build_ics(&event, 0), true)
             .await
             .is_ok();
-        let cancel_ics = build_cancel_ics(&event, 1, &["someone@example.com".into()], &email);
+        let cancel_ics = build_cancel_ics(
+            &event,
+            1,
+            &[participant("someone@example.com", "REQ-PARTICIPANT")],
+            &email,
+        );
         event.status = "CANCELLED".into();
         let cancelled = put_event(&client, &href, &cancel_ics, false).await.is_ok();
         let body = client
