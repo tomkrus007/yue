@@ -126,6 +126,10 @@ export interface ServerPaths {
   panLogsServerUri?: string
   /** 文件隔离区（panSecurityUri） */
   panSecurityUri?: string
+  /** 知识库/知识化扩展服务（ragExtendUri） */
+  ragExtendUri?: string
+  /** 视频转码/预览服务（panConvertUri） */
+  panConvertUri?: string
   /** 团队任务/正式团队群（taskUri），/v1/group/formal/page */
   taskUri?: string
   appApiUri?: string
