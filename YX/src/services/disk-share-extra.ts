@@ -27,6 +27,7 @@ import {
   createShare,
   listDir,
   listSharedDir,
+  normalizeDiskName,
   type PanDiskItem,
   type PanShareInput,
   type PanShareLinkInfo,
@@ -381,8 +382,28 @@ export async function listMyShareChildren(
   if (!rid) return listShareResources(id)
   const type = normalizeResourceType(resourceType, 'D')
   if (type === 'D') {
-    const items: PanDiskItem[] =
-      way === 1 ? await listDir(rid) : await listSharedDir(rid, id)
+    let items: PanDiskItem[]
+    if (way === 1) {
+      // 原版「我的共享」列表（shareWay=1）不带分享头；目录本属当前用户，
+      // 先走普通 listDir。若目录实际只存在于分享上下文（404/空结果），
+      // 再带分享头重试一次（待真实账号联调确认服务端行为）。
+      try {
+        items = await listDir(rid)
+      } catch (err) {
+        if (!isMissingResourceError(err)) throw err
+        items = await listSharedDir(rid, id)
+      }
+      if (!items.length) {
+        try {
+          const sharedItems = await listSharedDir(rid, id)
+          if (sharedItems.length) items = sharedItems
+        } catch {
+          /* 带分享头重试失败时保留原空结果 */
+        }
+      }
+    } else {
+      items = await listSharedDir(rid, id)
+    }
     return items
       .map(toShareResource)
       .filter((item): item is DiskShareResourceItem => !!item)
@@ -391,6 +412,199 @@ export async function listMyShareChildren(
   return all.filter(
     (item) => item.resourceId === rid || item.id === rid,
   )
+}
+
+function isMissingResourceError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || '')
+  return /404|不存在|已被删除|not\s*found/i.test(msg)
+}
+
+/* ============ E4 我的共享子项管理（重命名 / 移动 / 在线编辑） ============ */
+
+export interface DiskShareItemTarget {
+  id: string
+  name: string
+  type: 'D' | 'F'
+}
+
+function hasChineseText(value: string): boolean {
+  return /[\u4e00-\u9fa5]/.test(value)
+}
+
+/**
+ * 把子项写操作失败统一成中文错误：
+ * - 保留 panErrorMessage 已映射的中文提示；
+ * - 英文/空错误补上中文动作前缀；
+ * - 移动失败按需追加「可能不支持分享上下文移动」的排查提示。
+ */
+function toShareActionError(
+  err: unknown,
+  action: '重命名' | '移动',
+  hint = '',
+): Error {
+  const raw = String((err as any)?.message || err || '').trim()
+  const base = hasChineseText(raw)
+    ? raw
+    : raw
+      ? `${action}失败：${raw}`
+      : `${action}失败`
+  const text = hint && !base.includes(hint) ? `${base}；${hint}` : base
+  return new Error(text)
+}
+
+function shareMoveHint(message: string): string {
+  if (/登录|认证|token|网络|连接|超时/i.test(message)) return ''
+  if (
+    /没有(操作)?权限|参数|不存在|已被删除|HTTP\s*(400|403|404|405|501)|不支持|unsupported/i.test(
+      message,
+    )
+  ) {
+    return '服务端可能不支持在分享上下文中移动子项，可返回原目录操作'
+  }
+  return ''
+}
+
+/**
+ * 重命名分享内的子项（目录 / 文件）。
+ *
+ * 原版 `renameFile` / `renameFolder` 在传入 shareId 时带请求头 `xShareId`
+ * （有 identitySign 时还带 `xShareSign`，当前客户端拿不到 sign，这里带上
+ * `xShareId` 与兼容头 `x-share-id`）：
+ *   目录 POST {panServerUri}/v1/directories/rename {dirId, name}
+ *   文件 POST {panServerUri}/v1/files/rename      {id, name}
+ */
+export async function renameShareItem(
+  shareId: string,
+  item: DiskShareItemTarget,
+  newName: string,
+): Promise<void> {
+  const sid = String(shareId || '').trim()
+  if (!sid) throw new Error('缺少分享 ID')
+  const id = String(item?.id || '').trim()
+  if (!id) throw new Error('缺少要重命名的文件或目录 ID')
+  const name = normalizeDiskName(newName)
+  const type = normalizeResourceType(item?.type, 'F')
+  const path =
+    type === 'D' ? '/v1/directories/rename' : '/v1/files/rename'
+  const body =
+    type === 'D' ? { dirId: id, name } : { id, name }
+  try {
+    await requestRaw('POST', path, body, shareHeaders(sid))
+  } catch (err) {
+    throw toShareActionError(err, '重命名', '')
+  }
+}
+
+/**
+ * 把分享内的子项移动到目标目录。
+ *
+ * 原版 `moveFile`（目录用 `/v1/directories/move`，文件用 `/v1/files/move`）
+ * 未显式传分享头；这里带上 `xShareId` / `x-share-id`，并在服务端不支持
+ * 分享上下文移动时给出明确中文提示，不静默失败。
+ *   目录 POST {panServerUri}/v1/directories/move {dirId, targetParentId}
+ *   文件 POST {panServerUri}/v1/files/move      {ids: [id], targetParentId}
+ */
+export async function moveShareItem(
+  shareId: string,
+  item: DiskShareItemTarget,
+  targetParentId: string,
+): Promise<void> {
+  const sid = String(shareId || '').trim()
+  if (!sid) throw new Error('缺少分享 ID')
+  const id = String(item?.id || '').trim()
+  if (!id) throw new Error('缺少要移动的文件或目录 ID')
+  const target = String(targetParentId || '').trim()
+  if (!target) throw new Error('请选择目标目录')
+  const type = normalizeResourceType(item?.type, 'F')
+  if (type === 'D' && target === id) {
+    throw new Error('不能将目录移动到自身')
+  }
+  const path = type === 'D' ? '/v1/directories/move' : '/v1/files/move'
+  const body =
+    type === 'D'
+      ? { dirId: id, targetParentId: target }
+      : { ids: [id], targetParentId: target }
+  try {
+    await requestRaw('POST', path, body, shareHeaders(sid))
+  } catch (err) {
+    const base = toShareActionError(err, '移动', '')
+    throw toShareActionError(base, '移动', shareMoveHint(base.message))
+  }
+}
+
+/**
+ * 分享内文件的在线编辑地址：
+ *   GET {panDocUri}/v1/doc/open?fileId=<id>&behavior=1
+ * 原版 `getOnlineEditUrl(fileId, shareId)` 带 `xShareId`（及 identitySign 时的
+ * `xShareSign`）；这里带上 `xShareId` 与兼容头 `x-share-id`，并附带 access_token。
+ */
+export async function shareItemEditUrl(
+  shareId: string,
+  fileId: string,
+): Promise<string> {
+  const sid = String(shareId || '').trim()
+  if (!sid) throw new Error('缺少分享 ID')
+  const fid = String(fileId || '').trim()
+  if (!fid) throw new Error('缺少文件 ID')
+  const docBase = String(getServerPaths().panDocUri || '').replace(/\/+$/, '')
+  if (!docBase) throw new Error('缺少在线文档服务地址（panDocUri）')
+  let token = authService.getAccessToken()
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const path =
+      '/v1/doc/open?fileId=' +
+      encodeURIComponent(fid) +
+      '&behavior=1' +
+      (token ? '&access_token=' + encodeURIComponent(token) : '')
+    let resp: Awaited<ReturnType<typeof fetch>>
+    try {
+      resp = await fetch(docBase + path, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          ...(token ? { Authorization: 'Bearer ' + token } : {}),
+          ...shareHeaders(sid),
+        },
+      })
+    } catch (err: any) {
+      const msg = String(err?.message || err || '')
+      throw new Error(
+        hasChineseText(msg) ? msg : '无法连接在线文档服务，请检查网络后重试',
+      )
+    }
+    const text = await resp.text()
+    let json: any = null
+    try {
+      json = text ? JSON.parse(text) : null
+    } catch {
+      /* 非 JSON 响应 */
+    }
+    if (resp.status === 401 && attempt === 0) {
+      const fresh = await authService.refreshToken()
+      if (fresh) {
+        token = fresh
+        continue
+      }
+    }
+    if (!resp.ok || !json || Number(json.code) !== 200) {
+      throw new Error(panErrorMessage(resp.status, json, text))
+    }
+    const data = json.data
+    let url = ''
+    if (typeof data === 'string') {
+      url = data
+    } else if (data && typeof data === 'object') {
+      const candidate =
+        (data as any).url ??
+        (data as any).href ??
+        (data as any).openUrl ??
+        (data as any).fileUrl
+      if (typeof candidate === 'string') url = candidate
+    }
+    url = url.trim()
+    if (!url) throw new Error('服务端未返回在线编辑地址')
+    return url
+  }
+  throw new Error('登录已过期，请先重新登录')
 }
 
 /* ============ E6 转存（目标目录 / 部分资源） ============ */
