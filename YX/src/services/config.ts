@@ -114,9 +114,19 @@ export interface ServerPaths {
   embQueryUri?: string
   uamApiUri?: string
   storeUri?: string
+  /** 云盘文档服务（panServerUri），列目录/写操作/分享等 /pan/v1 */
   panServerUri?: string
+  /** 在线文档打开（panDocUri），/v1/doc/open */
   panDocUri?: string
+  /** 云盘搜索索引（panIndexServerUri），/v2/search */
   panIndexServerUri?: string
+  /** 原版新文档模块同步服务（panSyncServerUri），MVP 单向下行同步暂不直连该服务 */
+  panSyncServerUri?: string
+  /** 云盘操作日志/最近使用（panLogsServerUri） */
+  panLogsServerUri?: string
+  /** 文件隔离区（panSecurityUri） */
+  panSecurityUri?: string
+  /** 团队任务/正式团队群（taskUri），/v1/group/formal/page */
   taskUri?: string
   appApiUri?: string
   serviceNoUri?: string
