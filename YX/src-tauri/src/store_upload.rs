@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -127,8 +127,17 @@ pub async fn store_upload_scan(paths: Vec<String>) -> Result<Vec<LocalUploadEntr
 }
 
 #[derive(Default)]
+struct UploadSessions {
+    files: HashMap<String, PathBuf>,
+    /// 每个进行中会话的取消标记；`store_upload_cancel` 置位后流式上传会尽快中止。
+    cancels: HashMap<String, Arc<AtomicBool>>,
+    /// 取消命令可能先于上传命令抵达（例如本地路径上传），记墓碑让同 id 后续任务直接失败。
+    tombstones: HashSet<String>,
+}
+
+#[derive(Default)]
 pub struct UploadSpool {
-    files: Mutex<HashMap<String, PathBuf>>,
+    sessions: Mutex<UploadSessions>,
 }
 
 /// 上传分片目录：默认在应用缓存目录下（见 `db::SPOOL_DIR`），可在配置库里覆盖。
@@ -159,9 +168,10 @@ fn header_str(headers: &tauri::http::HeaderMap, name: &str) -> Result<String, St
 
 fn lookup(state: &State<'_, UploadSpool>, id: &str) -> Result<PathBuf, String> {
     state
-        .files
+        .sessions
         .lock()
         .map_err(|_| "上传状态已损坏".to_string())?
+        .files
         .get(id)
         .cloned()
         .ok_or_else(|| "上传会话不存在（可能已取消）".to_string())
@@ -172,15 +182,31 @@ pub fn cleanup_stale(app: &tauri::AppHandle, db: &Db) {
     let _ = std::fs::remove_dir_all(spool_dir(app, db));
 }
 
+/// 轮询取消标记；放在 `select!` 中让进行中的网络上传能尽快中止。
+async fn wait_for_cancel(cancel: Arc<AtomicBool>) {
+    while !cancel.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+}
+
 /// 流式读本地文件，按 `file / fileName / size` 三个字段发 multipart 请求。
 /// `on_sent` 在上传过程中被调用，参数是（已发送字节，总字节）。
+/// `cancel` 置位后停止继续读文件并中断正在等待响应的请求。
 async fn post_multipart(
     path: &Path,
     url: &str,
     token: &str,
     file_name: &str,
     on_sent: Arc<dyn Fn(u64, u64) + Send + Sync>,
+    cancel: Option<Arc<AtomicBool>>,
 ) -> Result<UploadResponse, String> {
+    if cancel
+        .as_ref()
+        .map(|flag| flag.load(Ordering::SeqCst))
+        .unwrap_or(false)
+    {
+        return Err("上传已取消".into());
+    }
     let total = tokio::fs::metadata(path)
         .await
         .map_err(|e| format!("读取临时文件失败：{e}"))?
@@ -195,7 +221,18 @@ async fn post_multipart(
     let counter = Arc::new(AtomicU64::new(0));
     let last_pct = Arc::new(AtomicU64::new(0));
     let pct_seen = last_pct.clone();
+    let stream_cancel = cancel.clone();
     let body = tokio_util::io::ReaderStream::with_capacity(file, 512 * 1024).map(move |chunk| {
+        if stream_cancel
+            .as_ref()
+            .map(|flag| flag.load(Ordering::SeqCst))
+            .unwrap_or(false)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "上传已取消",
+            ));
+        }
         let chunk = chunk?;
         let done = counter.fetch_add(chunk.len() as u64, Ordering::Relaxed) + chunk.len() as u64;
         let pct = done * 100 / total;
@@ -227,10 +264,33 @@ async fn post_multipart(
     if !token.is_empty() {
         req = req.header("Authorization", format!("Bearer {token}"));
     }
-    let resp = req.send().await.map_err(|e| format!("上传失败：{e}"))?;
-    let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
-    Ok(UploadResponse { status, text })
+    let cancel_check = cancel.clone();
+    let result = if let Some(cancel_flag) = cancel {
+        let waiting = wait_for_cancel(cancel_flag);
+        tokio::pin!(waiting);
+        tokio::select! {
+            _ = &mut waiting => Err("上传已取消".to_string()),
+            res = async {
+                let resp = req.send().await.map_err(|e| format!("上传失败：{e}"))?;
+                let status = resp.status().as_u16();
+                let text = resp.text().await.unwrap_or_default();
+                Ok(UploadResponse { status, text })
+            } => res,
+        }
+    } else {
+        let resp = req.send().await.map_err(|e| format!("上传失败：{e}"))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        Ok(UploadResponse { status, text })
+    };
+    if cancel_check
+        .as_ref()
+        .map(|flag| flag.load(Ordering::SeqCst))
+        .unwrap_or(false)
+    {
+        return Err("上传已取消".into());
+    }
+    result
 }
 
 /// 开始一次上传：创建空的临时文件占位。
@@ -242,15 +302,21 @@ pub fn store_upload_begin(
     state: State<'_, UploadSpool>,
 ) -> Result<(), String> {
     let path = spool_path(&app, &db, &id)?;
+    let mut sessions = state
+        .sessions
+        .lock()
+        .map_err(|_| "上传状态已损坏".to_string())?;
+    if sessions.tombstones.remove(&id) {
+        return Err("上传已取消".into());
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
     }
     std::fs::File::create(&path).map_err(|e| format!("创建临时文件失败：{e}"))?;
-    state
-        .files
-        .lock()
-        .map_err(|_| "上传状态已损坏".to_string())?
-        .insert(id, path);
+    sessions.files.insert(id.clone(), path);
+    sessions
+        .cancels
+        .insert(id, Arc::new(AtomicBool::new(false)));
     Ok(())
 }
 
@@ -282,7 +348,7 @@ pub async fn store_upload_chunk(
 }
 
 /// 从临时文件流式上传到存储服务，返回原始响应。
-/// 临时文件保留到 `store_upload_cancel`，便于换地址重试。
+/// 临时文件保留到 `store_upload_cancel`，便于换地址重试；取消会中断进行中的流式上传。
 #[tauri::command]
 pub async fn store_upload_commit(
     id: String,
@@ -292,23 +358,44 @@ pub async fn store_upload_commit(
     on_progress: Channel<UploadProgress>,
     state: State<'_, UploadSpool>,
 ) -> Result<UploadResponse, String> {
-    let path = lookup(&state, &id)?;
+    let (path, cancel) = {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "上传状态已损坏".to_string())?;
+        if sessions.tombstones.remove(&id) {
+            return Err("上传已取消".into());
+        }
+        let path = sessions
+            .files
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "上传会话不存在（可能已取消）".to_string())?;
+        let cancel = sessions
+            .cancels
+            .entry(id.clone())
+            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
+            .clone();
+        (path, cancel)
+    };
     let progress = on_progress.clone();
     let notify = Arc::new(move |sent: u64, total: u64| {
         let _ = progress.send(UploadProgress { sent, total });
     });
-    post_multipart(&path, &url, &token, &file_name, notify).await
+    post_multipart(&path, &url, &token, &file_name, notify, Some(cancel)).await
 }
 
 /// 目录上传直接读取用户选择的本地文件，省去“WebView 分片 → 临时文件”的往返。
 /// 与分片上传共用流式 multipart 实现，文件内容不会经过 JS/IPC。
 #[tauri::command]
 pub async fn store_upload_path(
+    id: Option<String>,
     path: String,
     url: String,
     token: String,
     file_name: String,
     on_progress: Channel<UploadProgress>,
+    state: State<'_, UploadSpool>,
 ) -> Result<UploadResponse, String> {
     let path = PathBuf::from(path);
     let metadata = tokio::fs::metadata(&path)
@@ -317,24 +404,74 @@ pub async fn store_upload_path(
     if !metadata.is_file() {
         return Err("上传路径不是文件".into());
     }
+    let session_id = id.filter(|value| !value.is_empty());
+    let cancel = if let Some(session_id) = session_id.as_deref() {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "上传状态已损坏".to_string())?;
+        if sessions.tombstones.remove(session_id) {
+            return Err("上传已取消".into());
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        sessions.cancels.insert(session_id.to_string(), flag.clone());
+        Some((session_id.to_string(), flag))
+    } else {
+        None
+    };
     let progress = on_progress.clone();
     let notify = Arc::new(move |sent: u64, total: u64| {
         let _ = progress.send(UploadProgress { sent, total });
     });
-    post_multipart(&path, &url, &token, &file_name, notify).await
+    let result = post_multipart(
+        &path,
+        &url,
+        &token,
+        &file_name,
+        notify,
+        cancel.as_ref().map(|(_, flag)| flag.clone()),
+    )
+    .await;
+    if let Some((session_id, flag)) = cancel {
+        if let Ok(mut sessions) = state.sessions.lock() {
+            if sessions
+                .cancels
+                .get(&session_id)
+                .map(|current| Arc::ptr_eq(current, &flag))
+                .unwrap_or(false)
+            {
+                sessions.cancels.remove(&session_id);
+            }
+        }
+    }
+    result
 }
 
-/// 结束上传（成功或失败都调用）：删除临时文件。
+/// 结束上传（成功或失败都调用）：删除临时文件，并中止仍在进行的流式上传。
 #[tauri::command]
 pub async fn store_upload_cancel(
     id: String,
     state: State<'_, UploadSpool>,
 ) -> Result<(), String> {
-    let path = state
-        .files
-        .lock()
-        .map_err(|_| "上传状态已损坏".to_string())?
-        .remove(&id);
+    let (path, cancel) = {
+        let mut sessions = state
+            .sessions
+            .lock()
+            .map_err(|_| "上传状态已损坏".to_string())?;
+        let path = sessions.files.remove(&id);
+        let cancel = sessions.cancels.remove(&id);
+        if path.is_none() && cancel.is_none() {
+            // 取消可能先于上传命令抵达（例如本地路径上传），记录墓碑让后续同 id 任务直接取消。
+            if sessions.tombstones.len() >= 64 {
+                sessions.tombstones.clear();
+            }
+            sessions.tombstones.insert(id.clone());
+        }
+        (path, cancel)
+    };
+    if let Some(flag) = cancel {
+        flag.store(true, Ordering::SeqCst);
+    }
     if let Some(path) = path {
         let _ = tokio::fs::remove_file(path).await;
     }
@@ -404,6 +541,7 @@ mod tests {
             "test-token",
             "大文件测试.bin",
             Arc::new(move |sent, total| seen_cb.lock().unwrap().push((sent, total))),
+            None,
         )
         .await
         .unwrap();
@@ -438,5 +576,54 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.last().unwrap().0, payload.len() as u64);
         assert_eq!(seen.last().unwrap().1, payload.len() as u64);
+    }
+
+    #[tokio::test]
+    async fn cancels_in_flight_multipart_upload() {
+        let payload: Vec<u8> = (0..400_000u32).map(|i| (i % 241) as u8).collect();
+        let path = std::env::temp_dir().join(format!(
+            "yx-upload-cancel-test-{}.part",
+            std::process::id()
+        ));
+        std::fs::write(&path, &payload).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // 服务端只读一小段请求后挂起不响应，模拟上传卡在网络上。
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let url = format!("http://{addr}/store/store/putFile?module=message&security=0");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            trigger.store(true, Ordering::SeqCst);
+        });
+
+        let res = tokio::time::timeout(
+            Duration::from_secs(3),
+            post_multipart(
+                &path,
+                &url,
+                "test-token",
+                "取消测试.bin",
+                Arc::new(|_, _| {}),
+                Some(cancel),
+            ),
+        )
+        .await
+        .expect("取消后上传应及时返回");
+        server.abort();
+        let _ = std::fs::remove_file(&path);
+
+        let err = match res {
+            Err(error) => error,
+            Ok(_) => panic!("取消后应返回错误"),
+        };
+        assert!(err.contains("取消"), "错误信息应说明已取消：{err}");
     }
 }
