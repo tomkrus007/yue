@@ -29,7 +29,13 @@ export type SyncTaskStatus =
   | 'abandoned'
   | (string & {})
 
-export type SyncConflictPolicy = 'backup_and_overwrite' | 'skip'
+export type SyncTaskMode = 'download_only' | 'bidirectional' | (string & {})
+
+export type SyncConflictPolicy =
+  | 'backup_and_overwrite'
+  | 'skip'
+  | 'local_overwrite_cloud'
+  | (string & {})
 
 /** 与 Rust `DEFAULT_IGNORE_PATTERNS` 保持一致；分号/逗号分隔的后缀、前缀或通配符。 */
 export const DEFAULT_SYNC_IGNORE_PATTERNS =
@@ -44,8 +50,8 @@ export interface SyncTask {
   dirName: string
   serverLabel: string
   localPath: string
-  mode: string
-  conflictPolicy: SyncConflictPolicy | string
+  mode: SyncTaskMode
+  conflictPolicy: SyncConflictPolicy
   /** 忽略规则（分号/逗号分隔）；旧后端可能缺省 */
   ignorePatterns?: string
   /** 跳过超过该大小的文件（MB）；null/0 表示不限 */
@@ -89,6 +95,10 @@ export interface SyncAction {
   size?: number | null
   updatedAt?: number | null
   updated_at?: number | null
+  localMtime?: number | null
+  local_mtime?: number | null
+  parentRemoteId?: string | null
+  parent_remote_id?: string | null
   backupExisting?: boolean
   backup_existing?: boolean
   [key: string]: unknown
@@ -127,10 +137,20 @@ export interface SyncPlan {
   actions: SyncAction[]
   conflicts: SyncConflict[]
   downloadCount: number
+  /** 需要上传到云端的文件动作数（旧后端缺省时由前端从 actions 统计） */
+  uploadCount?: number
+  /** 需要删除/同步删除到云端的动作数（旧后端缺省时由前端从 actions 统计） */
+  remoteDeleteCount?: number
   unchangedCount: number
   /** 按忽略规则/大小上限过滤跳过的文件数（保留本地已有文件，不算远端删除） */
   filteredCount: number
   filtered: SyncFilteredItem[]
+}
+
+export interface SyncReconcileResult {
+  taskId: string
+  entryCount: number
+  removedCount: number
 }
 
 export type SyncLocalScanReport = Record<string, unknown>
@@ -157,8 +177,40 @@ export const SYNC_MAX_DEPTH = 32
 export const SYNC_MAX_ITEMS = 10000
 const LIST_ATTEMPTS = 3
 
+/** 全局下载限速配置（Kbps，0/空表示不限）；与云盘上传/下载设置共用同一个 key */
+export const DOWNLOAD_RATE_STORAGE_KEY = 'yx.transfer.downloadRateKbps'
+
+/** 读取下载限速（Kbps）；无配置或非法值返回 0 表示不限速 */
+export function getDownloadRateKbps(): number {
+  try {
+    if (typeof localStorage === 'undefined') return 0
+    const raw = localStorage.getItem(DOWNLOAD_RATE_STORAGE_KEY)
+    if (raw === null || !raw.trim()) return 0
+    const value = Number(raw)
+    if (Number.isFinite(value) && value > 0) return value
+  } catch {
+    /* ignore */
+  }
+  return 0
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** 限速等待：分段 sleep 并在每段前核对取消/账号，避免限速期间切换账号仍在等待 */
+async function throttleWait(
+  ms: number,
+  accountId: string,
+  signal: AbortSignal,
+): Promise<void> {
+  const deadline = Date.now() + ms
+  for (;;) {
+    ensureAccount(accountId, signal)
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return
+    await sleep(Math.min(remaining, 100))
+  }
 }
 
 function errorMessage(error: unknown): string {
@@ -358,6 +410,23 @@ export function listSyncTasks(accountId: string): Promise<SyncTask[]> {
   return invoke<SyncTask[]>('disk_sync_list_tasks', { accountId })
 }
 
+export const SYNC_MODE_DOWNLOAD_ONLY: SyncTaskMode = 'download_only'
+export const SYNC_MODE_BIDIRECTIONAL: SyncTaskMode = 'bidirectional'
+
+export function normalizeSyncMode(mode?: string | null): 'download_only' | 'bidirectional' {
+  return String(mode || '').trim() === 'bidirectional'
+    ? 'bidirectional'
+    : 'download_only'
+}
+
+export function normalizeSyncConflictPolicy(
+  policy?: string | null,
+): 'backup_and_overwrite' | 'skip' | 'local_overwrite_cloud' {
+  const value = String(policy || '').trim()
+  if (value === 'skip' || value === 'local_overwrite_cloud') return value
+  return 'backup_and_overwrite'
+}
+
 export interface AddSyncTaskInput {
   accountId: string
   driveKind: string
@@ -365,11 +434,14 @@ export interface AddSyncTaskInput {
   dirName: string
   serverLabel: string
   baseDir?: string | null
+  /** download_only（默认）| bidirectional；调用 Rust 时始终显式传值 */
+  mode?: string
   ignorePatterns?: string
   maxFileSizeMb?: number | null
 }
 
 export function addSyncTask(input: AddSyncTaskInput): Promise<SyncTask> {
+  const mode = normalizeSyncMode(input.mode)
   return invoke<SyncTask>('disk_sync_add_task', {
     accountId: input.accountId,
     driveKind: input.driveKind,
@@ -377,6 +449,7 @@ export function addSyncTask(input: AddSyncTaskInput): Promise<SyncTask> {
     dirName: input.dirName,
     serverLabel: input.serverLabel,
     baseDir: input.baseDir ?? null,
+    mode,
     ignorePatterns: input.ignorePatterns ?? null,
     maxFileSizeMb: input.maxFileSizeMb ?? null,
   })
@@ -385,6 +458,7 @@ export function addSyncTask(input: AddSyncTaskInput): Promise<SyncTask> {
 export interface SyncTaskPatch {
   paused?: boolean
   conflictPolicy?: SyncConflictPolicy | string
+  mode?: SyncTaskMode
   localName?: string
   ignorePatterns?: string
   maxFileSizeMb?: number | null
@@ -423,6 +497,11 @@ export async function prepareSyncPlan(
   accountId: string,
   remoteItems: SyncRemoteItem[],
 ): Promise<SyncPlan> {
+  const countAction = (actions: SyncAction[], kinds: string[]): number =>
+    actions.filter((action) => {
+      const kind = String(action?.kind ?? '')
+      return kinds.includes(kind)
+    }).length
   const plan = await invoke<Partial<SyncPlan> | SyncAction[] | null>(
     'disk_sync_prepare_plan',
     { taskId, accountId, remoteItems },
@@ -432,7 +511,9 @@ export async function prepareSyncPlan(
       taskId,
       actions: plan,
       conflicts: [],
-      downloadCount: plan.filter((action) => action?.kind === 'download_file').length,
+      downloadCount: countAction(plan, ['download_file']),
+      uploadCount: countAction(plan, ['upload_new_file', 'upload_replace_file']),
+      remoteDeleteCount: countAction(plan, ['delete_remote', 'delete_remote_dir']),
       unchangedCount: 0,
       filteredCount: 0,
       filtered: [],
@@ -447,7 +528,15 @@ export async function prepareSyncPlan(
     downloadCount:
       typeof plan?.downloadCount === 'number'
         ? plan.downloadCount
-        : actions.filter((action) => action?.kind === 'download_file').length,
+        : countAction(actions, ['download_file']),
+    uploadCount:
+      typeof plan?.uploadCount === 'number'
+        ? plan.uploadCount
+        : countAction(actions, ['upload_new_file', 'upload_replace_file']),
+    remoteDeleteCount:
+      typeof plan?.remoteDeleteCount === 'number'
+        ? plan.remoteDeleteCount
+        : countAction(actions, ['delete_remote', 'delete_remote_dir']),
     unchangedCount:
       typeof plan?.unchangedCount === 'number' ? plan.unchangedCount : 0,
     filteredCount:
@@ -469,6 +558,28 @@ export async function applySyncStructural(
     actions,
   })
   return Array.isArray(result) ? result : []
+}
+
+export async function reconcileSyncEntries(
+  taskId: string,
+  accountId: string,
+  remoteItems: SyncRemoteItem[],
+): Promise<SyncReconcileResult> {
+  const result = await invoke<Partial<SyncReconcileResult> | null>(
+    'disk_sync_reconcile_entries',
+    { taskId, accountId, remoteItems },
+  )
+  return {
+    taskId: typeof result?.taskId === 'string' ? result.taskId : taskId,
+    entryCount:
+      typeof result?.entryCount === 'number' && Number.isFinite(result.entryCount)
+        ? result.entryCount
+        : 0,
+    removedCount:
+      typeof result?.removedCount === 'number' && Number.isFinite(result.removedCount)
+        ? result.removedCount
+        : 0,
+  }
 }
 
 export function scanSyncLocal(
@@ -493,6 +604,10 @@ export function markSyncAbandoned(taskId: string, accountId: string): Promise<vo
 
 /* ============ 计划动作读取（兼容 camelCase / snake_case） ============ */
 
+export function actionKind(action: SyncAction): string {
+  return String(action?.kind ?? '')
+}
+
 export function actionRelPath(action: SyncAction): string {
   return String(action.relPath ?? action.rel_path ?? '')
 }
@@ -510,6 +625,11 @@ export function actionSize(action: SyncAction): number | null {
 
 export function actionUpdatedAt(action: SyncAction): number | null {
   const value = action.updatedAt ?? action.updated_at
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+export function actionLocalMtime(action: SyncAction): number | null {
+  const value = action.localMtime ?? action.local_mtime
   return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
@@ -546,6 +666,11 @@ export interface DownloadSyncFileOptions {
   target: SyncDownloadTarget
   signal: AbortSignal
   onProgress?: (written: number, total?: number) => void
+  /**
+   * 本次下载限速（Kbps，0 表示不限）；缺省读取 localStorage
+   * `yx.transfer.downloadRateKbps`。用于测试/调用方显式覆盖。
+   */
+  rateLimitKbps?: number
 }
 
 async function resolveUrlWithRefresh(
@@ -658,6 +783,13 @@ export async function downloadSyncFile(
 ): Promise<{ written: number }> {
   const { accountId, taskId, target, signal, onProgress } = options
   ensureAccount(accountId, signal)
+  const rateLimitKbps =
+    typeof options.rateLimitKbps === 'number' &&
+    Number.isFinite(options.rateLimitKbps) &&
+    options.rateLimitKbps > 0
+      ? options.rateLimitKbps
+      : 0
+  const effectiveRateKbps = options.rateLimitKbps !== undefined ? rateLimitKbps : getDownloadRateKbps()
   const remoteId = String(target.remoteId || '')
   const relPath = String(target.relPath || '')
   if (!remoteId || !relPath) throw new Error('同步动作缺少文件标识')
@@ -701,6 +833,8 @@ export async function downloadSyncFile(
     ensureAccount(accountId, signal)
 
     let written = 0
+    const throttleStart = effectiveRateKbps > 0 ? Date.now() : 0
+    let throttleBytes = 0
     onProgress?.(0, total)
     await readResponse(response, signal, async (bytes) => {
       ensureAccount(accountId, signal)
@@ -716,6 +850,13 @@ export async function downloadSyncFile(
         typeof next === 'number' && Number.isFinite(next)
           ? next
           : written + bytes.byteLength
+      if (effectiveRateKbps > 0) {
+        // 1 Kbps = 1000 bit/s = 125 byte/s；按累计字节计算应耗时并补足等待。
+        throttleBytes += bytes.byteLength
+        const expectedMs = (throttleBytes * 8) / effectiveRateKbps
+        const waitMs = expectedMs - (Date.now() - throttleStart)
+        if (waitMs > 0) await throttleWait(waitMs, accountId, signal)
+      }
       onProgress?.(written, total)
     })
 
