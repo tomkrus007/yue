@@ -2544,6 +2544,12 @@ async fn commit_transfer(
             return Err("下载文件大小与声明不一致".into());
         }
     }
+    // 任务可能在传输期间被改名/移除：必须确认任务仍属于发起账号且根目录未变，
+    // 否则会写到旧的本地路径（甚至重新创建已被移走的目录）。
+    let current_task = db.get_task(&job.task_id, &job.account_id)?;
+    if PathBuf::from(&current_task.local_path) != job.root {
+        return Err("同步任务目录已变更，已取消写入".into());
+    }
     {
         let mut file = job.file.lock().await;
         use tokio::io::AsyncWriteExt;
@@ -3343,11 +3349,14 @@ mod tests {
         assert!(new_root.is_dir());
         assert!(!root.exists());
 
-        set_status_core(&db, &task.id, "u1", "syncing", None).unwrap();
-        assert_eq!(db.get_task(&task.id, "u1").unwrap().status, "syncing");
+        set_status_core(&db, &task.id, "u1", "syncing", Some("临时错误")).unwrap();
+        let syncing = db.get_task(&task.id, "u1").unwrap();
+        assert_eq!(syncing.status, "syncing");
+        assert_eq!(syncing.last_error.as_deref(), Some("临时错误"));
         set_status_core(&db, &task.id, "u1", "idle", None).unwrap();
         let finished = db.get_task(&task.id, "u1").unwrap();
         assert_eq!(finished.status, "idle");
+        assert!(finished.last_error.is_none());
         assert!(finished.last_sync_at.is_some());
         assert!(set_status_core(&db, &task.id, "u1", "weird", None).is_err());
 
@@ -3360,6 +3369,178 @@ mod tests {
         assert!(!new_root.exists());
         assert!(db.list_tasks("u1").unwrap().is_empty());
         assert!(db.list_entries(&task.id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn permission_limited_entries_keep_local_files_without_actions() {
+        let temp = TempDir::new("perm");
+        let db = DiskSyncDb::open_memory().unwrap();
+        let transfers = SyncTransfers::default();
+        let task = make_task(&db, "u1", temp.path(), "root-dir", "项目");
+        let root = PathBuf::from(&task.local_path);
+
+        let initial = vec![
+            dir_item("d1", Some("root-dir"), "受限目录"),
+            file_item("f1", Some("d1"), "a.txt", 5, 100),
+            file_item("f2", Some("root-dir"), "b.txt", 5, 100),
+        ];
+        let plan = prepare_plan_core(&db, &task.id, "u1", initial).unwrap();
+        apply_structural_core(&db, &task.id, "u1", &plan.actions).unwrap();
+        download(&db, &transfers, &task, "f1", "受限目录/a.txt", b"hello", Some(100)).await;
+        download(&db, &transfers, &task, "f2", "b.txt", b"world", Some(100)).await;
+        assert_eq!(std::fs::read(root.join("受限目录/a.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"world");
+
+        // 目录无读取权限时前端不递归子目录，条目本身仍带 permissions 返回；
+        // 文件无下载权限时同样保留条目。Rust 必须保留本地已有文件且不产生删除/下载动作。
+        let mut denied_dir = dir_item("d1", Some("root-dir"), "受限目录");
+        denied_dir.permissions = Some(serde_json::json!({ "readable": false }));
+        let mut denied_file = file_item("f2", Some("root-dir"), "b.txt", 5, 100);
+        denied_file.permissions = Some(serde_json::json!({ "downloadable": false }));
+        let plan = prepare_plan_core(&db, &task.id, "u1", vec![denied_dir.clone(), denied_file.clone()])
+            .unwrap();
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert_eq!(plan.download_count, 0);
+        assert_eq!(std::fs::read(root.join("受限目录/a.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"world");
+        assert!(db.get_entry(&task.id, "d1").unwrap().is_some());
+        assert!(db.get_entry(&task.id, "f1").unwrap().is_some());
+        assert!(db.get_entry(&task.id, "f2").unwrap().is_some());
+
+        // 即使调用方仍把受限目录的子条目/已变化文件传进来，也不下载、不删除本地文件。
+        let mut child = file_item("f1", Some("d1"), "a.txt", 8, 200);
+        child.permissions = Some(serde_json::json!({ "downloadable": true }));
+        let mut changed_denied_file = file_item("f2", Some("root-dir"), "b.txt", 9, 200);
+        changed_denied_file.permissions = Some(serde_json::json!({ "downloadable": false }));
+        let plan = prepare_plan_core(
+            &db,
+            &task.id,
+            "u1",
+            vec![denied_dir, child, changed_denied_file],
+        )
+        .unwrap();
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert_eq!(plan.download_count, 0);
+        assert_eq!(std::fs::read(root.join("受限目录/a.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(root.join("b.txt")).unwrap(), b"world");
+        assert!(db.get_entry(&task.id, "f1").unwrap().is_some());
+        assert!(db.get_entry(&task.id, "f2").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn zero_byte_file_commit_and_task_path_change_guard() {
+        let temp = TempDir::new("zero");
+        let db = DiskSyncDb::open_memory().unwrap();
+        let transfers = SyncTransfers::default();
+        let task = make_task(&db, "u1", temp.path(), "root-dir", "项目");
+        let root = PathBuf::from(&task.local_path);
+
+        // 0 字节文件：不写任何分片也能 commit 成功，并记录 size=0。
+        let id = begin_transfer(&db, &transfers, &task.id, "u1", "empty", "空文件.txt", Some(0), Some(9))
+            .await
+            .unwrap();
+        commit_transfer(&db, &transfers, &id, Some(0)).await.unwrap();
+        let empty_path = root.join("空文件.txt");
+        assert!(empty_path.is_file());
+        assert_eq!(std::fs::metadata(&empty_path).unwrap().len(), 0);
+        let entry = db.get_entry(&task.id, "empty").unwrap().unwrap();
+        assert_eq!(entry.size, Some(0));
+        assert_eq!(entry.local_size, Some(0));
+        assert_eq!(entry.state, "synced");
+
+        // 传输期间任务目录被改名：commit 拒绝写入旧路径，不留下旧目录/文件。
+        let id = begin_transfer(&db, &transfers, &task.id, "u1", "late", "late.txt", Some(4), Some(10))
+            .await
+            .unwrap();
+        write_chunk(&transfers, &id, 0, b"late").await.unwrap();
+        update_task_core(
+            &db,
+            &task.id,
+            "u1",
+            SyncTaskPatch {
+                paused: None,
+                conflict_policy: None,
+                local_name: Some("改名后".into()),
+            },
+        )
+        .unwrap();
+        assert!(commit_transfer(&db, &transfers, &id, Some(4)).await.is_err());
+        assert!(!root.exists());
+        assert!(!root.join("late.txt").exists());
+        cancel_transfer(&transfers, &id).await.unwrap();
+        assert!(db.get_entry(&task.id, "late").unwrap().is_none());
+    }
+
+    #[test]
+    fn contract_json_roundtrip_matches_frontend() {
+        // 前端 SyncRemoteItem 只发送 id/parentId/name/type/size/updatedAt/permissions。
+        let item: SyncRemoteItem = serde_json::from_value(serde_json::json!({
+            "id": "f1",
+            "parentId": "root-dir",
+            "name": "a.txt",
+            "type": "F",
+            "size": 5,
+            "updatedAt": 100,
+            "permissions": { "downloadable": false }
+        }))
+        .unwrap();
+        assert_eq!(item.id, "f1");
+        assert_eq!(item.parent_id.as_deref(), Some("root-dir"));
+        assert_eq!(item.item_type, "F");
+        assert_eq!(item.size, Some(5));
+        assert_eq!(item.updated_at, Some(100));
+        assert_eq!(
+            item.permissions
+                .as_ref()
+                .and_then(|value| value.get("downloadable"))
+                .and_then(|value| value.as_bool()),
+            Some(false)
+        );
+
+        // SyncAction 序列化/反序列化往返一致（camelCase 字段，kind 为 snake_case）。
+        let action = SyncAction::DownloadFile {
+            remote_id: "f1".into(),
+            rel_path: "目录/a.txt".into(),
+            size: Some(5),
+            updated_at: Some(100),
+            backup_existing: true,
+        };
+        let json = serde_json::to_value(&action).unwrap();
+        assert_eq!(json["kind"], "download_file");
+        assert_eq!(json["remoteId"], "f1");
+        assert_eq!(json["relPath"], "目录/a.txt");
+        assert_eq!(json["updatedAt"], 100);
+        assert_eq!(json["backupExisting"], true);
+        let back: SyncAction = serde_json::from_value(json).unwrap();
+        assert!(matches!(
+            back,
+            SyncAction::DownloadFile {
+                ref remote_id,
+                ref rel_path,
+                size: Some(5),
+                updated_at: Some(100),
+                backup_existing: true
+            } if remote_id == "f1" && rel_path == "目录/a.txt"
+        ));
+
+        let plan = SyncPlan {
+            task_id: "ds-1".into(),
+            actions: vec![action],
+            conflicts: vec![SyncConflict {
+                remote_id: "f1".into(),
+                rel_path: "目录/a.txt".into(),
+                reason: "本地文件已修改".into(),
+                policy: "skip".into(),
+            }],
+            download_count: 1,
+            unchanged_count: 2,
+        };
+        let plan_json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(plan_json["taskId"], "ds-1");
+        assert_eq!(plan_json["downloadCount"], 1);
+        assert_eq!(plan_json["unchangedCount"], 2);
+        assert_eq!(plan_json["conflicts"][0]["remoteId"], "f1");
+        assert_eq!(plan_json["conflicts"][0]["relPath"], "目录/a.txt");
     }
 
     #[test]
