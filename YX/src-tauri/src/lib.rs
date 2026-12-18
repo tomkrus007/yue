@@ -470,6 +470,7 @@ pub fn run() {
             store_download::attachment_download_cancel,
             store_download::attachment_download_open,
             store_download::download_open_folder,
+            store_download::local_file_stat,
             store_download::attachment_transcode,
             store_download::media_codec_support,
             disk_sync::disk_sync_list_tasks,

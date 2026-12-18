@@ -968,7 +968,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, nextTick, onMounted, watch } from 'vue'
+import { ref, computed, nextTick, onMounted, onBeforeUnmount, reactive, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { open } from '@tauri-apps/plugin-dialog'
 import { openUrl } from '@tauri-apps/plugin-opener'
@@ -1033,8 +1033,10 @@ import {
   openFileLocally,
   openShareLinkCompose,
   resolveVideoPreview,
+  stopLocalEditWatch,
   vectorizeFiles,
   type DiskSpaceMenuItem,
+  type LocalOpenFileInput,
 } from '../services/disk-advanced'
 import { buildSharePageUrl } from '../services/disk-share-extra'
 
@@ -2207,6 +2209,9 @@ async function confirmBatchDelete() {
   batchDeleteError.value = ''
   try {
     await disk.removeMany(items)
+    for (const item of items) {
+      if (item.type === 'F') clearLocalEditWatchFor(item)
+    }
     pendingBatchDelete.value = null
     selectedIds.value = []
     notice.value = `已删除 ${items.length} 项`
@@ -2438,10 +2443,14 @@ const currentShareRef = computed<PanShareItem | null>(() => {
   }
 })
 
-/* ============ 本地打开 / 本地编辑（D7 / D6 降级） ============ */
+/* ============ 本地打开 / 本地编辑（D7 / D6 自动回传） ============ */
 
 const localOpeningKeys = ref<string[]>([])
 const localEditingKeys = ref<string[]>([])
+/** 本地编辑监听：localOpenKey → watchId */
+const localEditWatchKeys = reactive(new Map<string, string>())
+let localEditSessionUser = authService.getCurrentUserId()
+let localEditSessionUnsub: (() => void) | null = null
 
 function pushBusy(list: string[], key: string) {
   if (key && !list.includes(key)) list.push(key)
@@ -2472,14 +2481,19 @@ function shareFileKey(s: PanShareItem): string {
   return `share:${s.id}:${s.resourceId || s.id}`
 }
 
-function localOpenInput(f: DiskFile, shareId?: string) {
-  const input: { id: string; name: string; type: 'F'; shareId?: string } = {
+function localOpenInput(f: DiskFile, shareId?: string): LocalOpenFileInput {
+  const input: LocalOpenFileInput = {
     id: f.id,
     name: f.name,
     type: 'F',
   }
   const sid = shareId || disk.currentShareId
-  if (sid) input.shareId = sid
+  if (sid) {
+    input.shareId = sid
+  } else {
+    input.dirId = disk.currentDirId || f.parentId || ''
+    input.updatedAt = f.updateTime
+  }
   return input
 }
 
@@ -2517,6 +2531,71 @@ function isLocalOpening(key: string): boolean {
 
 function isLocalEditing(key: string): boolean {
   return localEditingKeys.value.includes(key)
+}
+
+function hasLocalEditWatch(f: DiskFile): boolean {
+  return localEditWatchKeys.has(localOpenKey(f))
+}
+
+function clearLocalEditWatchFor(f: DiskFile): void {
+  const key = localOpenKey(f)
+  const watchId = localEditWatchKeys.get(key)
+  if (!watchId) return
+  stopLocalEditWatch(watchId)
+  localEditWatchKeys.delete(key)
+}
+
+function clearAllLocalEditWatches(): void {
+  for (const watchId of Array.from(localEditWatchKeys.values())) {
+    stopLocalEditWatch(watchId)
+  }
+  localEditWatchKeys.clear()
+}
+
+function findLocalEditKeyByWatch(watchId: string): string | undefined {
+  for (const [key, id] of localEditWatchKeys) {
+    if (id === watchId) return key
+  }
+  return undefined
+}
+
+function handleLocalEditSaved(payload: {
+  watchId: string
+  name: string
+  newFileId: string
+  trashedOldId?: string
+}): void {
+  const oldKey = findLocalEditKeyByWatch(payload.watchId)
+  if (oldKey) {
+    localEditWatchKeys.delete(oldKey)
+    const sep = oldKey.lastIndexOf(':')
+    const prefix = sep >= 0 ? oldKey.slice(0, sep + 1) : ''
+    localEditWatchKeys.set(`${prefix}${payload.newFileId}`, payload.watchId)
+  }
+  notice.value = `已自动回传「${payload.name}」`
+  void disk.refresh().catch((e) => {
+    disk.error = errorText(e, '刷新云盘失败')
+  })
+}
+
+function handleLocalEditError(payload: {
+  watchId: string
+  name: string
+  error: string
+}): void {
+  disk.error = payload.error || `本地编辑自动回传「${payload.name}」失败`
+}
+
+function handleLocalEditStatus(payload: {
+  watchId: string
+  name: string
+  status: 'watching' | 'uploading' | 'saved' | 'error' | 'stopped'
+}): void {
+  if (payload.status === 'uploading') {
+    notice.value = `正在回传「${payload.name}」的修改…`
+  } else if (payload.status === 'saved') {
+    notice.value = `已自动回传「${payload.name}」`
+  }
 }
 
 async function onLocalOpen(f: DiskFile) {
@@ -2558,21 +2637,42 @@ async function onLocalEdit(f: DiskFile) {
   if (!canLocalEdit(f)) return
   const key = localOpenKey(f)
   if (localEditingKeys.value.includes(key)) return
+  // 同一文件已有监听时先停止旧监听，避免重复上传；随后重新下载新副本并开启监听。
+  const existingWatch = localEditWatchKeys.get(key)
+  if (existingWatch) {
+    stopLocalEditWatch(existingWatch)
+    localEditWatchKeys.delete(key)
+  }
   disk.error = ''
   notice.value = ''
   pushBusy(localEditingKeys.value, key)
   try {
-    const result = await openFileForLocalEdit(localOpenInput(f))
-    if (result.canUploadBack === false) {
-      notice.value = `已下载并打开「${f.name}」；当前版本暂不支持自动回传，请修改后手动上传`
+    const result = await openFileForLocalEdit(localOpenInput(f), {
+      onLocalEditSaved: handleLocalEditSaved,
+      onLocalEditError: handleLocalEditError,
+      onLocalEditStatus: handleLocalEditStatus,
+    })
+    if (result.canUploadBack && result.watchId) {
+      localEditWatchKeys.set(key, result.watchId)
+      notice.value =
+        '本地编辑已开启：保存文件后将自动回传（旧云端文件会进入回收站）；可用「停止本地编辑」结束'
     } else {
-      notice.value = `已在本地打开「${f.name}」`
+      notice.value = `已下载并打开「${f.name}」；${result.reason || '当前不支持自动回传，请修改后手动上传'}`
     }
   } catch (e) {
     disk.error = errorText(e, '本地编辑失败')
   } finally {
     removeBusy(localEditingKeys.value, key)
   }
+}
+
+function onStopLocalEdit(f: DiskFile) {
+  const key = localOpenKey(f)
+  const watchId = localEditWatchKeys.get(key)
+  if (!watchId) return
+  stopLocalEditWatch(watchId)
+  localEditWatchKeys.delete(key)
+  notice.value = `已停止本地编辑「${f.name}」`
 }
 
 /* ============ 知识化（F4） ============ */
@@ -3033,14 +3133,23 @@ function fileActions(f: DiskFile): FileAction[] {
     })
   }
   if (canLocalEdit(f)) {
-    const busy = isLocalEditing(localOpenKey(f))
+    const key = localOpenKey(f)
+    const busy = isLocalEditing(key)
     actions.push({
       key: 'localEdit',
       label: busy ? '打开中…' : '本地编辑',
       class: 'secondary small',
-      title: '下载并打开编辑（当前版本不会自动回传，需手动上传）',
+      title: '下载并打开编辑，修改保存后自动回传云端（旧云端文件会进入回收站）',
       disabled: busy,
     })
+    if (hasLocalEditWatch(f)) {
+      actions.push({
+        key: 'stopLocalEdit',
+        label: '停止本地编辑',
+        class: 'secondary small',
+        title: '停止监听本地文件修改，结束自动回传',
+      })
+    }
   }
   if (!disk.currentShareId && canOnlineEdit(f) && f.permissions?.onlineEditable !== false) {
     actions.push({ key: 'onlineEdit', label: '在线编辑', class: 'small' })
@@ -3115,6 +3224,7 @@ function onFileAction(key: string, f: DiskFile) {
     case 'videoPreview': void onVideoPreview(f); break
     case 'localOpen': void onLocalOpen(f); break
     case 'localEdit': void onLocalEdit(f); break
+    case 'stopLocalEdit': onStopLocalEdit(f); break
     case 'onlineEdit': void onOnlineEdit(f); break
     case 'rename': onRename(f); break
     case 'move': onMoveCopy(f, 'move'); break
@@ -3181,11 +3291,28 @@ onMounted(async () => {
     router.replace('/login')
     return
   }
+  localEditSessionUser = authService.getCurrentUserId()
+  localEditSessionUnsub = authService.onSessionChange(() => {
+    const current = authService.getCurrentUserId()
+    if (!authService.getAccessToken() || current !== localEditSessionUser) {
+      localEditSessionUser = current
+      clearAllLocalEditWatches()
+    }
+  })
   refreshFeatureFlags()
   await disk.loadDrives()
   void loadAndApplySpaceMenu()
   if (route.query.share) await handleShareDeepLink()
   else await handleSearchDeepLink()
+})
+
+onBeforeUnmount(() => {
+  if (localEditSessionUnsub) {
+    const unsub = localEditSessionUnsub
+    localEditSessionUnsub = null
+    unsub()
+  }
+  clearAllLocalEditWatches()
 })
 
 watch(
@@ -3950,6 +4077,7 @@ async function confirmDelete() {
   deleteError.value = ''
   try {
     await disk.remove(f)
+    if (f.type === 'F') clearLocalEditWatchFor(f)
     pendingDelete.value = null
   } catch (e: any) {
     deleteError.value = e?.message || String(e)
