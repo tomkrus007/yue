@@ -4,9 +4,12 @@
  * 与「群聊 → 任务与文档 → 团队文档」使用同一套接口：
  *   列表    GET  /v1/directories/{dirId}/items?access_token=
  *   新建目录 POST /v1/directories/create        {name, parentId}
- *   重命名   POST /v1/directories/rename|/v1/files/rename {dirId|fileId, name}
- *   移动     POST /v1/directories/move|/v1/files/move    {dirId|fileId, targetParentId}
- *   删除     POST /v1/directories/delete?dirId= | /v1/files/delete?fileId=
+ *   重命名   POST /v1/directories/rename|/v1/files/rename {dirId|id, name}
+ *   移动     POST /v1/directories/move|/v1/files/move    {dirId|ids, targetParentId}
+ *   复制     POST /v1/resources/copy                     {fileIds,dirIds,targetParentId[,principal]}
+ *   复制进度 GET  /v1/resources/task/{taskId}/progress
+ *   取消复制 POST /v1/resources/task/{taskId}/cancel     {id}
+ *   删除     POST /v1/directories/delete?dirId= | /v1/files/delete {ids}
  *   下载     GET  /v1/sign/download?fileId=
  *   预览     GET  /v1/files/{fileId}/preview
  *   共享列表 GET  /v1/share/{way}/list?offset=&limit=&sortField=createdAt desc
@@ -90,20 +93,44 @@ function withToken(path: string): string {
   )
 }
 
+/** 统一把云盘业务错误/HTTP 错误转成可读中文提示 */
+function panErrorMessage(status: number, json: any, text: string): string {
+  const raw = String((json && (json.message || json.error)) || '').trim()
+  const code = json ? Number(json.code) : NaN
+  if (code === 401 || status === 401) return '登录已过期，请重新登录'
+  if (code === 403 || status === 403) return '没有权限执行该操作'
+  if (code === 404 || status === 404) return '资源不存在或已被删除'
+  if (/parameter parsing failed|params?\.?invalid/i.test(raw)) {
+    return '请求参数不正确，请稍后重试'
+  }
+  if (raw) return raw
+  if (status >= 500) return '云盘服务暂时不可用，请稍后重试'
+  if (text) return `云盘请求失败（HTTP ${status}）：${text.slice(0, 120)}`
+  return `云盘请求失败（HTTP ${status}）`
+}
+
 async function requestRaw(
   method: 'GET' | 'POST',
   path: string,
   body?: Record<string, unknown>,
   headers?: Record<string, string>,
 ): Promise<any> {
-  const resp = await fetch(withToken(path), {
-    method,
-    headers: {
-      ...(body ? { 'Content-Type': 'application/json' } : {}),
-      ...(headers || {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  })
+  let resp: Awaited<ReturnType<typeof fetch>>
+  try {
+    resp = await fetch(withToken(path), {
+      method,
+      headers: {
+        ...(body ? { 'Content-Type': 'application/json' } : {}),
+        ...(headers || {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+    })
+  } catch (err: any) {
+    const msg = String(err?.message || err || '')
+    throw new Error(
+      /[\u4e00-\u9fa5]/.test(msg) ? msg : '无法连接云盘服务，请检查网络后重试',
+    )
+  }
   const text = await resp.text()
   let json: any = null
   try {
@@ -111,11 +138,8 @@ async function requestRaw(
   } catch {
     /* 非 JSON 响应 */
   }
-  if (!resp.ok || !json || json.code !== 200) {
-    const msg =
-      (json && (json.message || json.error)) ||
-      `云盘请求失败: HTTP ${resp.status} ${text.slice(0, 120)}`
-    throw new Error(msg)
+  if (!resp.ok || !json || Number(json.code) !== 200) {
+    throw new Error(panErrorMessage(resp.status, json, text))
   }
   return json
 }
@@ -795,6 +819,18 @@ export function deleteItem(item: PanDiskItem): Promise<unknown> {
     : request('POST', '/v1/files/delete', { ids: [item.id] })
 }
 
+/** 校验并规范化文件/目录名称（重命名弹窗与 store 共用） */
+export function normalizeDiskName(name: string): string {
+  const value = String(name ?? '').trim()
+  if (!value) throw new Error('名称不能为空')
+  if (value.length > 255) throw new Error('名称不能超过 255 个字符')
+  if (/[\\/:*?"<>|]/.test(value)) {
+    throw new Error('名称不能包含 \\ / : * ? " < > | 等字符')
+  }
+  if (value === '.' || value === '..') throw new Error('名称不合法')
+  return value
+}
+
 /** 重命名文件或目录 */
 export function renameItem(item: PanDiskItem, name: string): Promise<unknown> {
   return item.type === 'D'
@@ -807,6 +843,144 @@ export function moveItem(item: PanDiskItem, targetParentId: string): Promise<unk
   return item.type === 'D'
     ? request('POST', '/v1/directories/move', { dirId: item.id, targetParentId })
     : request('POST', '/v1/files/move', { ids: [item.id], targetParentId })
+}
+
+/* ============ 复制（异步任务） ============ */
+
+export interface PanCopyInput {
+  fileIds?: string[]
+  dirIds?: string[]
+  targetParentId: string
+  /** 跨空间复制时的主体参数（静态证据中为可选） */
+  principal?: unknown
+}
+
+export interface PanCopyResult {
+  /** 原版静态证据：status===9 表示立即完成 */
+  status: number
+  taskId: string
+  /** status===9 时视为立即完成，无需轮询 */
+  done: boolean
+}
+
+export interface PanCopyProgress {
+  /** 0-100 */
+  progress: number
+  /** 原始状态值（数值或字符串） */
+  status: number | string
+  done: boolean
+  failed: boolean
+  cancelled: boolean
+  message: string
+}
+
+/**
+ * 复制文件/目录到目标目录。
+ * 原版新文档模块：POST /v1/resources/copy {fileIds,dirIds,targetParentId[,principal]}
+ * 响应 data {status,taskId}；status===9 表示同步完成，否则轮询 copyProgress。
+ */
+export async function copyResources(input: PanCopyInput): Promise<PanCopyResult> {
+  const fileIds = (input.fileIds || []).filter(Boolean)
+  const dirIds = (input.dirIds || []).filter(Boolean)
+  if (!fileIds.length && !dirIds.length) {
+    throw new Error('请选择要复制的文件或目录')
+  }
+  if (!input.targetParentId) throw new Error('请选择目标目录')
+  const body: Record<string, unknown> = {
+    fileIds,
+    dirIds,
+    targetParentId: input.targetParentId,
+  }
+  if (
+    input.principal !== undefined &&
+    input.principal !== null &&
+    input.principal !== ''
+  ) {
+    body.principal = input.principal
+  }
+  const data = await request<any>('POST', '/v1/resources/copy', body)
+  const status = Number(data?.status)
+  const taskId = String(data?.taskId ?? data?.id ?? '')
+  const done = status === 9
+  if (!done && !taskId) throw new Error('复制任务创建成功但未返回任务编号')
+  return { status: Number.isFinite(status) ? status : 0, taskId, done }
+}
+
+function normalizeCopyProgress(data: any): PanCopyProgress {
+  const obj = data && typeof data === 'object' ? data : { progress: data }
+  const rawProgress = Number(obj.progress ?? obj.percent ?? obj.rate ?? 0)
+  const progress = Number.isFinite(rawProgress)
+    ? Math.max(0, Math.min(100, rawProgress))
+    : 0
+  const rawStatus = obj.status
+  const statusText =
+    typeof rawStatus === 'string' ? rawStatus.toLowerCase() : ''
+  const statusNum = typeof rawStatus === 'number' ? rawStatus : Number(rawStatus)
+  const message = String(obj.message || obj.error || obj.errorMessage || '')
+  const failed =
+    (Number.isFinite(statusNum) && statusNum < 0) ||
+    rawProgress < 0 ||
+    obj.success === false ||
+    obj.failed === true ||
+    /fail|error/.test(statusText) ||
+    (!!obj.error && obj.success !== true)
+  const cancelled =
+    obj.cancelled === true ||
+    obj.canceled === true ||
+    /cancel/.test(statusText)
+  const done =
+    !failed &&
+    !cancelled &&
+    (progress >= 100 ||
+      statusNum === 9 ||
+      statusNum === 100 ||
+      /success|done|complete/.test(statusText))
+  return {
+    progress: done ? 100 : progress,
+    status: rawStatus ?? 0,
+    done,
+    failed,
+    cancelled,
+    message,
+  }
+}
+
+/**
+ * 查询复制任务进度。
+ * 原版静态证据：GET /v1/resources/task/{taskId}/progress → data {progress,...}，
+ * progress===100 视为完成；同时兼容 data.status===9/100 等完成态与负值/error 失败态。
+ */
+export async function copyProgress(taskId: string): Promise<PanCopyProgress> {
+  const id = String(taskId || '').trim()
+  if (!id) throw new Error('缺少复制任务编号')
+  const data = await request<any>(
+    'GET',
+    `/v1/resources/task/${encodeURIComponent(id)}/progress`,
+  )
+  return normalizeCopyProgress(data)
+}
+
+/** 取消复制任务（原版：POST /v1/resources/task/{taskId}/cancel，JSON {id}） */
+export function cancelCopy(taskId: string): Promise<unknown> {
+  const id = String(taskId || '').trim()
+  if (!id) return Promise.reject(new Error('缺少复制任务编号'))
+  return request(
+    'POST',
+    `/v1/resources/task/${encodeURIComponent(id)}/cancel`,
+    { id },
+  )
+}
+
+/** 列出目录下的子目录（供移动/复制目标树懒加载） */
+export async function listChildDirs(dirId: string): Promise<DiskFile[]> {
+  const items = await listDir(dirId)
+  return items
+    .filter(
+      (it) =>
+        it && it.type === 'D' && !!it.id && it.permissions?.readable !== false,
+    )
+    .map(panItemToDiskFile)
+    .sort((a, b) => a.name.localeCompare(b.name, 'zh'))
 }
 
 /** 下载地址（302 前的签名 URL） */
