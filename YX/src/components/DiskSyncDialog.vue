@@ -4,7 +4,7 @@
       <header>
         <div class="title-block">
           <h3>同步到本地</h3>
-          <p class="subtitle">单向下行同步：只下载云端变更，不上传本地改动</p>
+          <p class="subtitle">支持双向同步与单向下行：按任务设置同步云端与本地变更</p>
         </div>
         <button
           class="secondary small"
@@ -53,20 +53,52 @@
           </div>
 
           <div class="field">
+            <span class="field-label">同步模式</span>
+            <div class="policy-list">
+              <label :class="{ active: syncMode === 'bidirectional' }">
+                <input v-model="syncMode" type="radio" value="bidirectional" />
+                <span class="policy-text">
+                  双向同步
+                  <small>
+                    云端 ↔ 本地：本地新增、修改、删除会同步到云端，云端变更也会下载到本地；删除或覆盖旧云端文件时，旧云端文件会进入回收站
+                  </small>
+                </span>
+              </label>
+              <label :class="{ active: syncMode === 'download_only' }">
+                <input v-model="syncMode" type="radio" value="download_only" />
+                <span class="policy-text">
+                  单向下载
+                  <small>仅云端 → 本地：只下载云端新增、修改和删除，不上传本地改动</small>
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <div class="field">
             <span class="field-label">本地文件冲突处理</span>
             <div class="policy-list">
               <label :class="{ active: conflictPolicy === 'backup_and_overwrite' }">
                 <input v-model="conflictPolicy" type="radio" value="backup_and_overwrite" />
                 <span class="policy-text">
-                  备份本地改动后覆盖
+                  云端覆盖本地（先备份本地改动）
                   <small>本地修改过的文件先备份到冲突备份目录，再写入云端版本</small>
+                </span>
+              </label>
+              <label
+                v-if="syncMode === 'bidirectional'"
+                :class="{ active: conflictPolicy === 'local_overwrite_cloud' }"
+              >
+                <input v-model="conflictPolicy" type="radio" value="local_overwrite_cloud" />
+                <span class="policy-text">
+                  本地覆盖云端
+                  <small>以本地版本覆盖云端文件；旧云端文件会进入回收站</small>
                 </span>
               </label>
               <label :class="{ active: conflictPolicy === 'skip' }">
                 <input v-model="conflictPolicy" type="radio" value="skip" />
                 <span class="policy-text">
-                  跳过本地已修改文件
-                  <small>保留本地文件，不同步该文件的云端版本</small>
+                  跳过冲突文件
+                  <small>保留本地文件，不同步该文件的云端版本或本地上传</small>
                 </span>
               </label>
             </div>
@@ -103,7 +135,12 @@
           </div>
 
           <p class="down-only-hint">
-            当前为单向下行：只下载云端新增、修改和删除，不会上传本地的修改或新增文件。
+            <template v-if="syncMode === 'bidirectional'">
+              当前为双向同步：本地新增、修改和删除会上传到云端，云端变更也会下载到本地；删除或覆盖旧云端文件时，旧云端文件会进入回收站。
+            </template>
+            <template v-else>
+              当前为单向下行：只下载云端新增、修改和删除，不会上传本地的修改或新增文件。
+            </template>
           </p>
           <p v-if="sync.createError" class="sync-error" role="alert">{{ sync.createError }}</p>
         </div>
@@ -140,7 +177,7 @@
         <div v-if="sync.loading && !sync.tasks.length" class="state">加载中…</div>
         <div v-else-if="!sync.tasks.length" class="empty-state">
           <p>还没有同步任务。</p>
-          <p class="hint">在云盘目录行点击「同步到本地」即可创建；当前仅支持单向下行同步。</p>
+          <p class="hint">在云盘目录行点击「同步到本地」即可创建；支持双向同步与单向下行同步。</p>
         </div>
 
         <div v-else class="task-list">
@@ -148,6 +185,7 @@
             <div class="task-head">
               <div class="task-title">
                 <span class="task-name" :title="task.dirName">{{ task.dirName }}</span>
+                <span class="mode-tag" :class="taskMode(task)">{{ taskModeLabel(task) }}</span>
                 <span class="status-tag" :class="statusClass(task)">{{ statusLabel(task) }}</span>
               </div>
               <div class="task-actions">
@@ -220,6 +258,32 @@
             <div v-if="editingSettingsId === task.id" class="settings-panel">
               <div class="filter-grid">
                 <label class="filter-field">
+                  <span class="filter-label">同步模式</span>
+                  <select v-model="editSyncMode">
+                    <option value="download_only">单向下载（仅云端 → 本地）</option>
+                    <option value="bidirectional">双向同步（云端 ↔ 本地）</option>
+                  </select>
+                  <small class="field-hint">
+                    双向会同步本地新增/修改/删除到云端；删除或覆盖旧云端文件会进入回收站
+                  </small>
+                </label>
+                <label class="filter-field">
+                  <span class="filter-label">冲突策略</span>
+                  <select v-model="editConflictPolicy">
+                    <option value="backup_and_overwrite">云端覆盖本地（先备份本地改动）</option>
+                    <option
+                      v-if="editSyncMode === 'bidirectional'"
+                      value="local_overwrite_cloud"
+                    >
+                      本地覆盖云端（旧云端文件进入回收站）
+                    </option>
+                    <option value="skip">跳过冲突文件</option>
+                  </select>
+                  <small class="field-hint">修改后下次同步生效</small>
+                </label>
+              </div>
+              <div class="filter-grid">
+                <label class="filter-field">
                   <span class="filter-label">跳过超过（MB）</span>
                   <input
                     v-model="editMaxFileSizeInput"
@@ -279,10 +343,27 @@
                   <span v-else-if="sync.progressFor(task.id)?.phase === 'applying'">
                     正在整理本地目录…
                   </span>
-                  <span v-else>
+                  <span v-else-if="sync.progressFor(task.id)?.phase === 'downloading'">
                     正在下载 {{ sync.progressFor(task.id)?.done ?? 0 }} /
                     {{ sync.progressFor(task.id)?.total ?? 0 }} 个文件
                   </span>
+                  <span v-else-if="sync.progressFor(task.id)?.phase === 'uploading'">
+                    正在同步云端变更
+                    <template v-if="(sync.progressFor(task.id)?.uploadCount ?? 0) > 0">
+                      · 上传 {{ sync.progressFor(task.id)?.uploaded ?? 0 }}/{{
+                        sync.progressFor(task.id)?.uploadCount ?? 0
+                      }}
+                    </template>
+                    <template v-if="(sync.progressFor(task.id)?.remoteDeleteCount ?? 0) > 0">
+                      · 删除云端 {{ sync.progressFor(task.id)?.remoteDeleted ?? 0 }}/{{
+                        sync.progressFor(task.id)?.remoteDeleteCount ?? 0
+                      }}
+                    </template>
+                  </span>
+                  <span v-else-if="sync.progressFor(task.id)?.phase === 'reconciling'">
+                    正在更新同步记录…
+                  </span>
+                  <span v-else>正在同步…</span>
                   <span
                     v-if="(sync.progressFor(task.id)?.failed ?? 0) > 0"
                     class="failed-text"
@@ -295,6 +376,19 @@
                   class="progress-bar"
                 >
                   <div class="progress-fill" :style="{ width: percent(task.id) + '%' }"></div>
+                </div>
+                <div
+                  v-else-if="
+                    sync.progressFor(task.id)?.phase === 'uploading' &&
+                    ((sync.progressFor(task.id)?.uploadCount ?? 0) > 0 ||
+                      (sync.progressFor(task.id)?.remoteDeleteCount ?? 0) > 0)
+                  "
+                  class="progress-bar"
+                >
+                  <div
+                    class="progress-fill"
+                    :style="{ width: remotePercent(task.id) + '%' }"
+                  ></div>
                 </div>
                 <div v-if="sync.progressFor(task.id)?.current" class="current-file">
                   <span class="current-name" :title="sync.progressFor(task.id)?.current">
@@ -316,6 +410,32 @@
                 </p>
               </template>
               <template v-else>
+                <p
+                  v-if="
+                    (sync.progressFor(task.id)?.uploadCount ?? 0) > 0 ||
+                    (sync.progressFor(task.id)?.remoteDeleteCount ?? 0) > 0
+                  "
+                  class="progress-summary"
+                >
+                  <template v-if="(sync.progressFor(task.id)?.uploadCount ?? 0) > 0">
+                    上传 {{ sync.progressFor(task.id)?.uploaded ?? 0 }}/{{
+                      sync.progressFor(task.id)?.uploadCount ?? 0
+                    }} 个文件到云端
+                  </template>
+                  <template
+                    v-if="
+                      (sync.progressFor(task.id)?.uploadCount ?? 0) > 0 &&
+                      (sync.progressFor(task.id)?.remoteDeleteCount ?? 0) > 0
+                    "
+                  >
+                    ·
+                  </template>
+                  <template v-if="(sync.progressFor(task.id)?.remoteDeleteCount ?? 0) > 0">
+                    删除云端 {{ sync.progressFor(task.id)?.remoteDeleted ?? 0 }}/{{
+                      sync.progressFor(task.id)?.remoteDeleteCount ?? 0
+                    }} 项
+                  </template>
+                </p>
                 <p v-if="sync.progressFor(task.id)?.summary" class="progress-summary">
                   {{ sync.progressFor(task.id)?.summary }}
                 </p>
@@ -397,6 +517,8 @@ import {
   DISK_SYNC_INTERVAL_OPTIONS,
   isTaskPaused,
   useDiskSyncStore,
+  type DiskSyncConflictPolicy,
+  type DiskSyncMode,
 } from '../stores/diskSync'
 import { usePreferencesStore } from '../stores/preferences'
 import type { SyncTask } from '../services/disk-sync'
@@ -409,7 +531,8 @@ const sync = useDiskSyncStore()
 const prefs = usePreferencesStore()
 
 const baseDir = ref('')
-const conflictPolicy = ref<'backup_and_overwrite' | 'skip'>('backup_and_overwrite')
+const syncMode = ref<DiskSyncMode>('bidirectional')
+const conflictPolicy = ref<DiskSyncConflictPolicy>('backup_and_overwrite')
 const maxFileSizeMbInput = ref('')
 const ignorePatternsInput = ref(DEFAULT_SYNC_IGNORE_PATTERNS)
 const submitting = ref(false)
@@ -418,6 +541,8 @@ const cancelTaskId = ref('')
 const deleteLocalOnCancel = ref(false)
 const removing = ref(false)
 const editingSettingsId = ref('')
+const editSyncMode = ref<DiskSyncMode>('download_only')
+const editConflictPolicy = ref<DiskSyncConflictPolicy>('backup_and_overwrite')
 const editMaxFileSizeInput = ref('')
 const editIgnorePatterns = ref(DEFAULT_SYNC_IGNORE_PATTERNS)
 const savingSettings = ref(false)
@@ -499,6 +624,7 @@ watch(
   (target) => {
     if (!target) return
     baseDir.value = ''
+    syncMode.value = 'bidirectional'
     conflictPolicy.value = 'backup_and_overwrite'
     maxFileSizeMbInput.value = ''
     ignorePatternsInput.value = DEFAULT_SYNC_IGNORE_PATTERNS
@@ -507,6 +633,21 @@ watch(
   },
   { immediate: true },
 )
+
+watch(syncMode, (mode) => {
+  if (mode === 'download_only' && conflictPolicy.value === 'local_overwrite_cloud') {
+    conflictPolicy.value = 'backup_and_overwrite'
+  }
+})
+
+watch(editSyncMode, (mode) => {
+  if (
+    mode === 'download_only' &&
+    editConflictPolicy.value === 'local_overwrite_cloud'
+  ) {
+    editConflictPolicy.value = 'backup_and_overwrite'
+  }
+})
 
 watch(
   () => sync.dialogOpen,
@@ -580,6 +721,27 @@ function percent(taskId: string): number {
   return Math.min(100, Math.round((progress.done / progress.total) * 100))
 }
 
+function remotePercent(taskId: string): number {
+  const progress = sync.progressFor(taskId)
+  if (!progress) return 0
+  const uploadTotal = Math.max(0, progress.uploadCount || 0)
+  const deleteTotal = Math.max(0, progress.remoteDeleteCount || 0)
+  const total = uploadTotal + deleteTotal
+  if (!total) return 0
+  const done =
+    Math.min(uploadTotal, Math.max(0, progress.uploaded || 0)) +
+    Math.min(deleteTotal, Math.max(0, progress.remoteDeleted || 0))
+  return Math.min(100, Math.round((done / total) * 100))
+}
+
+function taskMode(task: SyncTask): 'download_only' | 'bidirectional' {
+  return task.mode === 'bidirectional' ? 'bidirectional' : 'download_only'
+}
+
+function taskModeLabel(task: SyncTask): string {
+  return taskMode(task) === 'bidirectional' ? '双向同步' : '单向下载'
+}
+
 function taskError(task: SyncTask): string {
   return task.lastError ? sanitizeSyncError(task.lastError, '同步失败') : ''
 }
@@ -616,6 +778,15 @@ function toggleSettings(task: SyncTask): void {
     return
   }
   editingSettingsId.value = task.id
+  editSyncMode.value = task.mode === 'bidirectional' ? 'bidirectional' : 'download_only'
+  const policy = String(task.conflictPolicy || '')
+  editConflictPolicy.value =
+    policy === 'skip' || policy === 'local_overwrite_cloud'
+      ? policy
+      : 'backup_and_overwrite'
+  if (editSyncMode.value === 'download_only' && editConflictPolicy.value === 'local_overwrite_cloud') {
+    editConflictPolicy.value = 'backup_and_overwrite'
+  }
   editMaxFileSizeInput.value = formatMaxFileSizeMb(task.maxFileSizeMb)
   editIgnorePatterns.value =
     task.ignorePatterns !== undefined && task.ignorePatterns !== null
@@ -633,9 +804,16 @@ async function saveSettings(task: SyncTask): Promise<void> {
   if (savingSettings.value) return
   savingSettings.value = true
   try {
+    const mode = editSyncMode.value
+    const policy =
+      mode === 'download_only' && editConflictPolicy.value === 'local_overwrite_cloud'
+        ? 'backup_and_overwrite'
+        : editConflictPolicy.value
     const ok = await sync.updateTaskSettings(task.id, {
       ignorePatterns: editIgnorePatterns.value.trim(),
       maxFileSizeMb: parseMaxFileSizeMb(editMaxFileSizeInput.value),
+      mode,
+      conflictPolicy: policy,
     })
     if (ok) {
       editingSettingsId.value = ''
@@ -712,9 +890,15 @@ async function submitCreate(): Promise<void> {
   if (submitting.value) return
   submitting.value = true
   try {
+    const mode = syncMode.value
+    const policy =
+      mode === 'download_only' && conflictPolicy.value === 'local_overwrite_cloud'
+        ? 'backup_and_overwrite'
+        : conflictPolicy.value
     await sync.confirmCreate({
       baseDir: effectiveBaseDir.value || null,
-      conflictPolicy: conflictPolicy.value,
+      mode,
+      conflictPolicy: policy,
       ignorePatterns: ignorePatternsInput.value.trim(),
       maxFileSizeMb: parseMaxFileSizeMb(maxFileSizeMbInput.value),
     })
@@ -824,6 +1008,10 @@ function onIntervalChange(event: Event): void {
   gap: 4px;
   min-width: 0;
 }
+.filter-field select {
+  width: 100%;
+  box-sizing: border-box;
+}
 .filter-label { font-size: 12px; color: var(--text); }
 .field-hint { color: var(--text-muted); font-size: 11px; line-height: 1.5; }
 .sync-dialog .text-input {
@@ -908,6 +1096,12 @@ function onIntervalChange(event: Event): void {
   font-size: 14px; font-weight: 600;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.mode-tag {
+  flex: none; padding: 1px 7px; border-radius: 4px;
+  font-size: 11px; line-height: 1.6;
+  background: var(--info-soft); color: var(--info-text);
+}
+.mode-tag.download_only { background: var(--chip-bg); color: var(--chip-text); }
 .status-tag {
   flex: none; padding: 1px 7px; border-radius: 4px;
   font-size: 11px; line-height: 1.6;

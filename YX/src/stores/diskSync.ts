@@ -15,6 +15,7 @@ import { authService } from '../services/auth'
 import {
   actionErrorName,
   actionErrorText,
+  actionKind,
   actionRelPath,
   actionRemoteId,
   actionSize,
@@ -26,8 +27,11 @@ import {
   isSyncRootInvalidError,
   listSyncTasks,
   markSyncAbandoned,
+  normalizeSyncConflictPolicy,
+  normalizeSyncMode,
   openSyncFolder,
   prepareSyncPlan,
+  reconcileSyncEntries,
   removeSyncTask,
   sanitizeSyncError,
   setSyncStatus,
@@ -36,6 +40,8 @@ import {
   type SyncTask,
   type SyncTaskStatus,
 } from '../services/disk-sync'
+import { createDirectoryResolver } from '../services/disk-pan'
+import { executeSyncUploadAction } from '../services/disk-sync-upload'
 
 export interface DiskSyncCreateInput {
   dirId: string
@@ -61,8 +67,16 @@ export type DiskSyncPhase =
   | 'planning'
   | 'applying'
   | 'downloading'
+  | 'uploading'
+  | 'reconciling'
   | 'done'
   | 'error'
+
+export type DiskSyncMode = 'download_only' | 'bidirectional'
+export type DiskSyncConflictPolicy =
+  | 'backup_and_overwrite'
+  | 'skip'
+  | 'local_overwrite_cloud'
 
 export interface DiskSyncProgress {
   taskId: string
@@ -87,7 +101,15 @@ export interface DiskSyncProgress {
   blocked: number
   /** 远端与本地一致、无需下载的文件数 */
   unchanged: number
-  /** 面向用户的结果摘要（冲突/跳过/已是最新等），空串表示无额外提示 */
+  /** 已上传到云端的文件数 */
+  uploaded: number
+  /** 计划中需要上传到云端的文件数 */
+  uploadCount: number
+  /** 已同步删除的云端条目数 */
+  remoteDeleted: number
+  /** 计划中需要删除的云端条目数 */
+  remoteDeleteCount: number
+  /** 面向用户的结果摘要（冲突/跳过/上传/云端删除/已是最新等），空串表示无额外提示 */
   summary: string
   error: string
 }
@@ -95,7 +117,9 @@ export interface DiskSyncProgress {
 export interface ConfirmCreateOptions {
   /** 本地父目录；默认由 Rust 取 `{下载目录}/同步盘`（传 null） */
   baseDir?: string | null
-  conflictPolicy?: 'backup_and_overwrite' | 'skip'
+  /** 双向同步或单向下行；默认 download_only */
+  mode?: DiskSyncMode
+  conflictPolicy?: DiskSyncConflictPolicy
   /** 忽略规则（分号/逗号分隔）；省略时使用 Rust 默认规则 */
   ignorePatterns?: string
   /** 跳过超过该大小的文件（MB）；null/0 表示不限 */
@@ -226,6 +250,10 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
       filtered: 0,
       blocked: 0,
       unchanged: 0,
+      uploaded: 0,
+      uploadCount: 0,
+      remoteDeleted: 0,
+      remoteDeleteCount: 0,
       summary: '',
       error: '',
     }
@@ -346,6 +374,10 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
       filtered: 0,
       blocked: 0,
       unchanged: 0,
+      uploaded: 0,
+      uploadCount: 0,
+      remoteDeleted: 0,
+      remoteDeleteCount: 0,
       summary: '',
       error: '',
     })
@@ -393,10 +425,47 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
       const actions = plan.actions
       const downloads: SyncAction[] = []
       const structural: SyncAction[] = []
+      const uploadActions: SyncAction[] = []
+      const remoteDeleteActions: SyncAction[] = []
+      const remoteActions: SyncAction[] = []
       for (const action of actions) {
-        if (action && action.kind === 'download_file') downloads.push(action)
-        else if (action) structural.push(action)
+        if (!action) continue
+        const kind = actionKind(action)
+        if (kind === 'download_file') {
+          downloads.push(action)
+        } else if (
+          kind === 'create_remote_dir' ||
+          kind === 'upload_new_file' ||
+          kind === 'upload_replace_file'
+        ) {
+          uploadActions.push(action)
+          remoteActions.push(action)
+        } else if (kind === 'delete_remote' || kind === 'delete_remote_dir') {
+          remoteDeleteActions.push(action)
+          remoteActions.push(action)
+        } else {
+          structural.push(action)
+        }
       }
+      const uploadFileCount = uploadActions.filter((action) => {
+        const kind = actionKind(action)
+        return kind === 'upload_new_file' || kind === 'upload_replace_file'
+      }).length
+      const uploadDirCount = uploadActions.length - uploadFileCount
+      const uploadCount =
+        typeof plan.uploadCount === 'number' &&
+        Number.isFinite(plan.uploadCount) &&
+        plan.uploadCount >= 0
+          ? plan.uploadCount
+          : uploadFileCount
+      const remoteDeleteCount =
+        typeof plan.remoteDeleteCount === 'number' &&
+        Number.isFinite(plan.remoteDeleteCount) &&
+        plan.remoteDeleteCount >= 0
+          ? plan.remoteDeleteCount
+          : remoteDeleteActions.length
+      progress.uploadCount = uploadCount
+      progress.remoteDeleteCount = remoteDeleteCount
 
       const conflicts = plan.conflicts ?? []
       const backups = conflicts.filter((item) => item.policy === 'backup_and_overwrite').length
@@ -410,14 +479,30 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
       progress.blocked = blocked
       progress.filtered = plan.filteredCount ?? plan.filtered?.length ?? 0
       progress.unchanged = plan.unchangedCount ?? 0
-      const summaryParts: string[] = []
-      if (backups > 0) summaryParts.push(`${backups} 项本地修改按「备份后覆盖」处理`)
-      if (skipped > 0) summaryParts.push(`${skipped} 项本地修改按「跳过」处理`)
-      if (blocked > 0) summaryParts.push(`${blocked} 项路径冲突未同步`)
-      if (progress.filtered > 0) {
-        summaryParts.push(`${progress.filtered} 项按忽略规则/大小上限跳过`)
+
+      const baseSummaryParts = (): string[] => {
+        const parts: string[] = []
+        if (backups > 0) parts.push(`${backups} 项本地修改按「备份后覆盖」处理`)
+        if (skipped > 0) parts.push(`${skipped} 项本地修改按「跳过」处理`)
+        if (blocked > 0) parts.push(`${blocked} 项路径冲突未同步`)
+        if (progress.filtered > 0) {
+          parts.push(`${progress.filtered} 项按忽略规则/大小上限跳过`)
+        }
+        return parts
       }
-      if (!summaryParts.length && downloads.length === 0 && structural.length === 0 && progress.unchanged > 0) {
+      const summaryParts = baseSummaryParts()
+      if (uploadCount > 0) summaryParts.push(`将上传 ${uploadCount} 个文件到云端`)
+      if (uploadDirCount > 0) summaryParts.push(`将创建 ${uploadDirCount} 个云端目录`)
+      if (remoteDeleteCount > 0) {
+        summaryParts.push(`将删除云端 ${remoteDeleteCount} 项`)
+      }
+      if (
+        !summaryParts.length &&
+        downloads.length === 0 &&
+        structural.length === 0 &&
+        remoteActions.length === 0 &&
+        progress.unchanged > 0
+      ) {
         summaryParts.push(`已是最新（${progress.unchanged} 项未变化）`)
       }
       progress.summary = summaryParts.join('，')
@@ -484,6 +569,103 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
           progress.current = ''
           progress.received = 0
         }
+      }
+
+      if (remoteActions.length) {
+        progress.phase = 'uploading'
+        progress.current = ''
+        progress.received = 0
+        progress.totalBytes = undefined
+        const resolver = createDirectoryResolver(task.dirId)
+        for (const action of remoteActions) {
+          check()
+          const kind = actionKind(action)
+          const relPath = actionRelPath(action)
+          const remoteId = actionRemoteId(action)
+          const label = relPath || remoteId || '云端操作'
+          const isFileUpload =
+            kind === 'upload_new_file' || kind === 'upload_replace_file'
+          const isRemoteDelete =
+            kind === 'delete_remote' || kind === 'delete_remote_dir'
+          progress.current = label
+          try {
+            await executeSyncUploadAction(task, action, {
+              accountId,
+              signal,
+              resolver,
+            })
+            if (!isSessionCurrent(epoch, accountId)) return
+            if (isFileUpload) progress.uploaded += 1
+            else if (isRemoteDelete) progress.remoteDeleted += 1
+          } catch (e) {
+            if (signal.aborted || !isSessionCurrent(epoch, accountId)) throw e
+            addFailure(
+              label,
+              sanitizeSyncError(
+                e,
+                isFileUpload
+                  ? '上传到云端失败'
+                  : isRemoteDelete
+                    ? '删除云端失败'
+                    : '创建云端目录失败',
+              ),
+            )
+          }
+          if (isSessionCurrent(epoch, accountId)) {
+            progress.current = ''
+          }
+        }
+      }
+
+      if (remoteActions.length) {
+        progress.phase = 'reconciling'
+        progress.current = ''
+        let reconcileMessage = ''
+        try {
+          const latestItems = await fetchRemoteTree(task.dirId, {
+            accountId,
+            signal,
+          })
+          check()
+          await reconcileSyncEntries(taskId, accountId, latestItems)
+          check()
+        } catch (e) {
+          if (isSyncRootInvalidError(e)) throw e
+          if (signal.aborted || !isSessionCurrent(epoch, accountId)) throw e
+          reconcileMessage = sanitizeSyncError(e, '更新同步记录失败')
+          addFailure('更新同步记录', reconcileMessage)
+        }
+        const finalParts = baseSummaryParts()
+        if (uploadCount > 0 || progress.uploaded > 0) {
+          finalParts.push(
+            progress.uploaded >= uploadCount
+              ? `已上传 ${progress.uploaded} 个文件到云端`
+              : `上传完成 ${progress.uploaded}/${uploadCount} 个文件`,
+          )
+        }
+        if (uploadDirCount > 0) {
+          finalParts.push(`已更新 ${uploadDirCount} 个云端目录`)
+        }
+        if (remoteDeleteCount > 0 || progress.remoteDeleted > 0) {
+          finalParts.push(
+            progress.remoteDeleted >= remoteDeleteCount
+              ? `已删除云端 ${progress.remoteDeleted} 项`
+              : `删除云端 ${progress.remoteDeleted}/${remoteDeleteCount} 项`,
+          )
+        }
+        if (reconcileMessage) {
+          finalParts.push(`同步记录更新失败：${reconcileMessage}`)
+        }
+        if (
+          !finalParts.length &&
+          downloads.length === 0 &&
+          structural.length === 0 &&
+          remoteActions.length === 0 &&
+          progress.unchanged > 0
+        ) {
+          finalParts.push(`已是最新（${progress.unchanged} 项未变化）`)
+        }
+        progress.summary = finalParts.join('，')
       }
 
       check()
@@ -765,7 +947,12 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
 
   async function updateTaskSettings(
     taskId: string,
-    patch: { ignorePatterns?: string; maxFileSizeMb?: number | null },
+    patch: {
+      ignorePatterns?: string
+      maxFileSizeMb?: number | null
+      mode?: string
+      conflictPolicy?: string
+    },
   ): Promise<boolean> {
     const task = tasks.value.find((item) => item.id === taskId)
     const accountId = activeAccountId()
@@ -774,6 +961,8 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
     const payload: {
       ignorePatterns?: string
       maxFileSizeMb?: number | null
+      mode?: DiskSyncMode
+      conflictPolicy?: DiskSyncConflictPolicy
     } = {}
     if (patch.ignorePatterns !== undefined) {
       payload.ignorePatterns = patch.ignorePatterns.trim()
@@ -782,6 +971,12 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
       const value = patch.maxFileSizeMb
       payload.maxFileSizeMb =
         value === null || !Number.isFinite(value) || value <= 0 ? null : value
+    }
+    if (patch.mode !== undefined) {
+      payload.mode = normalizeSyncMode(patch.mode)
+    }
+    if (patch.conflictPolicy !== undefined) {
+      payload.conflictPolicy = normalizeSyncConflictPolicy(patch.conflictPolicy)
     }
     try {
       const updated = await updateSyncTask(taskId, accountId, payload)
@@ -799,15 +994,21 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
                 ...(payload.maxFileSizeMb !== undefined
                   ? { maxFileSizeMb: payload.maxFileSizeMb }
                   : {}),
+                ...(payload.mode !== undefined ? { mode: payload.mode } : {}),
+                ...(payload.conflictPolicy !== undefined
+                  ? { conflictPolicy: payload.conflictPolicy }
+                  : {}),
               }
             : item,
         )
       }
       error.value = ''
+      await refreshTasksQuietly(epoch, accountId)
+      if (!isSessionCurrent(epoch, accountId)) return false
       return true
     } catch (e) {
       if (isSessionCurrent(epoch, accountId)) {
-        error.value = '保存过滤设置失败：' + sanitizeSyncError(e, '请稍后重试')
+        error.value = '保存同步设置失败：' + sanitizeSyncError(e, '请稍后重试')
       }
       return false
     }
@@ -865,8 +1066,8 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
     const epoch = sessionEpoch
     createError.value = ''
     error.value = ''
-    const conflictPolicy =
-      options.conflictPolicy === 'skip' ? 'skip' : 'backup_and_overwrite'
+    const mode = normalizeSyncMode(options.mode)
+    const conflictPolicy = normalizeSyncConflictPolicy(options.conflictPolicy)
     try {
       let task = await addSyncTask({
         accountId,
@@ -875,6 +1076,7 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
         dirName: target.name,
         serverLabel: target.serverLabel,
         baseDir: options.baseDir?.trim() || null,
+        mode,
         ignorePatterns: options.ignorePatterns,
         maxFileSizeMb: options.maxFileSizeMb ?? null,
       })
