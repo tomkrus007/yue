@@ -165,26 +165,28 @@ sudo launchctl bootout system/com.legendsec.trustdservice
 `jobblesshelper` / `trustuninstall` 平时不驻留，可以保留。
 
 ### 云盘
-- 列目录 / 进入 / 返回 / 刷新（`panServerUri /v1/directories/{dirId}/items`，自动翻页拉全；列表以 pan 返回为准，不再合并旧 `/openapi/file/list`）
-- 创建目录 / 删除 / 重命名 / 移动 / 复制（`/v1/directories|files/*`、`/v1/resources/copy`，与「任务与文档 → 团队文档」同一套接口）；文件/目录行内提供「重命名」「移动」「复制」入口，重命名校验空名/非法字符，移动/复制目标目录树懒加载并禁止选自身或其子目录，复制支持进度轮询与取消（复制接口为静态证据，待生产联调）
+- 列表与导航：列目录 / 进入 / 返回 / 刷新（`panServerUri /v1/directories/{dirId}/items`，列表以 pan 返回为准，不再合并旧 `/openapi/file/list`）；按名称/修改时间/大小切换升降序（服务端 `sortField`，持久化 `yx.disk.sort`）；目录分页每页 100 条（`listTotal/hasMore/loadMore` + 列表底部「加载更多」）；前进/后退/上一级导航历史栈（`DiskNavSnapshot` + `store.restoreNav`）；列表 / 图标（网格）/ 三栏（3 列卡片网格）视图（`DiskFileCard.vue`，持久化 `yx.disk.view.mode`）；目录内即时筛选（按名称/扩展名过滤文档与子目录，不区分大小写，显示条目总数及目录/文件数量）
+- 搜索：云盘搜索（`panIndexServerUri /v2/search`，支持文件名/全文、整个云盘/当前文件夹；结果显示所在位置、支持加载更多，目录可打开，文件和目录都能定位到所在文件夹）；高级搜索筛选面板（扩展名/开始结束日期/大小范围 MB→`greaterThan/lessThan`/创建人/更新人，透传 pan-index `filters`，含启用计数与清除）；搜索分页保留
+- 批量操作：全选 / 行内 checkbox / 卡片选择；批量下载（`/v1/sign/download/zip` + `zipResourceId`）、批量删除、批量移动/复制（复用目标树弹窗）、批量分享、批量收藏；共享目录内容同样支持多选批量下载/收藏等
+- 文件管理：创建目录 / 删除 / 重命名 / 移动 / 复制（`/v1/directories|files/*`、`/v1/resources/copy`，与「任务与文档 → 团队文档」同一套接口）；文件/目录行内提供「重命名」「移动」「复制」入口，重命名校验空名/非法字符，移动/复制目标目录树懒加载并禁止选自身或其子目录，复制支持进度轮询与取消（复制接口为静态证据，待生产联调）
+- 内部剪贴板与拖拽：剪切/复制到剪贴板/粘贴到当前目录/取消（基于 move/copy，剪切后清空、复制保留，切换盘/账号清空）；普通盘列表行/卡片可拖到目录（默认移动，按住 Shift/Alt/Ctrl/Meta 复制），使用自定义 `application/x-yx-disk-item`，不影响系统文件拖入上传
 - 回收站：顶栏「回收站」入口（个人盘 rootId 为 `private`、公开文档用分类 id、团队/部门进入具体根或按入口列表多根 Tab），支持分页/排序、到期提示、多选恢复与永久删除（应用内二次确认）、权限判断；接口走 `panServerUri /pan/v2/trash/*`（静态证据，rootId 与字段待生产联调）
-- 上传文件（选择或拖拽；浮动窗口显示进度）：支持取消排队中/进行中的上传（前端 `AbortSignal` + Rust 取消标记并清理 spool），失败/已取消任务保留并可重试、清除已取消，账号切换/登出立即中止并隔离旧账号任务；**未做**真正暂停/断点续传、重名覆盖/跳过策略、并发/限速设置
-- 上传目录：顶部「上传目录」选择系统目录（或拖入目录），递归扫描文件并保留相对路径，在当前目录逐级创建子目录后复用上传队列与 Rust 流式上传
-- 目录内即时筛选（按名称/扩展名过滤文档与子目录，不区分大小写），并显示条目总数及目录/文件数量
-- 云盘搜索（`panIndexServerUri /v2/search`，支持文件名/全文、整个云盘/当前文件夹；结果显示所在位置、支持加载更多，目录可打开，文件和目录都能定位到所在文件夹）
-- 文件下载（`/openapi/stream/download`，302 到 S3 签名地址）
-- 预览：普通目录、搜索结果与共享文件统一按权限（`permissions.previewable !== false`）和扩展名显示「预览」入口（覆盖文档/PDF/文本/图片，统一走 `services/disk-preview.ts`）；在线编辑与历史版本入口并存。后端对非文档类可能返回 430601（不支持预览），由错误条提示
+- 上传：选择/拖拽/上传目录（递归扫描并保留相对路径，逐级创建子目录后复用上传队列）；浮动窗口显示进度；支持取消排队中/进行中的上传（前端 `AbortSignal` + Rust 取消标记并清理 spool）；File 分片上传支持真正暂停/继续（`UploadPauseGate`，在写下一分片/commit 前等待，不丢已写 spool），路径直传（Rust 流式）不支持暂停并在 UI 禁用说明；队列级「全部暂停/全部继续」；并发数 1–4 可设并持久化 `yx.upload.concurrency`；失败/已取消/完成任务保留并可重试/清除，历史记录按账号 localStorage 持久化（路径任务可重建重试，File 任务提示重新选择），账号切换/登出立即中止并隔离旧账号任务
+- 下载与打包：单文件下载（`/openapi/stream/download`，302 到 S3 签名地址）；目录下载递归列出目录树后逐文件保存到「下载目录/YX/<目录名>/…」，带进度/取消/失败计数，完成后可打开落地文件夹；多选/批量打包下载（`GET /v1/sign/download/zip` 预检查 + 最终 `?resourceIds=...&accessToken=` 地址，`services/disk-misc.ts`）
+- 预览与视频：普通目录、搜索结果与共享文件统一按权限（`permissions.previewable !== false`）和扩展名显示「预览」入口（覆盖文档/PDF/文本/图片，统一走 `services/disk-preview.ts`）；在线编辑与历史版本入口并存；非文档类后端可能返回 430601，由错误条提示；视频行支持「视频预览」（`getVideoStatus` → `POST {panConvertUri}/v1/videos/status`，`resolveVideoPreview`，`DiskVideoPreviewDialog.vue` 通过 plugin-http 带鉴权头拉流生成 Blob URL 在 `<video>` 播放，含加载进度/取消/重试/大文件内存提示；配置 `panConvertUri` 可用时显示）
+- 本地打开 / 本地编辑：行内「本地打开」（`openFileLocally`：候选地址 → `attachment_download_*` 保存到下载目录/YX/本地打开 → `attachment_download_open` 打开系统默认应用，共享带分享头/401 刷新/账号隔离/脱敏）；「本地编辑」（`openFileForLocalEdit` 受限实现：仅下载并本地打开，返回 `canUploadBack:false` 与原因提示，UI 明确提示修改后手动上传，未伪造自动回传）
 - 历史版本：文件行内「历史版本」按 `panServerUri /v1/files/{fileId}/versions` 分页列出（版本号、操作、操作人、时间、大小、备注，首行为当前版本），支持历史版本预览、下载、还原（二次确认覆盖当前版本）、删除单个版本（二次确认，当前版本不可删）、编辑版本备注，以及显示/修改保留版本数（需相应权限；扩展接口来自静态证据，待联调）
-- 目录下载：递归列出目录树后逐文件保存到本机「下载目录/YX/<目录名>/…」（pan 没有打包下载接口，不生成 zip），带进度、取消、失败计数，完成后可打开落地文件夹；共享给我里的目录同样支持
-- 同步到本地（单向下行 MVP）：目录行「同步到本地/已同步」与顶栏「本地同步」入口（`DiskSyncDialog.vue`，`App.vue` 全局挂载并初始化调度器）。Rust `disk_sync.rs` 维护独立 `disk_sync.db`（`sync_tasks`/`sync_entries`/`sync_runs`），负责任务管理、差异计划、结构动作（建目录/重命名/删除）、原始字节分片写盘（`disk_sync_file_chunk` 走 `Request`/`InvokeBody::Raw`）、原子 commit 与跨卷回退、冲突备份、路径安全（拒绝 `..`/绝对路径/符号链接穿越）、打开本地文件夹，启动时清理残留 `.yx-sync-part`。支持首次/手动/自动同步（默认每 15 分钟，可选 5/15/30/60 分钟或关闭）、暂停/继续、取消同步（可选同时删除本地）、失败重试、冲突策略（备份本地改动后覆盖 / 跳过本地修改）、权限受限条目保留本地不误删、账号切换中止与隔离、同步摘要。**限制**：目前仅单向下行（云端→本地），不上传本地新增/修改、不做双向同步，不移植原版 `ftp-fs`/`pan-sync`/FUSE，应用退出后不后台同步；增量基于 `size + updatedAt`（未做 sha256）；跨卷与真实生产账号待验证
-- 在线编辑（优先 `panDocUri /v1/doc/open`；Office 与 PDF 均支持，仅旧 openapi 的历史文件退回 `driveWpsUri /v1/api/file/wps3rd`）
-- 团队盘入口按 `taskUri /v1/group/formal/page` 列出全部正式团队群（分页拉全），进入后按 groupId 浏览；旧实现走 `/openapi/team/list?filter={"onlyMember":true}`，只返回单独创建的云盘团队，团队数量远少于原版
-- 部门盘入口按 `panServerUri /v1/principals/departments` 列出用户可见的部门链；旧 `/openapi/org/list` 加 `fileNotEmpty` 会漏掉仍有文档的上级部门
-- 公开文档入口按 `/openapi/public/list_class` 列出文档库分类
-- 共享给我（共享协作）：左侧「共享给我」入口按 `panServerUri /v1/share/2/list` 列出别人分享的文件/目录，支持进入目录浏览、下载、预览（文档类）、转存到个人盘根目录、删除共享
-- 我的共享（共享协作）：按 `/v1/share/1/list` 列出我发出的分享，支持复制链接、编辑有效期/权限/提取码、取消共享、清理失效
-- 发起分享：文件/目录行内「分享」，可创建外链（可选 4-8 位提取码）或内部共享（搜索用户/团队/部门），权限含预览/下载/编辑/上传及次数上限，有效期支持 7 天/30 天/永久/指定日期
-- 个人/团队/部门/公开四类盘的目录 id：`CurrentUserId` / groupId（团队群） / orgId / classId
+- 在线编辑：优先 `panDocUri /v1/doc/open`（Office 与 PDF 均支持，仅旧 openapi 的历史文件退回 `driveWpsUri /v1/api/file/wps3rd`）
+- 新建空白文档：顶栏「新建文档」（`services/disk-misc.ts` + `DiskBlankDocDialog.vue`，`POST /v1/files/create/blank` JSON `{name,dirId}`，扩展名 `.doc/.xls/.ppt`）
+- 文件/目录属性与快捷链接：行内/共享行属性入口（`disk-misc.ts` `fileInfo`/`folderInfo`/`dirStatistics` + `DiskPropertiesDialog.vue`，`/v1/files/{id}/info`、`/v1/directories/{id}/info|statistics`）；行内「复制链接」写剪贴板（`shortcutLink` + `shortcutResourceId`，`F`/`D` 前缀，`GET /v1/share/{resourceId}/shortcut`）
+- 最近使用 / 收藏 / 配额：顶栏入口，分别由 `services/disk-space.ts` 与 `DiskRecentDialog.vue`（`panLogsServerUri /v1/recentuse`、删除 `recentUseIdList`、清空 GET `/v1/recentuse/remove`，排序/分页/打开/定位/删除/清空）、`DiskCollectDialog.vue`（`/v1/collections/add|cancel|batch_cancel|list`、`/v1/collection_groups/list|create|delete|rename`，行内/批量收藏、分组切换/管理/取消）、`DiskQuotaDialog.vue`（`/v1/quota/{rootId}/query|calibration`、`/v1/quota/dilatation/apply`、`/v1/quota/apply/list`，展示/校准/扩容申请/申请记录；按当前盘推导 rootId：个人用户 id、团队/部门具体根、公开 classId，入口列表多根时禁用并提示）
+- 授权管理：普通盘行内入口（`services/disk-permissions.ts` + `DiskPermissionDialog.vue`，`/v1/permissions/resource?resourceId=&resourceType=`、`/definitions?scope=1`、`/roles?scope=1`、`/grant`、`/revoke`；当前授权/拥有者/继承权限展示、用户/团队/部门搜索、角色/自定义权限授权、撤销二次确认）
+- 同步到本地（单向下行 MVP）：目录行「同步到本地/已同步」与顶栏「本地同步」入口（`DiskSyncDialog.vue`，`App.vue` 全局挂载并初始化调度器）。Rust `disk_sync.rs` 维护独立 `disk_sync.db`（`sync_tasks`/`sync_entries`/`sync_runs`，v2 迁移新增 `ignore_patterns`/`max_file_size_mb`），负责任务管理、差异计划、结构动作（建目录/重命名/删除）、原始字节分片写盘（`disk_sync_file_chunk` 走 `Request`/`InvokeBody::Raw`）、原子 commit 与跨卷回退、冲突备份、路径安全（拒绝 `..`/绝对路径/符号链接穿越）、打开本地文件夹，启动时清理残留 `.yx-sync-part`。支持首次/手动/自动同步（默认每 15 分钟，可选 5/15/30/60 分钟或关闭）、暂停/继续、取消同步（可选同时删除本地）、失败重试、冲突策略（备份本地改动后覆盖 / 跳过本地修改）、权限受限条目保留本地不误删、账号切换中止与隔离、同步摘要；高级选项支持忽略规则（默认 `.DS_Store;.saving;.partial;.download;.tmp;~$`，后缀/前缀/通配符过滤）与单文件大小上限（超限跳过、不误删本地、不产生下载动作，计划返回 `filteredCount/filtered` 摘要），创建/任务「过滤设置」可编辑。**限制**：仅单向下行（云端→本地），不上传本地新增/修改、不做双向同步/实时监听/FUSE 虚拟盘，不移植原版 `ftp-fs`/`pan-sync`，应用退出后不后台同步；增量基于 `size + updatedAt`（未做 sha256）；跨卷与真实生产账号待验证
+- 共享协作：左侧「共享给我」按 `panServerUri /v1/share/2/list` 列出别人分享的文件/目录，支持进入目录浏览、下载、预览、转存、删除共享；「我的共享」按 `/v1/share/1/list` 列出我发出的分享，支持复制链接、编辑有效期/权限/提取码、取消共享、清理失效、发邮件（`openShareLinkCompose` 用现有写信窗口 `openComposeWindow`+`loadAccount`+签名，HTML 含链接/提取码，不调用旧 `/openapi/file/share/sendMail`）；发起分享：文件/目录行内「分享」，可创建外链（可选 4-8 位提取码）或内部共享（搜索用户/团队/部门），权限含预览/下载/编辑/上传及次数上限，有效期支持 7 天/30 天/永久/指定日期
+- 分享增强：转存目标选择/部分转存（`DiskTransferDialog.vue` + `disk-share-extra.ts`/`disk-pan.ts` `listShareResources`/`transferShare(..., resources, whole)`，目标目录树懒加载、整体/勾选部分资源、转存进度；共享列表/共享目录入口替换旧固定转存）；批量分享（`DiskBatchShareDialog.vue` + `createShareBatch`，`/v1/share/batch/create`，不支持时降级单条 `createShare`，结果链接/提取码可复制）；分享内子项查看（`DiskShareItemsDialog.vue` + `listMyShareChildren`，根 `/v1/share/resources`，目录子项复用 `/v1/directories/{dirId}/items`，way=1 无分享头/way=2 带分享头，仅查看/进入/复制链接/打开分享页）；外链分享页/保存（`DiskSharePageDialog.vue` + `openSharePage`，GET `/v1/sharePage/{id}/open` query password，`saveShareResource` `/v1/share/save`，`buildSharePageUrl`；支持输入提取码打开、勾选资源保存到个人盘/指定根）
+- 空间菜单与盘入口：启动 best-effort 读取 `getSpaceMenu`/`getSpaceInfo`（`/v1/space/menu`、`/v1/space/{spaceId}/info`）按菜单重排/重命名/隐藏盘（失败静默保持原样）；团队盘入口按 `taskUri /v1/group/formal/page` 列出全部正式团队群（分页拉全），进入后按 groupId 浏览；部门盘按 `panServerUri /v1/principals/departments` 列出可见部门链；公开文档按 `/openapi/public/list_class` 列出文档库分类；个人/团队/部门/公开四类盘目录 id：`CurrentUserId` / groupId / orgId / classId
+- 知识化 / 隔离区 / 团队管理：知识化（`vectorizeFiles`，`POST {ragExtendUri}/pan/vectorized/vectorized`，body `{traverseSubfolder:true,itemList:[{id,type}],ownerId,type:1}`，配置可用时行内/批量入口）；隔离区（`listIsolateItems`/`deleteIsolateItem`/`recallDeleteIsolateItem`，`panSecurityUri /v1/isolate/list|file/delete|file/recalldelete`，`DiskIsolationDialog.vue` 敏感词/病毒 Tab、分页、删除/撤回二次确认，配置可用时顶栏入口）；团队管理（`services/disk-team.ts` + `DiskTeamManageDialog.vue`，UAM `/v3/groups/formal/page`、`/v2/groups/{id}/details|update|members|members/delete|admin/set|admin/cancel|transfer|dismiss`、`/v1/groups/{id}/users`、`/v1/ms_template/global/details`、`/v3/groups/create`、`/v3/groups/{id}/update` sceneType 2/1 Pin/取消 Pin；顶栏「团队管理」+ 团队入口行「管理」，覆盖列表/新建/详情/重命名/成员添加移除/管理员/转让/解散/Pin）
+- 配置：`ServerPaths` 新增可选 `ragExtendUri`、`panConvertUri`（未改运行时默认）；`ragExtendUri`/`panConvertUri` 未配置时对应入口隐藏，`ragExtendUri` 主机可能不在 capabilities http 白名单（未改权限）
 
 ### 会议（腾讯会议）
 - 直接链接官方 `TMSDK.framework`（C++ 接口），没有 Electron/Node 中间层；`src-tauri/wemeet/` 是唯一的原生桥
@@ -331,8 +333,16 @@ pnpm tauri build  # 打包
 - 在线更新在 ad-hoc 签名下理论可用（updater 校验的是更新包自己的 ed25519 签名，不校验 Apple 代码签名），但「替换 → 重启 → 新包可启动」全链路仍需真实设备验证；首次发版前需先把 `TAURI_SIGNING_PRIVATE_KEY` 配成 GitHub Secret
 - 网盘旧的 `/openapi/file/*` 写接口已被服务端以 `app.ex.666` 退役，目录与写操作统一走 `panServerUri /pan/v1`
 - 上传走对象存储 `store/putFile` + `v2/{id}/share/document`（与聊天附件保存到云盘一致），写入文档服务；云盘列表以 pan `/v1/directories/{dirId}/items` 为准，不再合并旧 `/openapi/file/list`
-- 回收站、重命名/移动/复制、预览入口、历史版本增强、上传取消/重试与「同步到本地（单向下行 MVP）」已实现（见「云盘」章节）；仍缺：转存目标选择/部分转存、多选批量/排序切换/分页加载、高级搜索筛选、配额/最近使用/收藏、新建空白协作文档、授权管理、文件属性/标签/关注、旧 `/openapi` 写接口类（666）、知识化/隔离区等
-- 新增 pan 接口（回收站 v2、复制进度/取消、历史版本扩展）与同步下载链路（openapi stream + pan sign 回退）尚未用真实生产账号联调；同步到本地不做双向同步/FUSE/应用退出后后台同步，增量未做 sha256
+- 回收站、重命名/移动/复制、预览入口、历史版本增强、上传取消/暂停/并发/历史、排序/分页/高级搜索筛选、多选批量/打包下载、视图切换/前进后退/内部剪贴板与拖拽、最近使用/收藏/配额/授权管理、转存目标选择/批量分享/分享子项查看/分享页保存、空白文档/属性/快捷链接、空间菜单/本地打开/知识化/隔离区/视频预览/邮件发送分享链接/团队管理与「同步到本地（单向下行 MVP，含过滤与大小上限）」均已实现（见「云盘」章节）
+- 云盘仍未完成/受限：
+  - 旧 `/openapi` 写接口已退役（`app.ex.666`），锁定/解锁（C10）、标签（C12）、发送到聊天/同事（C15）、下载日志（D8）、公开文档管理员/拥有者管理（F7）无法复刻；原版新文档模块已移除或未提供等价入口，YX 不调用旧接口
+  - 同步到本地仍为单向下行镜像 MVP（含过滤/大小上限/冲突备份/暂停/自动调度），不做本地上传/双向同步/实时监听/退出后后台/FUSE 虚拟盘
+  - 本地编辑（D6）仅下载并打开，不支持自动回传（无本机 Go 服务、无可靠覆盖现有文件接口），需手动上传
+  - 上传队列路径直传（`store_upload_path` 流式）不支持暂停；重名覆盖/跳过策略、限速未做（服务端未验证/原版队列限速未复刻）
+  - 传输队列/限速（F3）：已有上传历史/并发设置/取消重试、同步任务弹窗、目录下载进度条，但未做统一全局限速与独立下载任务队列面板
+  - 分享内子项（E4）仅支持查看/进入/复制/打开（bundle 未发现取消子项/再分享写接口）
+  - 视频预览整段视频进内存生成 Blob，大文件有内存风险；`ragExtendUri`/`panConvertUri` 未配置时对应入口隐藏；`ragExtendUri` 主机可能不在 capabilities http 白名单（未改权限）
+- 所有新 pan 接口（最近/收藏/配额/授权/属性/快捷链接/打包下载/分享页/保存/团队/隔离区/视频/知识化/本地打开等）与同步下载链路（openapi stream + pan sign 回退）均只完成静态契约 + 前端构建验证，尚未用真实生产账号联调；原版 `pan-index` 筛选字段、回收站 rootId、复制进度、历史版本扩展等也待联调；同步增量未做 sha256
 - 群管理已实现（见上文「核心能力」）；已知边界：审批入群无 REST 列表接口（官方经 IM 系统消息卡片审批），群机器人的机器人/模板/工作区归档能力未做，公告附件（resources）未做
 - 团队任务/文档依赖配置中心下发对应地址；部分账号可能没有权限
 - 零信任需要本机已安装官方客户端（`/Applications/TrustAgentLauncher.app`），不需要它常驻；未登录时 SDK 报 `offline`
