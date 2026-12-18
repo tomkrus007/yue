@@ -22,24 +22,51 @@
           <li v-for="task in uploads.tasks" :key="task.id" class="task">
             <div class="task-line">
               <span class="task-name" :title="task.name">{{ task.name }}</span>
+              <span
+                v-if="duplicateName(task)"
+                class="dup-tag"
+                title="存在同名任务；服务端重名冲突策略待联调，当前按默认上传流程处理"
+              >同名</span>
               <span class="task-state" :class="task.status">{{ stateText(task) }}</span>
             </div>
             <div class="bar">
               <div
                 class="bar-fill"
-                :class="{ done: task.status === 'done', err: task.status === 'error' }"
-                :style="{ width: Math.max(task.status === 'error' ? 100 : 0, task.progress) + '%' }"
+                :class="{
+                  done: task.status === 'done',
+                  err: task.status === 'error',
+                  cancelled: task.status === 'cancelled',
+                }"
+                :style="{
+                  width:
+                    Math.max(
+                      task.status === 'error' || task.status === 'cancelled' ? 100 : 0,
+                      task.progress,
+                    ) + '%',
+                }"
               ></div>
             </div>
             <div class="task-sub">
-              <span class="task-dir" :title="task.dirLabel">{{ task.dirLabel || '云盘' }}</span>
-              <button v-if="task.status === 'error'" class="retry" @click="uploads.retry(task.id)">重试</button>
+              <span class="task-meta">
+                <span class="task-dir" :title="task.dirLabel">{{ task.dirLabel || '云盘' }}</span>
+                <span v-if="progressText(task)" class="task-size">{{ progressText(task) }}</span>
+              </span>
+              <span class="task-actions">
+                <button v-if="isActive(task)" class="task-btn" @click="uploads.cancel(task.id)">取消</button>
+                <template v-if="task.status === 'error' || task.status === 'cancelled'">
+                  <button class="task-btn primary" @click="uploads.retry(task.id)">重试</button>
+                  <button class="task-btn" @click="uploads.remove(task.id)">移除</button>
+                </template>
+                <button v-if="task.status === 'done'" class="task-btn" @click="uploads.remove(task.id)">移除</button>
+              </span>
             </div>
             <p v-if="task.status === 'error'" class="task-error" :title="task.error">{{ task.error }}</p>
           </li>
         </ul>
         <footer class="panel-foot">
+          <button v-if="activeCount" class="mini-text" @click="uploads.cancelAll()">全部取消</button>
           <button v-if="hasError" class="mini-text" @click="uploads.retryAll()">重试全部失败</button>
+          <button v-if="hasCancelled" class="mini-text" @click="uploads.clearCancelled()">清除已取消</button>
           <button v-if="hasDone" class="mini-text" @click="uploads.clearFinished()">清除已完成</button>
         </footer>
       </template>
@@ -53,22 +80,38 @@ import { useUploadStore, type UploadTask } from '../stores/uploads'
 
 const uploads = useUploadStore()
 
-const activeCount = computed(
-  () => uploads.tasks.filter((t) => ['queued', 'uploading', 'saving'].includes(t.status)).length,
-)
+function isActive(task: UploadTask): boolean {
+  return task.status === 'queued' || task.status === 'uploading' || task.status === 'saving'
+}
+
+const activeCount = computed(() => uploads.tasks.filter(isActive).length)
 const hasError = computed(() => uploads.tasks.some((t) => t.status === 'error'))
 const hasDone = computed(() => uploads.tasks.some((t) => t.status === 'done'))
+const hasCancelled = computed(() => uploads.tasks.some((t) => t.status === 'cancelled'))
 const overall = computed(() => {
-  if (!uploads.tasks.length) return 0
-  const sum = uploads.tasks.reduce(
+  const items = uploads.tasks.filter((t) => t.status !== 'cancelled')
+  if (!items.length) return 0
+  const total = items.reduce((n, t) => n + (t.size || 0), 0)
+  if (total > 0) {
+    const done = items.reduce((n, t) => {
+      const size = t.size || 0
+      if (t.status === 'done') return n + size
+      if (t.status === 'error') return n
+      return n + (size * Math.max(0, Math.min(100, t.progress))) / 100
+    }, 0)
+    return Math.round((done / total) * 100)
+  }
+  const sum = items.reduce(
     (n, t) => n + (t.status === 'done' ? 100 : t.status === 'error' ? 0 : t.progress),
     0,
   )
-  return Math.round(sum / uploads.tasks.length)
+  return Math.round(sum / items.length)
 })
 const summary = computed(() => {
-  if (hasError.value) return `${activeCount.value} 个进行中 · 有失败`
+  if (hasError.value && activeCount.value) return `${activeCount.value} 个进行中 · 有失败`
+  if (hasError.value) return '有失败任务'
   if (activeCount.value) return `${activeCount.value} 个进行中`
+  if (hasCancelled.value) return '已取消'
   return '已完成'
 })
 
@@ -84,9 +127,39 @@ function stateText(task: UploadTask): string {
       return '已完成'
     case 'error':
       return '失败'
+    case 'cancelled':
+      return '已取消'
     default:
       return ''
   }
+}
+
+function fmtSize(n: number): string {
+  if (!Number.isFinite(n) || n <= 0) return '0 B'
+  if (n < 1024) return `${Math.round(n)} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+function progressText(task: UploadTask): string {
+  if (!task.size) return ''
+  if (task.status === 'uploading' || task.status === 'saving') {
+    const sent = Math.round((task.size * Math.max(0, Math.min(100, task.progress))) / 100)
+    return `${fmtSize(sent)} / ${fmtSize(task.size)}`
+  }
+  return fmtSize(task.size)
+}
+
+function duplicateName(task: UploadTask): boolean {
+  if (!task.name) return false
+  return uploads.tasks.some(
+    (other) =>
+      other.id !== task.id &&
+      other.dirId === task.dirId &&
+      other.name === task.name &&
+      other.status !== 'cancelled',
+  )
 }
 </script>
 
@@ -96,7 +169,7 @@ function stateText(task: UploadTask): string {
   right: 18px;
   bottom: 18px;
   z-index: 60;
-  width: 320px;
+  width: 340px;
   max-width: calc(100vw - 36px);
   background: var(--surface);
   border: 1px solid var(--border);
@@ -134,16 +207,34 @@ function stateText(task: UploadTask): string {
   list-style: none;
   margin: 0;
   padding: 6px 10px;
-  max-height: 260px;
+  max-height: 280px;
   overflow-y: auto;
 }
 .task { padding: 7px 0; border-bottom: 1px dashed var(--divider); }
 .task:last-child { border-bottom: none; }
-.task-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.task-name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.task-line { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.task-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+.dup-tag {
+  flex: none;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle, var(--surface-2));
+  color: var(--text-muted);
+  font-size: 10px;
+  line-height: 16px;
+}
 .task-state { flex: none; color: var(--text-muted); }
 .task-state.done { color: var(--success); }
 .task-state.error { color: var(--danger); }
+.task-state.cancelled { color: var(--text-muted); }
 .bar {
   height: 4px;
   margin-top: 5px;
@@ -158,19 +249,35 @@ function stateText(task: UploadTask): string {
 }
 .bar-fill.done { background: var(--success); }
 .bar-fill.err { background: var(--danger); }
-.task-sub { display: flex; align-items: center; justify-content: space-between; margin-top: 4px; }
-.task-dir { color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.retry {
-  flex: none;
+.bar-fill.cancelled { background: var(--text-muted); }
+.task-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 4px;
+}
+.task-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-muted);
+}
+.task-dir { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.task-size { flex: none; white-space: nowrap; }
+.task-actions { display: flex; flex: none; align-items: center; gap: 4px; }
+.task-btn {
   border: 1px solid var(--border);
   background: var(--surface);
-  color: var(--primary);
+  color: var(--text-muted);
   padding: 1px 8px;
   border-radius: 10px;
   cursor: pointer;
   font-size: 11px;
 }
-.retry:hover { background: var(--hover); }
+.task-btn:hover { background: var(--hover); color: var(--text); }
+.task-btn.primary { color: var(--primary); }
 .task-error {
   margin-top: 4px;
   color: var(--danger);
@@ -183,6 +290,7 @@ function stateText(task: UploadTask): string {
 }
 .panel-foot {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   justify-content: flex-end;
   padding: 6px 10px 8px;
