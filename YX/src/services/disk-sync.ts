@@ -177,10 +177,10 @@ export const SYNC_MAX_DEPTH = 32
 export const SYNC_MAX_ITEMS = 10000
 const LIST_ATTEMPTS = 3
 
-/** 全局下载限速配置（Kbps，0/空表示不限）；与云盘上传/下载设置共用同一个 key */
+/** 全局下载限速配置（KB/s，0/空表示不限）；与传输设置/云盘下载共用同一个 key */
 export const DOWNLOAD_RATE_STORAGE_KEY = 'yx.transfer.downloadRateKbps'
 
-/** 读取下载限速（Kbps）；无配置或非法值返回 0 表示不限速 */
+/** 读取下载限速（KB/s）；无配置或非法值返回 0 表示不限速 */
 export function getDownloadRateKbps(): number {
   try {
     if (typeof localStorage === 'undefined') return 0
@@ -667,8 +667,9 @@ export interface DownloadSyncFileOptions {
   signal: AbortSignal
   onProgress?: (written: number, total?: number) => void
   /**
-   * 本次下载限速（Kbps，0 表示不限）；缺省读取 localStorage
-   * `yx.transfer.downloadRateKbps`。用于测试/调用方显式覆盖。
+   * 本次下载限速（KB/s，0 表示不限）；缺省读取 localStorage
+   * `yx.transfer.downloadRateKbps`（与传输设置 `transferSettings.ts` 一致：1 KB/s = 1024 B/s）。
+   * 用于测试/调用方显式覆盖。
    */
   rateLimitKbps?: number
 }
@@ -783,13 +784,12 @@ export async function downloadSyncFile(
 ): Promise<{ written: number }> {
   const { accountId, taskId, target, signal, onProgress } = options
   ensureAccount(accountId, signal)
-  const rateLimitKbps =
-    typeof options.rateLimitKbps === 'number' &&
-    Number.isFinite(options.rateLimitKbps) &&
-    options.rateLimitKbps > 0
-      ? options.rateLimitKbps
-      : 0
-  const effectiveRateKbps = options.rateLimitKbps !== undefined ? rateLimitKbps : getDownloadRateKbps()
+  const rateOverride =
+    options.rateLimitKbps !== undefined
+      ? Number.isFinite(options.rateLimitKbps) && options.rateLimitKbps > 0
+        ? options.rateLimitKbps
+        : 0
+      : null
   const remoteId = String(target.remoteId || '')
   const relPath = String(target.relPath || '')
   if (!remoteId || !relPath) throw new Error('同步动作缺少文件标识')
@@ -833,7 +833,7 @@ export async function downloadSyncFile(
     ensureAccount(accountId, signal)
 
     let written = 0
-    const throttleStart = effectiveRateKbps > 0 ? Date.now() : 0
+    const throttleStart = Date.now()
     let throttleBytes = 0
     onProgress?.(0, total)
     await readResponse(response, signal, async (bytes) => {
@@ -850,10 +850,11 @@ export async function downloadSyncFile(
         typeof next === 'number' && Number.isFinite(next)
           ? next
           : written + bytes.byteLength
-      if (effectiveRateKbps > 0) {
-        // 1 Kbps = 1000 bit/s = 125 byte/s；按累计字节计算应耗时并补足等待。
+      const rateKbps = rateOverride !== null ? rateOverride : getDownloadRateKbps()
+      if (rateKbps > 0) {
+        // 与 transferSettings 一致：单位 KB/s，1 KB/s = 1024 B/s；按累计字节补足应耗时。
         throttleBytes += bytes.byteLength
-        const expectedMs = (throttleBytes * 8) / effectiveRateKbps
+        const expectedMs = (throttleBytes * 1000) / (rateKbps * 1024)
         const waitMs = expectedMs - (Date.now() - throttleStart)
         if (waitMs > 0) await throttleWait(waitMs, accountId, signal)
       }
