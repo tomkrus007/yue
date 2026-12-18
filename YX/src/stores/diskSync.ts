@@ -1,0 +1,951 @@
+/**
+ * 云盘「同步到本地」Pinia store：任务列表、串行同步队列、进度/失败明细、
+ * 定时调度与账号会话隔离。
+ *
+ * 账号隔离要点（见 LESSONS「异步任务必须绑定发起时的账号会话」）：
+ *   - 每个异步流程开始时记录 `sessionEpoch` 与 `accountId`；
+ *   - 所有 await 之后、写入状态之前核对 `isSessionCurrent`；
+ *   - `authService.onSessionChange` 触发且账号变化/登出时：中止当前运行、
+ *     清空内存状态、重新加载新账号任务；
+ *   - token 不落库，只在每次请求时从 `authService` 读取。
+ */
+import { defineStore } from 'pinia'
+import { computed, ref } from 'vue'
+import { authService } from '../services/auth'
+import {
+  actionErrorName,
+  actionErrorText,
+  actionRelPath,
+  actionRemoteId,
+  actionSize,
+  actionUpdatedAt,
+  addSyncTask,
+  applySyncStructural,
+  downloadSyncFile,
+  fetchRemoteTree,
+  isSyncRootInvalidError,
+  listSyncTasks,
+  markSyncAbandoned,
+  openSyncFolder,
+  prepareSyncPlan,
+  removeSyncTask,
+  sanitizeSyncError,
+  setSyncStatus,
+  updateSyncTask,
+  type SyncAction,
+  type SyncTask,
+  type SyncTaskStatus,
+} from '../services/disk-sync'
+
+export interface DiskSyncCreateInput {
+  dirId: string
+  /** 云端目录名 */
+  name: string
+  /** private | team | org | public */
+  driveKind: string
+  /** 面包屑文本，如「个人文档 / 项目资料」 */
+  serverLabel: string
+}
+
+export interface DiskSyncCreateTarget extends DiskSyncCreateInput {
+  localName?: string
+}
+
+export interface DiskSyncFailure {
+  name: string
+  error: string
+}
+
+export type DiskSyncPhase =
+  | 'scanning'
+  | 'planning'
+  | 'applying'
+  | 'downloading'
+  | 'done'
+  | 'error'
+
+export interface DiskSyncProgress {
+  taskId: string
+  phase: DiskSyncPhase
+  /** 扫描阶段为已发现条目数；下载阶段为待下载文件数 */
+  total: number
+  done: number
+  current: string
+  failed: number
+  failures: DiskSyncFailure[]
+  received: number
+  totalBytes?: number
+  error: string
+}
+
+export interface ConfirmCreateOptions {
+  /** 本地父目录；默认由 Rust 取 `{下载目录}/同步盘`（传 null） */
+  baseDir?: string | null
+  conflictPolicy?: 'backup_and_overwrite' | 'skip'
+}
+
+export const DISK_SYNC_DEFAULT_INTERVAL_MIN = 15
+export const DISK_SYNC_INTERVAL_OPTIONS = [5, 15, 30, 60]
+
+const STORAGE_AUTO_KEY = 'yl.diskSync.auto'
+const STORAGE_INTERVAL_KEY = 'yl.diskSync.intervalMin'
+const MAX_FAILURE_DETAILS = 100
+
+function readAutoEnabled(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_AUTO_KEY) !== '0'
+  } catch {
+    return true
+  }
+}
+
+function readIntervalMinutes(): number {
+  try {
+    const raw = Number(localStorage.getItem(STORAGE_INTERVAL_KEY))
+    if (Number.isFinite(raw) && raw >= 1 && raw <= 24 * 60) return Math.round(raw)
+  } catch {
+    /* ignore */
+  }
+  return DISK_SYNC_DEFAULT_INTERVAL_MIN
+}
+
+export function isTaskPaused(task: SyncTask): boolean {
+  return task.status === 'paused' || task.paused === true
+}
+
+interface ActiveRun {
+  controller: AbortController
+  taskId: string
+  accountId: string
+  epoch: number
+  abortReason: '' | 'account' | 'pause' | 'remove'
+  promise: Promise<void>
+}
+
+export const useDiskSyncStore = defineStore('diskSync', () => {
+  const tasks = ref<SyncTask[]>([])
+  const loading = ref(false)
+  const error = ref('')
+  const dialogOpen = ref(false)
+  const createTarget = ref<DiskSyncCreateTarget | null>(null)
+  const createError = ref('')
+  const runningTaskId = ref('')
+  const progressByTask = ref<Record<string, DiskSyncProgress>>({})
+  const currentAccountId = ref(
+    authService.getAccessToken() ? authService.getCurrentUserId() : '',
+  )
+  const autoSyncEnabled = ref(readAutoEnabled())
+  const intervalMinutes = ref(readIntervalMinutes())
+
+  const isSyncing = computed(() => !!runningTaskId.value)
+
+  let sessionEpoch = 0
+  let schedulerInitialized = false
+  let schedulerTimer: ReturnType<typeof setInterval> | null = null
+  let unlistenSession: (() => void) | null = null
+  const queue: string[] = []
+  let activeRun: ActiveRun | null = null
+
+  function activeAccountId(): string {
+    if (!authService.getAccessToken()) return ''
+    return authService.getCurrentUserId()
+  }
+
+  function isSessionCurrent(epoch: number, accountId: string): boolean {
+    return (
+      epoch === sessionEpoch &&
+      !!accountId &&
+      currentAccountId.value === accountId &&
+      authService.getCurrentUserId() === accountId &&
+      !!authService.getAccessToken()
+    )
+  }
+
+  function clearAccountState(): void {
+    tasks.value = []
+    loading.value = false
+    error.value = ''
+    createTarget.value = null
+    createError.value = ''
+    runningTaskId.value = ''
+    progressByTask.value = {}
+    queue.length = 0
+  }
+
+  function abortActive(reason: ActiveRun['abortReason']): void {
+    if (!activeRun) return
+    activeRun.abortReason = reason
+    activeRun.controller.abort()
+  }
+
+  function upsertTask(task: SyncTask): void {
+    const index = tasks.value.findIndex((item) => item.id === task.id)
+    if (index >= 0) {
+      tasks.value = tasks.value.map((item) =>
+        item.id === task.id ? task : item,
+      )
+    } else {
+      tasks.value = [...tasks.value, task]
+    }
+  }
+
+  function ensureProgress(taskId: string): DiskSyncProgress {
+    const existing = progressByTask.value[taskId]
+    if (existing) return existing
+    const initial: DiskSyncProgress = {
+      taskId,
+      phase: 'scanning',
+      total: 0,
+      done: 0,
+      current: '',
+      failed: 0,
+      failures: [],
+      received: 0,
+      totalBytes: undefined,
+      error: '',
+    }
+    progressByTask.value = { ...progressByTask.value, [taskId]: initial }
+    return progressByTask.value[taskId]!
+  }
+
+  function progressFor(taskId: string): DiskSyncProgress | null {
+    return progressByTask.value[taskId] ?? null
+  }
+
+  async function refreshTasksQuietly(
+    epoch: number,
+    accountId: string,
+  ): Promise<void> {
+    try {
+      const list = await listSyncTasks(accountId)
+      if (!isSessionCurrent(epoch, accountId)) return
+      tasks.value = Array.isArray(list) ? list : []
+    } catch {
+      /* 刷新失败保留当前本地状态 */
+    }
+  }
+
+  async function loadTasks(): Promise<void> {
+    const accountId = activeAccountId()
+    if (!accountId) {
+      tasks.value = []
+      loading.value = false
+      return
+    }
+    if (currentAccountId.value !== accountId) {
+      currentAccountId.value = accountId
+    }
+    const epoch = sessionEpoch
+    loading.value = true
+    try {
+      const list = await listSyncTasks(accountId)
+      if (!isSessionCurrent(epoch, accountId)) return
+      tasks.value = Array.isArray(list) ? list : []
+      error.value = ''
+    } catch (e) {
+      if (!isSessionCurrent(epoch, accountId)) return
+      error.value = '加载同步任务失败：' + sanitizeSyncError(e, '请稍后重试')
+    } finally {
+      if (epoch === sessionEpoch) loading.value = false
+    }
+  }
+
+  function handleAccountChange(): void {
+    const next = activeAccountId()
+    if (next === currentAccountId.value) {
+      if (!next && (tasks.value.length || runningTaskId.value)) {
+        sessionEpoch += 1
+        abortActive('account')
+        clearAccountState()
+        dialogOpen.value = false
+      }
+      return
+    }
+    sessionEpoch += 1
+    abortActive('account')
+    clearAccountState()
+    currentAccountId.value = next
+    if (!next) {
+      dialogOpen.value = false
+      return
+    }
+    const epoch = sessionEpoch
+    void loadTasks().then(() => {
+      if (
+        autoSyncEnabled.value &&
+        isSessionCurrent(epoch, next) &&
+        !activeRun &&
+        !queue.length
+      ) {
+        enqueueAllTasks()
+      }
+    })
+  }
+
+  function ensureAccountSynced(): void {
+    if (activeAccountId() !== currentAccountId.value) {
+      handleAccountChange()
+    }
+  }
+
+  function ensureLoadedForCurrentAccount(): void {
+    const before = currentAccountId.value
+    ensureAccountSynced()
+    if (currentAccountId.value && currentAccountId.value === before) {
+      void loadTasks()
+    }
+  }
+
+  async function executeTask(
+    task: SyncTask,
+    run: ActiveRun,
+    epoch: number,
+  ): Promise<void> {
+    const accountId = task.accountId || currentAccountId.value
+    if (!isSessionCurrent(epoch, accountId)) return
+    const taskId = task.id
+    const signal = run.controller.signal
+    const progress = ensureProgress(taskId)
+    Object.assign(progress, {
+      phase: 'scanning',
+      total: 0,
+      done: 0,
+      current: '',
+      failed: 0,
+      failures: [],
+      received: 0,
+      totalBytes: undefined,
+      error: '',
+    })
+    tasks.value = tasks.value.map((item) =>
+      item.id === taskId
+        ? { ...item, status: 'syncing', lastError: null, paused: false }
+        : item,
+    )
+
+    const check = () => {
+      if (signal.aborted) throw new Error('同步已取消')
+      if (!isSessionCurrent(epoch, accountId)) {
+        throw new Error('账号已切换，同步已取消')
+      }
+    }
+
+    let failedCount = 0
+    const addFailure = (name: string, message: string) => {
+      failedCount += 1
+      progress.failed = failedCount
+      if (progress.failures.length < MAX_FAILURE_DETAILS) {
+        progress.failures.push({ name, error: message })
+      }
+    }
+
+    try {
+      check()
+      await setSyncStatus(taskId, accountId, 'syncing', null)
+      check()
+
+      const remoteItems = await fetchRemoteTree(task.dirId, {
+        accountId,
+        signal,
+        onProgress: (count) => {
+          if (!isSessionCurrent(epoch, accountId)) return
+          progress.total = count
+        },
+      })
+      check()
+
+      progress.phase = 'planning'
+      const actions = await prepareSyncPlan(taskId, accountId, remoteItems)
+      check()
+
+      const downloads: SyncAction[] = []
+      const structural: SyncAction[] = []
+      for (const action of actions) {
+        if (action && action.kind === 'download_file') downloads.push(action)
+        else if (action) structural.push(action)
+      }
+
+      progress.phase = 'applying'
+      if (structural.length) {
+        const structuralErrors = await applySyncStructural(
+          taskId,
+          accountId,
+          structural,
+        )
+        check()
+        for (const item of structuralErrors) {
+          addFailure(
+            actionErrorName(item),
+            sanitizeSyncError(actionErrorText(item), '结构同步失败'),
+          )
+        }
+      }
+
+      progress.phase = 'downloading'
+      progress.total = downloads.length
+      progress.done = 0
+      progress.current = ''
+      progress.received = 0
+      progress.totalBytes = undefined
+
+      for (const action of downloads) {
+        check()
+        const relPath = actionRelPath(action)
+        const remoteId = actionRemoteId(action)
+        if (!remoteId || !relPath) {
+          addFailure(relPath || '未知文件', '同步动作缺少文件标识')
+          continue
+        }
+        progress.current = relPath
+        progress.received = 0
+        const size = actionSize(action)
+        progress.totalBytes = size ?? undefined
+        try {
+          await downloadSyncFile({
+            accountId,
+            taskId,
+            target: {
+              remoteId,
+              relPath,
+              size,
+              updatedAt: actionUpdatedAt(action),
+            },
+            signal,
+            onProgress: (written, total) => {
+              if (!isSessionCurrent(epoch, accountId)) return
+              progress.received = written
+              if (typeof total === 'number') progress.totalBytes = total
+            },
+          })
+          if (!isSessionCurrent(epoch, accountId)) return
+          progress.done += 1
+        } catch (e) {
+          if (signal.aborted || !isSessionCurrent(epoch, accountId)) throw e
+          addFailure(relPath, sanitizeSyncError(e, '下载失败'))
+        }
+        if (isSessionCurrent(epoch, accountId)) {
+          progress.current = ''
+          progress.received = 0
+        }
+      }
+
+      check()
+      progress.phase = 'done'
+      progress.current = ''
+      progress.received = 0
+      const firstFailure = progress.failures[0]
+      const finalError =
+        failedCount > 0
+          ? firstFailure
+            ? `${failedCount} 项同步失败：${firstFailure.error}`
+            : `${failedCount} 项同步失败`
+          : null
+      const finalStatus: SyncTaskStatus = failedCount > 0 ? 'error' : 'idle'
+      await setSyncStatus(taskId, accountId, finalStatus, finalError)
+      if (!isSessionCurrent(epoch, accountId)) return
+      tasks.value = tasks.value.map((item) =>
+        item.id === taskId
+          ? {
+              ...item,
+              status: finalStatus,
+              lastError: finalError,
+              lastSyncAt: Date.now(),
+              paused: false,
+            }
+          : item,
+      )
+      await refreshTasksQuietly(epoch, accountId)
+    } catch (e) {
+      if (!isSessionCurrent(epoch, accountId)) {
+        // 账号切换/登出：不触碰新账号的内存状态，也不给旧任务写状态
+        return
+      }
+      if (isSyncRootInvalidError(e) && !signal.aborted) {
+        const message = '远端目录不存在或无权访问，已标记为失效'
+        progress.phase = 'error'
+        progress.error = message
+        progress.current = ''
+        progress.received = 0
+        await markSyncAbandoned(taskId, accountId).catch(() => {})
+        if (!isSessionCurrent(epoch, accountId)) return
+        tasks.value = tasks.value.map((item) =>
+          item.id === taskId
+            ? { ...item, status: 'abandoned', lastError: message }
+            : item,
+        )
+        await refreshTasksQuietly(epoch, accountId)
+        return
+      }
+      if (signal.aborted) {
+        if (run.abortReason === 'pause') {
+          await setSyncStatus(taskId, accountId, 'paused', null).catch(() => {})
+          if (!isSessionCurrent(epoch, accountId)) return
+          tasks.value = tasks.value.map((item) =>
+            item.id === taskId
+              ? { ...item, status: 'paused', lastError: null, paused: true }
+              : item,
+          )
+          progress.phase = 'done'
+          progress.current = ''
+          progress.received = 0
+        }
+        // remove/account：不写状态
+        return
+      }
+      const message = sanitizeSyncError(e, '同步失败')
+      progress.phase = 'error'
+      progress.error = message
+      progress.current = ''
+      progress.received = 0
+      tasks.value = tasks.value.map((item) =>
+        item.id === taskId
+          ? { ...item, status: 'error', lastError: message }
+          : item,
+      )
+      await setSyncStatus(taskId, accountId, 'error', message).catch(() => {})
+      if (isSessionCurrent(epoch, accountId)) {
+        await refreshTasksQuietly(epoch, accountId)
+      }
+    }
+  }
+
+  function pumpQueue(): void {
+    if (activeRun) return
+    while (queue.length) {
+      const taskId = queue.shift()!
+      if (queue.includes(taskId)) continue
+      const task = tasks.value.find((item) => item.id === taskId)
+      if (!task) continue
+      const accountId = task.accountId || currentAccountId.value
+      const epoch = sessionEpoch
+      if (!isSessionCurrent(epoch, accountId)) continue
+      if (isTaskPaused(task) || task.status === 'abandoned') continue
+
+      const controller = new AbortController()
+      const run: ActiveRun = {
+        controller,
+        taskId,
+        accountId,
+        epoch,
+        abortReason: '',
+        promise: Promise.resolve(),
+      }
+      activeRun = run
+      runningTaskId.value = taskId
+      const execution = executeTask(task, run, epoch)
+        .catch(() => {})
+        .finally(() => {
+          if (activeRun === run) activeRun = null
+          if (run.epoch === sessionEpoch && runningTaskId.value === taskId) {
+            runningTaskId.value = ''
+          }
+          pumpQueue()
+        })
+      run.promise = execution
+      return
+    }
+  }
+
+  function enqueueTask(taskId: string): void {
+    if (!taskId) return
+    if (queue.includes(taskId) || activeRun?.taskId === taskId) return
+    queue.push(taskId)
+    pumpQueue()
+  }
+
+  function enqueueAllTasks(): void {
+    const accountId = activeAccountId()
+    if (!accountId || accountId !== currentAccountId.value) return
+    for (const task of tasks.value) {
+      if (!task || !task.id) continue
+      if (isTaskPaused(task) || task.status === 'abandoned') continue
+      if (task.accountId && task.accountId !== accountId) continue
+      if (!queue.includes(task.id) && activeRun?.taskId !== task.id) {
+        queue.push(task.id)
+      }
+    }
+    pumpQueue()
+  }
+
+  function syncTask(taskId: string): void {
+    const task = tasks.value.find((item) => item.id === taskId)
+    if (!task) return
+    if (task.status === 'abandoned') {
+      error.value = '该同步目录已失效，请取消同步后重新添加'
+      return
+    }
+    if (isTaskPaused(task)) {
+      error.value = '任务已暂停，请先继续同步'
+      return
+    }
+    if (activeRun?.taskId === taskId || queue.includes(taskId)) return
+    error.value = ''
+    enqueueTask(taskId)
+  }
+
+  function retryTask(taskId: string): void {
+    const task = tasks.value.find((item) => item.id === taskId)
+    if (!task || task.status === 'abandoned') return
+    if (isTaskPaused(task)) {
+      void resumeTask(taskId)
+      return
+    }
+    error.value = ''
+    enqueueTask(taskId)
+  }
+
+  function syncAll(): void {
+    error.value = ''
+    enqueueAllTasks()
+  }
+
+  async function pauseTask(taskId: string): Promise<void> {
+    const task = tasks.value.find((item) => item.id === taskId)
+    const accountId = activeAccountId()
+    if (!task || !accountId) return
+    const epoch = sessionEpoch
+    try {
+      const updated = await updateSyncTask(taskId, accountId, { paused: true })
+      if (!isSessionCurrent(epoch, accountId)) return
+      if (updated && updated.id) {
+        upsertTask({
+          ...updated,
+          status: updated.status === 'paused' ? 'paused' : updated.status,
+          paused: true,
+        })
+      } else {
+        tasks.value = tasks.value.map((item) =>
+          item.id === taskId
+            ? { ...item, status: 'paused', paused: true }
+            : item,
+        )
+      }
+      const index = queue.indexOf(taskId)
+      if (index >= 0) queue.splice(index, 1)
+      if (activeRun?.taskId === taskId) {
+        activeRun.abortReason = 'pause'
+        activeRun.controller.abort()
+        await activeRun.promise.catch(() => {})
+        if (!isSessionCurrent(epoch, accountId)) return
+        await setSyncStatus(taskId, accountId, 'paused', null).catch(() => {})
+        if (!isSessionCurrent(epoch, accountId)) return
+        tasks.value = tasks.value.map((item) =>
+          item.id === taskId
+            ? { ...item, status: 'paused', lastError: null, paused: true }
+            : item,
+        )
+      }
+    } catch (e) {
+      if (isSessionCurrent(epoch, accountId)) {
+        error.value = '暂停同步失败：' + sanitizeSyncError(e, '请稍后重试')
+      }
+    }
+  }
+
+  async function resumeTask(taskId: string): Promise<void> {
+    const task = tasks.value.find((item) => item.id === taskId)
+    const accountId = activeAccountId()
+    if (!task || !accountId) return
+    const epoch = sessionEpoch
+    try {
+      const updated = await updateSyncTask(taskId, accountId, { paused: false })
+      if (!isSessionCurrent(epoch, accountId)) return
+      if (updated && updated.id) {
+        upsertTask({
+          ...updated,
+          status: updated.status === 'paused' ? 'idle' : updated.status,
+          paused: false,
+        })
+      } else {
+        tasks.value = tasks.value.map((item) =>
+          item.id === taskId
+            ? {
+                ...item,
+                status: item.status === 'paused' ? 'idle' : item.status,
+                paused: false,
+              }
+            : item,
+        )
+      }
+      if (task.status === 'abandoned') return
+      enqueueTask(taskId)
+    } catch (e) {
+      if (isSessionCurrent(epoch, accountId)) {
+        error.value = '继续同步失败：' + sanitizeSyncError(e, '请稍后重试')
+      }
+    }
+  }
+
+  async function removeTask(
+    taskId: string,
+    deleteLocal = false,
+  ): Promise<void> {
+    const accountId = activeAccountId()
+    if (!accountId) return
+    const epoch = sessionEpoch
+    const index = queue.indexOf(taskId)
+    if (index >= 0) queue.splice(index, 1)
+    if (activeRun?.taskId === taskId) {
+      activeRun.abortReason = 'remove'
+      activeRun.controller.abort()
+      await activeRun.promise.catch(() => {})
+      if (!isSessionCurrent(epoch, accountId)) return
+    }
+    try {
+      await removeSyncTask(taskId, accountId, deleteLocal)
+      if (!isSessionCurrent(epoch, accountId)) return
+      tasks.value = tasks.value.filter((item) => item.id !== taskId)
+      const nextProgress = { ...progressByTask.value }
+      delete nextProgress[taskId]
+      progressByTask.value = nextProgress
+      error.value = ''
+    } catch (e) {
+      if (isSessionCurrent(epoch, accountId)) {
+        error.value = '取消同步失败：' + sanitizeSyncError(e, '请稍后重试')
+      }
+    }
+  }
+
+  async function openFolder(taskId: string): Promise<void> {
+    const accountId = activeAccountId()
+    if (!accountId) return
+    const epoch = sessionEpoch
+    try {
+      await openSyncFolder(taskId, accountId)
+    } catch (e) {
+      if (isSessionCurrent(epoch, accountId)) {
+        error.value = '打开本地文件夹失败：' + sanitizeSyncError(e, '请稍后重试')
+      }
+    }
+  }
+
+  function beginCreate(input: DiskSyncCreateInput): void {
+    const dirId = String(input.dirId || '')
+    if (!dirId) {
+      error.value = '缺少目录标识，无法创建同步任务'
+      return
+    }
+    ensureLoadedForCurrentAccount()
+    createError.value = ''
+    error.value = ''
+    createTarget.value = {
+      dirId,
+      name: String(input.name || '').trim() || '未命名文件夹',
+      driveKind: String(input.driveKind || 'private'),
+      serverLabel: String(input.serverLabel || input.name || '云盘目录'),
+    }
+    dialogOpen.value = true
+  }
+
+  function cancelCreate(): void {
+    createTarget.value = null
+    createError.value = ''
+  }
+
+  async function confirmCreate(
+    options: ConfirmCreateOptions = {},
+  ): Promise<SyncTask | null> {
+    const target = createTarget.value
+    const accountId = activeAccountId()
+    if (!target) {
+      createError.value = '缺少要同步的目录'
+      return null
+    }
+    if (!accountId) {
+      createError.value = '请先登录后再创建同步任务'
+      return null
+    }
+    const epoch = sessionEpoch
+    createError.value = ''
+    error.value = ''
+    const conflictPolicy =
+      options.conflictPolicy === 'skip' ? 'skip' : 'backup_and_overwrite'
+    try {
+      let task = await addSyncTask({
+        accountId,
+        driveKind: target.driveKind,
+        dirId: target.dirId,
+        dirName: target.name,
+        serverLabel: target.serverLabel,
+        baseDir: options.baseDir?.trim() || null,
+      })
+      if (!isSessionCurrent(epoch, accountId)) return null
+      if (!task || !task.id) throw new Error('同步服务未返回任务信息')
+      if (conflictPolicy !== 'backup_and_overwrite') {
+        try {
+          const updated = await updateSyncTask(task.id, accountId, {
+            conflictPolicy,
+          })
+          if (!isSessionCurrent(epoch, accountId)) return null
+          if (updated && updated.id) task = updated
+        } catch (e) {
+          if (!isSessionCurrent(epoch, accountId)) return null
+          upsertTask(task)
+          createTarget.value = null
+          error.value =
+            '任务已添加，但冲突策略保存失败：' +
+            sanitizeSyncError(e, '请稍后重试')
+          enqueueTask(task.id)
+          return task
+        }
+      }
+      upsertTask(task)
+      createTarget.value = null
+      enqueueTask(task.id)
+      return task
+    } catch (e) {
+      if (isSessionCurrent(epoch, accountId)) {
+        createError.value =
+          '添加同步失败：' + sanitizeSyncError(e, '请稍后重试')
+      }
+      return null
+    }
+  }
+
+  function openManager(): void {
+    dialogOpen.value = true
+    createTarget.value = null
+    createError.value = ''
+    ensureLoadedForCurrentAccount()
+  }
+
+  function closeManager(): void {
+    dialogOpen.value = false
+    createTarget.value = null
+    createError.value = ''
+  }
+
+  function schedulerTick(): void {
+    const accountId = activeAccountId()
+    if (accountId !== currentAccountId.value) {
+      handleAccountChange()
+      return
+    }
+    if (!accountId || !autoSyncEnabled.value) return
+    if (activeRun || queue.length) return
+    enqueueAllTasks()
+  }
+
+  function stopTimer(): void {
+    if (schedulerTimer) {
+      clearInterval(schedulerTimer)
+      schedulerTimer = null
+    }
+  }
+
+  function startTimer(): void {
+    stopTimer()
+    if (!schedulerInitialized || !autoSyncEnabled.value) return
+    const ms = Math.max(1, intervalMinutes.value) * 60_000
+    schedulerTimer = setInterval(() => schedulerTick(), ms)
+    ;(schedulerTimer as unknown as { unref?: () => void }).unref?.()
+  }
+
+  function initScheduler(): void {
+    if (schedulerInitialized) return
+    schedulerInitialized = true
+    unlistenSession = authService.onSessionChange(() => handleAccountChange())
+    const accountId = activeAccountId()
+    if (accountId !== currentAccountId.value) {
+      sessionEpoch += 1
+      abortActive('account')
+      clearAccountState()
+      currentAccountId.value = accountId
+    }
+    startTimer()
+    if (accountId) {
+      const epoch = sessionEpoch
+      void loadTasks().then(() => {
+        if (
+          autoSyncEnabled.value &&
+          isSessionCurrent(epoch, accountId) &&
+          !activeRun &&
+          !queue.length
+        ) {
+          enqueueAllTasks()
+        }
+      })
+    }
+  }
+
+  function disposeScheduler(): void {
+    if (!schedulerInitialized) return
+    schedulerInitialized = false
+    stopTimer()
+    unlistenSession?.()
+    unlistenSession = null
+    sessionEpoch += 1
+    abortActive('account')
+    queue.length = 0
+    runningTaskId.value = ''
+  }
+
+  function setAutoSync(enabled: boolean): void {
+    autoSyncEnabled.value = enabled
+    try {
+      localStorage.setItem(STORAGE_AUTO_KEY, enabled ? '1' : '0')
+    } catch {
+      /* ignore */
+    }
+    if (enabled) startTimer()
+    else stopTimer()
+  }
+
+  function setIntervalMinutes(minutes: number): void {
+    const next = Number.isFinite(minutes)
+      ? Math.min(24 * 60, Math.max(1, Math.round(minutes)))
+      : DISK_SYNC_DEFAULT_INTERVAL_MIN
+    intervalMinutes.value = next
+    try {
+      localStorage.setItem(STORAGE_INTERVAL_KEY, String(next))
+    } catch {
+      /* ignore */
+    }
+    if (schedulerInitialized) startTimer()
+  }
+
+  return {
+    tasks,
+    loading,
+    error,
+    dialogOpen,
+    createTarget,
+    createError,
+    runningTaskId,
+    progressByTask,
+    currentAccountId,
+    autoSyncEnabled,
+    intervalMinutes,
+    isSyncing,
+    loadTasks,
+    progressFor,
+    syncTask,
+    retryTask,
+    syncAll,
+    pauseTask,
+    resumeTask,
+    removeTask,
+    openFolder,
+    beginCreate,
+    cancelCreate,
+    confirmCreate,
+    openManager,
+    closeManager,
+    initScheduler,
+    disposeScheduler,
+    setAutoSync,
+    setIntervalMinutes,
+  }
+})
+
+/** 供 T7/App 挂载时调用：初始化调度器、账号监听与启动时检查一次 */
+export function initDiskSyncScheduler(): () => void {
+  const store = useDiskSyncStore()
+  store.initScheduler()
+  return () => store.disposeScheduler()
+}
+
+export function disposeDiskSyncScheduler(): void {
+  const store = useDiskSyncStore()
+  store.disposeScheduler()
+}
