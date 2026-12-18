@@ -4,6 +4,7 @@
     <UploadProgress />
     <MeetingInvitePrompt />
     <DiskSyncDialog />
+    <DiskTransferCenter />
     <SettingsModal v-if="ui.settingsOpen" />
     <UpdateModal v-if="ui.updateOpen" />
     <GlobalSearch
@@ -48,6 +49,7 @@ import type { SearchAction, SearchItem } from './services/global-search'
 import UploadProgress from './components/UploadProgress.vue'
 import MeetingInvitePrompt from './components/MeetingInvitePrompt.vue'
 import DiskSyncDialog from './components/DiskSyncDialog.vue'
+import DiskTransferCenter from './components/DiskTransferCenter.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import UpdateModal from './components/UpdateModal.vue'
 import GlobalSearch from './components/GlobalSearch.vue'

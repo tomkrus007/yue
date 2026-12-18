@@ -1,13 +1,25 @@
 import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import {
+  createUploadDirectoryResolver,
+  isUploadSkippedError,
   uploadFileToDir,
   uploadLocalFileToDir,
   type LocalUploadEntry,
+  type UploadConflictContext,
+  type UploadConflictDecision,
+  type UploadDuplicatePolicy,
   type UploadPauseGate,
+  type UploadTransferOptions,
 } from '../services/disk-upload'
-import { createDirectoryResolver } from '../services/disk-pan'
 import { authService } from '../services/auth'
+import {
+  getUploadConcurrency,
+  getUploadRateBytesPerSec,
+  onTransferSettingsChange,
+  setUploadConcurrency,
+} from '../services/transferSettings'
 import { useAuthStore } from './auth'
 
 export type UploadStatus =
@@ -15,7 +27,9 @@ export type UploadStatus =
   | 'uploading'
   | 'saving'
   | 'paused'
+  | 'conflict'
   | 'done'
+  | 'skipped'
   | 'error'
   | 'cancelled'
 
@@ -29,7 +43,7 @@ export interface UploadTask {
   file?: File
   localFile?: LocalUploadEntry
   /** 目录上传按需逐级建目录；同批任务共享缓存 */
-  resolveDirId?: () => Promise<string>
+  resolveDirId?: (options?: UploadTransferOptions) => Promise<string>
   status: UploadStatus
   /** 上传进度 0-100 */
   progress: number
@@ -38,10 +52,12 @@ export interface UploadTask {
   /** 发起上传时的账号 id，上传全程核对，账号切换/登出时中止该账号任务 */
   accountId: string
   error: string
-  /** File 分片链路可暂停；本地路径直传由 Rust 流式读取，活动时不可暂停 */
+  /** 上传来源；File 分片与本地路径直传均支持暂停/继续 */
   source: UploadSource
   createdAt: number
   finishedAt?: number
+  /** 等待用户选择重名处理策略时的冲突信息 */
+  conflict?: UploadConflictContext
   /** 同一批上传完成后的回调（用于刷新目录） */
   onSettled?: () => void
 }
@@ -53,7 +69,7 @@ export interface UploadHistoryRecord {
   dirId: string
   dirLabel: string
   size: number
-  status: 'done' | 'error' | 'cancelled'
+  status: 'done' | 'skipped' | 'error' | 'cancelled'
   error: string
   source: UploadSource
   /** 仅本地路径上传可重建；File 任务重启后需重新选择文件 */
@@ -64,28 +80,20 @@ export interface UploadHistoryRecord {
   finishedAt: number
 }
 
-const CONCURRENCY_KEY = 'yx.upload.concurrency'
 const HISTORY_PREFIX = 'yx.upload.history.'
-const MIN_CONCURRENCY = 1
-const MAX_CONCURRENCY = 4
-const DEFAULT_CONCURRENCY = 2
+const DUPLICATE_POLICY_KEY = 'yx.upload.duplicatePolicy'
 const MAX_HISTORY = 50
 
-function clampConcurrency(value: number): number {
-  if (!Number.isFinite(value)) return DEFAULT_CONCURRENCY
-  return Math.min(MAX_CONCURRENCY, Math.max(MIN_CONCURRENCY, Math.round(value)))
-}
-
-function readConcurrency(): number {
+function readDuplicatePolicy(): UploadDuplicatePolicy {
   try {
-    const raw = Number(localStorage.getItem(CONCURRENCY_KEY))
-    if (Number.isFinite(raw) && raw >= MIN_CONCURRENCY && raw <= MAX_CONCURRENCY) {
-      return clampConcurrency(raw)
+    const raw = localStorage.getItem(DUPLICATE_POLICY_KEY)
+    if (raw === 'ask' || raw === 'overwrite' || raw === 'skip' || raw === 'rename') {
+      return raw
     }
   } catch {
     /* ignore */
   }
-  return DEFAULT_CONCURRENCY
+  return 'ask'
 }
 
 function historyKey(accountId: string): string {
@@ -108,7 +116,14 @@ function readHistory(accountId: string): UploadHistoryRecord[] {
       const status = item.status
       const source = item.source === 'local' ? 'local' : 'file'
       if (!id || !name || !dirId) continue
-      if (status !== 'done' && status !== 'error' && status !== 'cancelled') continue
+      if (
+        status !== 'done' &&
+        status !== 'skipped' &&
+        status !== 'error' &&
+        status !== 'cancelled'
+      ) {
+        continue
+      }
       const record: UploadHistoryRecord = {
         id,
         name,
@@ -154,7 +169,8 @@ function isActiveStatus(status: UploadStatus): boolean {
     status === 'queued' ||
     status === 'uploading' ||
     status === 'saving' ||
-    status === 'paused'
+    status === 'paused' ||
+    status === 'conflict'
   )
 }
 
@@ -261,18 +277,33 @@ export const useUploadStore = defineStore('uploads', () => {
   const history = ref<UploadHistoryRecord[]>([])
   const visible = ref(false)
   const collapsed = ref(false)
-  const concurrency = ref(readConcurrency())
+  const concurrency = ref(getUploadConcurrency())
+  const duplicatePolicy = ref<UploadDuplicatePolicy>(readDuplicatePolicy())
   /** 队列级暂停：暂停后不再自动启动 queued 任务；单独「继续」的任务通过 bypass 放行 */
   const queuePaused = ref(false)
   let seq = 0
+  let runSeq = 0
   let active = 0
   const controllers = new Map<string, AbortController>()
   const gates = new Map<string, PauseGate>()
   const bypassPaused = new Set<string>()
+  /** 任务当前使用的 Rust 上传控制 id（路径重试会切换） */
+  const rustIds = new Map<string, string>()
+  /** 等待用户选择重名处理策略的回调 */
+  const pendingConflicts = new Map<string, PendingConflict>()
 
   const auth = useAuthStore()
   let knownAccountId = authService.getCurrentUserId()
   history.value = readHistory(knownAccountId)
+
+  // 限速设置变更时把新值下发到所有活动中的 Rust 流，立即生效。
+  onTransferSettingsChange((kind) => {
+    if (kind !== 'upload') return
+    const bytesPerSec = getUploadRateBytesPerSec()
+    for (const id of new Set(rustIds.values())) {
+      void invoke('store_upload_set_rate_limit', { id, bytesPerSec }).catch(() => {})
+    }
+  })
 
   function newTaskId(): string {
     return `u${Date.now()}-${++seq}`
@@ -315,7 +346,7 @@ export const useUploadStore = defineStore('uploads', () => {
     if (!items.length) return
     if (!dirId) throw new Error('请先进入一个目录')
     const accountId = authService.getCurrentUserId()
-    const resolveDirectory = createDirectoryResolver(dirId)
+    const resolveDirectory = createUploadDirectoryResolver(dirId)
     const now = Date.now()
     for (const { file, relativePath } of items) {
       const rel = relativePath || file.name
@@ -325,7 +356,7 @@ export const useUploadStore = defineStore('uploads', () => {
         dirId,
         dirLabel,
         file,
-        resolveDirId: () => resolveDirectory(rel),
+        resolveDirId: (options) => resolveDirectory(rel, options),
         status: 'queued',
         progress: 0,
         size: file.size,
@@ -350,7 +381,7 @@ export const useUploadStore = defineStore('uploads', () => {
     if (!files.length) return
     if (!dirId) throw new Error('请先进入一个目录')
     const accountId = authService.getCurrentUserId()
-    const resolveDirectory = createDirectoryResolver(dirId)
+    const resolveDirectory = createUploadDirectoryResolver(dirId)
     const now = Date.now()
     for (const file of files) {
       tasks.value.push({
@@ -359,7 +390,7 @@ export const useUploadStore = defineStore('uploads', () => {
         dirId,
         dirLabel,
         localFile: file,
-        resolveDirId: () => resolveDirectory(file.relativePath),
+        resolveDirId: (options) => resolveDirectory(file.relativePath, options),
         status: 'queued',
         progress: 0,
         size: file.size,
@@ -394,12 +425,77 @@ export const useUploadStore = defineStore('uploads', () => {
     }
   }
 
+  interface PendingConflict {
+    resolve: (decision: UploadConflictDecision) => void
+    reject: (error: Error) => void
+  }
+
+  /** 请求用户选择重名策略：任务进入 conflict 状态，取消/账号切换时立即拒绝。 */
+  function requestConflict(
+    task: UploadTask,
+    ctx: UploadConflictContext,
+    signal: AbortSignal,
+  ): Promise<UploadConflictDecision> {
+    return new Promise<UploadConflictDecision>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(new Error('上传已取消'))
+        return
+      }
+      const previous = pendingConflicts.get(task.id)
+      if (previous) previous.reject(new Error('上传已取消'))
+      let settled = false
+      const cleanup = () => {
+        signal.removeEventListener('abort', onAbort)
+        if (pendingConflicts.get(task.id) === entry) pendingConflicts.delete(task.id)
+        task.conflict = undefined
+      }
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        cleanup()
+        reject(new Error('上传已取消'))
+      }
+      const entry: PendingConflict = {
+        resolve: (decision) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          if (signal.aborted || task.status === 'cancelled') {
+            reject(new Error('上传已取消'))
+            return
+          }
+          task.status = 'uploading'
+          resolve(decision)
+        },
+        reject: (error) => {
+          if (settled) return
+          settled = true
+          cleanup()
+          reject(error)
+        },
+      }
+      task.status = 'conflict'
+      task.error = ''
+      task.conflict = { ...ctx }
+      pendingConflicts.set(task.id, entry)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+  }
+
+  /** 用户在冲突面板点击「覆盖 / 跳过 / 自动重命名」。 */
+  function resolveConflict(id: string, decision: UploadConflictDecision): void {
+    const entry = pendingConflicts.get(id)
+    if (!entry) return
+    entry.resolve(decision)
+  }
+
   function run(task: UploadTask) {
     if (task.status !== 'queued') return
     bypassPaused.delete(task.id)
     task.status = 'uploading'
     task.progress = 0
     task.error = ''
+    task.conflict = undefined
     task.finishedAt = undefined
     active += 1
     const controller = new AbortController()
@@ -408,6 +504,10 @@ export const useUploadStore = defineStore('uploads', () => {
     void execute(task, controller).finally(() => {
       if (controllers.get(task.id) === controller) controllers.delete(task.id)
       gates.delete(task.id)
+      rustIds.delete(task.id)
+      pendingConflicts.get(task.id)?.reject(new Error('上传已取消'))
+      pendingConflicts.delete(task.id)
+      task.conflict = undefined
       active -= 1
       pump()
     })
@@ -479,24 +579,37 @@ export const useUploadStore = defineStore('uploads', () => {
     try {
       if (stopped()) throw new Error('上传已取消')
       const onProgress = (pct: number) => {
-        if (stopped() || task.status === 'paused') return
+        if (stopped() || task.status === 'paused' || task.status === 'conflict') return
         task.progress = Math.max(0, Math.min(99, Math.round(pct)))
         if (pct >= 100 && task.status === 'uploading') task.status = 'saving'
       }
+      // 每次执行使用新的 Rust 控制 id；路径重试切换 id 时由 service 通过 onUploadId 更新。
+      const runControlId = `x${task.id}-${++runSeq}`
+      const options: UploadTransferOptions = {
+        signal,
+        accountId: task.accountId,
+        uploadId: runControlId,
+        // File 分片链路在写下一片/commit 前经闸门等待；本地路径直传由 Rust 流式 body 暂停。
+        pauseGate: task.file && !task.localFile ? gate : undefined,
+        duplicatePolicy: duplicatePolicy.value,
+        onConflict: (ctx) => requestConflict(task, ctx, signal),
+        onUploadId: (id) => {
+          if (!id) return
+          rustIds.set(task.id, id)
+          if (task.status === 'paused') {
+            void invoke('store_upload_pause', { id }).catch(() => {})
+          }
+        },
+        isPaused: () => task.status === 'paused',
+      }
       const targetDirId = task.resolveDirId
-        ? await awaitWithSignal(task.resolveDirId(), signal)
+        ? await awaitWithSignal(task.resolveDirId(options), signal)
         : task.dirId
       if (stopped()) throw new Error('上传已取消')
       if (!targetDirId) throw new Error('请先进入一个目录')
       if (task.file && gate) {
         await gate.wait(signal)
         if (stopped()) throw new Error('上传已取消')
-      }
-      const options = {
-        signal,
-        accountId: task.accountId,
-        // 本地路径直传在 Rust 流式读取文件，不支持暂停；只有 File 分片链路挂闸门。
-        pauseGate: task.file && !task.localFile ? gate : undefined,
       }
       if (task.localFile) {
         await uploadLocalFileToDir(task.localFile, targetDirId, onProgress, options)
@@ -518,6 +631,11 @@ export const useUploadStore = defineStore('uploads', () => {
         finalizeTask(task, 'cancelled', '')
         return
       }
+      if (isUploadSkippedError(e)) {
+        finalizeTask(task, 'skipped', '')
+        task.onSettled?.()
+        return
+      }
       if (task.status === 'paused') {
         // 暂停等待期间如果因非取消原因失败（如 spool 已被清理），按失败保留可重试。
         finalizeTask(task, 'error', errorText(e))
@@ -527,7 +645,17 @@ export const useUploadStore = defineStore('uploads', () => {
     }
   }
 
-  /** 取消等待中、暂停中或进行中的任务；活动任务的 spool 由服务层 finally 调用 Rust 清理。 */
+  function pauseRust(taskId: string): void {
+    const rustId = rustIds.get(taskId)
+    if (rustId) void invoke('store_upload_pause', { id: rustId }).catch(() => {})
+  }
+
+  function resumeRust(taskId: string): void {
+    const rustId = rustIds.get(taskId)
+    if (rustId) void invoke('store_upload_resume', { id: rustId }).catch(() => {})
+  }
+
+  /** 取消等待中、暂停中、冲突中或进行中的任务；活动任务的 spool 由服务层 finally 调用 Rust 清理。 */
   function cancel(id: string) {
     const task = tasks.value.find((t) => t.id === id)
     if (!task || !isActiveStatus(task.status)) return
@@ -554,8 +682,8 @@ export const useUploadStore = defineStore('uploads', () => {
    * 任务级暂停：
    * - queued：改为 paused，不再被 pump 启动；
    * - File 分片 uploading：闸门暂停，分片循环停在当前 offset，不 commit、不丢已写分片；
-   * - 本地路径直传 uploading/saving：Rust 正在流式发送请求体，不支持安全暂停，直接忽略；
-   * - saving（正在 commit/share）：暂不可暂停。
+   * - 本地路径直传 uploading：调用 Rust `store_upload_pause` 暂停流式 body，不关闭连接；
+   * - saving（正在保存到云盘）：暂不可暂停。
    */
   function pause(id: string) {
     const task = tasks.value.find((t) => t.id === id)
@@ -565,20 +693,24 @@ export const useUploadStore = defineStore('uploads', () => {
       return
     }
     if (task.status !== 'uploading') return
-    if (task.localFile || !task.file) return
-    const gate = gates.get(id)
-    if (!gate || !controllers.has(id)) return
-    gate.pause()
+    if (!controllers.has(id)) return
+    if (task.file && !task.localFile) {
+      const gate = gates.get(id)
+      if (!gate) return
+      gate.pause()
+    }
     task.status = 'paused'
+    pauseRust(id)
   }
 
-  /** 任务级继续：活动任务恢复闸门从当前 offset 继续；排队任务重新进入队列。 */
+  /** 任务级继续：活动任务恢复闸门与 Rust 流式上传；排队任务重新进入队列。 */
   function resume(id: string) {
     const task = tasks.value.find((t) => t.id === id)
     if (!task || task.status !== 'paused') return
     if (controllers.has(task.id)) {
       task.status = 'uploading'
       gates.get(task.id)?.resume()
+      resumeRust(task.id)
       return
     }
     task.status = 'queued'
@@ -586,11 +718,11 @@ export const useUploadStore = defineStore('uploads', () => {
     pump()
   }
 
-  /** 队列级暂停：不再启动排队任务；可暂停的进行中 File 任务同步暂停。 */
+  /** 队列级暂停：不再启动排队任务；可暂停的进行中任务（File 与本地路径）同步暂停。 */
   function pauseAll() {
     queuePaused.value = true
     for (const task of [...tasks.value]) {
-      if (task.status === 'uploading' && task.file && !task.localFile) {
+      if (task.status === 'uploading') {
         pause(task.id)
       }
     }
@@ -605,6 +737,7 @@ export const useUploadStore = defineStore('uploads', () => {
       if (controllers.has(task.id)) {
         task.status = 'uploading'
         gates.get(task.id)?.resume()
+        resumeRust(task.id)
       } else {
         task.status = 'queued'
       }
@@ -624,6 +757,7 @@ export const useUploadStore = defineStore('uploads', () => {
     }
     task.status = 'queued'
     task.error = ''
+    task.conflict = undefined
     task.progress = 0
     task.finishedAt = undefined
     if (queuePaused.value) bypassPaused.add(task.id)
@@ -642,6 +776,7 @@ export const useUploadStore = defineStore('uploads', () => {
       }
       task.status = 'queued'
       task.error = ''
+      task.conflict = undefined
       task.progress = 0
       task.finishedAt = undefined
       if (queuePaused.value) bypassPaused.add(task.id)
@@ -679,10 +814,11 @@ export const useUploadStore = defineStore('uploads', () => {
   }
 
   function clearFinished() {
+    const isFinished = (status: UploadStatus) => status === 'done' || status === 'skipped'
     const removed = new Set(
-      tasks.value.filter((t) => t.status === 'done').map((t) => t.id),
+      tasks.value.filter((t) => isFinished(t.status)).map((t) => t.id),
     )
-    tasks.value = tasks.value.filter((t) => t.status !== 'done')
+    tasks.value = tasks.value.filter((t) => !isFinished(t.status))
     if (removed.size) {
       history.value = history.value.filter((item) => !removed.has(item.id))
       writeHistory(knownAccountId, history.value)
@@ -735,25 +871,35 @@ export const useUploadStore = defineStore('uploads', () => {
   }
 
   function setConcurrency(value: number) {
-    const next = clampConcurrency(value)
+    const next = setUploadConcurrency(value)
     concurrency.value = next
-    try {
-      localStorage.setItem(CONCURRENCY_KEY, String(next))
-    } catch {
-      /* ignore */
-    }
     pump()
   }
 
+  function setDuplicatePolicy(policy: UploadDuplicatePolicy) {
+    if (policy !== 'ask' && policy !== 'overwrite' && policy !== 'skip' && policy !== 'rename') {
+      return
+    }
+    duplicatePolicy.value = policy
+    try {
+      localStorage.setItem(DUPLICATE_POLICY_KEY, policy)
+    } catch {
+      /* ignore */
+    }
+  }
+
   function close() {
-    // 有进行中、暂停或失败任务时只收起，避免把进度/可重试项藏掉；全部结束才隐藏并清理完成项。
+    // 有进行中、暂停、冲突或失败任务时只收起，避免把进度/可重试项藏掉；全部结束才隐藏并清理完成项。
     if (
       tasks.value.some((t) => isActiveStatus(t.status) || t.status === 'error')
     ) {
       collapsed.value = true
     } else {
       tasks.value = tasks.value.filter(
-        (t) => t.status !== 'done' && t.status !== 'cancelled',
+        (t) =>
+          t.status !== 'done' &&
+          t.status !== 'skipped' &&
+          t.status !== 'cancelled',
       )
       visible.value = false
       collapsed.value = false
@@ -805,6 +951,7 @@ export const useUploadStore = defineStore('uploads', () => {
     visible,
     collapsed,
     concurrency,
+    duplicatePolicy,
     queuePaused,
     enqueue,
     enqueueWithPaths,
@@ -825,6 +972,8 @@ export const useUploadStore = defineStore('uploads', () => {
     visibleHistory,
     reuploadFromHistory,
     setConcurrency,
+    setDuplicatePolicy,
+    resolveConflict,
     close,
   }
 })

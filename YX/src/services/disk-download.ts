@@ -14,6 +14,7 @@ import { authService } from './auth'
 import { diskClient } from './disk-client'
 import { listDir, listSharedDir, sharedDownloadUrl, downloadUrl, type PanDiskItem } from './disk-pan'
 import { readResponse } from './im/transfers'
+import { getDownloadRateBytesPerSec } from './transferSettings'
 
 export interface DiskDownloadProgress {
   /** 已完成的文件数 */
@@ -57,6 +58,46 @@ const LIST_ATTEMPTS = 3
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** 可被 AbortSignal 立即打断的 sleep，用于下载限速等待。 */
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('下载已取消'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(new Error('下载已取消'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+/**
+ * 按 `yx.transfer.downloadRateKbps` 对当前文件累计写入字节节流：
+ * 每写一块后按「已写字节 / 限速」减去已耗时补 sleep；等待分段进行，随时响应取消与限速变更。
+ */
+async function throttleDownload(
+  written: number,
+  startedAt: number,
+  signal: AbortSignal,
+): Promise<void> {
+  while (true) {
+    if (signal.aborted) throw new Error('下载已取消')
+    const rate = getDownloadRateBytesPerSec()
+    if (rate <= 0) return
+    const expectedMs = (written * 1000) / rate
+    const delay = expectedMs - (Date.now() - startedAt)
+    if (delay <= 0) return
+    await sleepAbortable(Math.min(delay, 100), signal)
+  }
 }
 
 function errorText(error: unknown): string {
@@ -231,12 +272,15 @@ async function downloadFile(
   })
   try {
     let written = 0
+    const startedAt = Date.now()
     onBytes(0, total)
     await readResponse(response, options.signal, async (bytes) => {
       ensureAccount(accountId, options.signal)
       written = await invoke<number>('attachment_download_chunk', bytes, {
         headers: { 'x-download-id': id, 'x-download-offset': String(written) },
       })
+      await throttleDownload(written, startedAt, options.signal)
+      ensureAccount(accountId, options.signal)
       onBytes(written, total)
     })
     ensureAccount(accountId, options.signal)
