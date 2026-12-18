@@ -76,16 +76,16 @@
 - 账号与密码复用邮件：`mail.account` 的邮箱/服务器 + 本地邮箱凭据，不新增密码存储
 - 发现走 `PROPFIND /.well-known/caldav` → principal → `calendar-home-set` → 日历集合；Coremail 的 `cas/default` 实测可读
 - 增量同步：集合级 `ctag` 相同直接复用缓存；变化时 `PROPFIND Depth:1` 取每事件 `etag`，只对变化项发 `calendar-multiget`
-- 本地库独立 `calendar.db`（`calendar_store.rs`，v2），与 `mail.db` / `yx.db` 分开；v2 迁移清理历史重复日程，新建日程 href 按服务端 `%40` 路径段编码，避免同一事件按两个 href 各存一条
+- 本地库独立 `calendar.db`（`calendar_store.rs`，v3），与 `mail.db` / `yx.db` 分开；v2 迁移清理历史重复日程，新建日程 href 按服务端 `%40` 路径段编码，避免同一事件按两个 href 各存一条；v3 新增 `invite_html` 列保存会议邀请正文（与 ICS 的 `X-YX-INVITE-HTML` 属性折行/解析往返，旧事件为空）
 - 日历侧栏 + 周/月/日程三视图：侧栏含「新建日程」、迷你月历与「我的日历」列表、同步状态；周视图为 24 小时时间网格（全天行、重叠事件分栏、当前时间线与点击空白时段预填新建），月视图保留 `+N` 弹层与右键菜单并美化，选中日期单元格有橙色框与日期高亮（不再固定在今天），侧栏「新建日程」按选中单元格日期预填；另提供按日期分组的 Agenda 视图（当前为日程列表，跨天/多天标注，空态提示）；顶栏范围标题、周数、上一段/今天/下一段与「周 / 月 / 日程」切换，支持 `←/→`、`t`、`1/2/3` 快捷键与视图模式持久化
-- 新建/编辑弹窗补齐全天开关、开始/结束日期与时间、地点、参会人与说明，支持跨天校验；详情抽屉整理参会人状态与操作区，说明里的网址可直接点击打开，保留转发、编辑、接受/拒绝、撤销会议（二段确认）与删除（3 秒内二次确认）逻辑，去掉别人发来的日程底部说明文字。在日期单元格上右键新建（带入该日日期，默认 09:00–10:00）继续保留；参会人输入复用邮件通讯录联想；填了参会人时主按钮为「发送邀请」（保存后发 iMIP），没有参会人时是「保存」
+- 新建/编辑弹窗补齐全天开关、开始/结束日期与时间、地点、参会人与说明，支持跨天校验；参会人拆分为「必需参会人」「可选参会人」两组，保留邮件通讯录联想，跨列表重复邮箱按必需优先去重并提示，编辑时按原角色回填，详情显示角色标签（旧事件 `role` 为空按必需处理）。邀请正文用 `InviteBodyEditor.vue` 富文本编辑（`contenteditable` + `execCommand`，无第三方依赖；支持加粗/斜体/下划线/删除线/列表/链接/清除格式），展示/保存前经 `sanitizeMailHtml` 净化，转发弹窗附言同为富文本；详情抽屉整理参会人状态与操作区，说明里的网址可直接点击打开，保留转发、编辑、接受/拒绝、撤销会议（二段确认）与删除（3 秒内二次确认）逻辑，去掉别人发来的日程底部说明文字。在日期单元格上右键新建（带入该日日期，默认 09:00–10:00）继续保留；填了参会人时主按钮为「发送邀请」（保存后发 iMIP），没有参会人时是「保存」
 - 日程只显示当前选中日历集合的事件（邮件里临时导入的 `imip:` 副本始终显示）；Coremail/Exchange 暴露的「同步问题 / 冲突 / 本地失败 / 服务器失败」系统集合在发现阶段直接过滤，不进入选择器
 - 收到的日程不显示「编辑」，改为「接受 / 拒绝」：给组织者发 iMIP `METHOD:REPLY`（`calendar_respond`，只带自己的参会人行），发送成功后再回写本地 `PARTSTAT`；发送失败不改本地状态，避免组织者不知情；详情页「转发」会弹出新窗口选择收件人，保留原组织者发送 iMIP 邀请。给自己组织的日程补参会人/重发邀请统一走「编辑 → 填写参会人 → 发送邀请」，详情面板不再单独放邀请入口
 - 撤销会议（`calendar_cancel`）：自己组织的日程可「撤销会议」（同样 3 秒内二次确认）：事件置 `STATUS:CANCELLED`、`SEQUENCE` 递增写回 CalDAV，并给参会人发 iMIP `METHOD:CANCEL`（`Content-Type` 的 `method=CANCEL`），返回实际通知人数；事件保留在日历里显示为已取消（便于对上晚到的回复），要清干净再点删除。删除不会通知参会人，详情里会提示用撤销；撤销整个循环系列，单次改期的撤销未做
-- iMIP：可把事件作为 `text/calendar; method=REQUEST` 邀请发给参会人；打开邮件时自动识别 `text/calendar`，`REPLY` 回写 `PARTSTAT`、`CANCEL` 标记取消、`REQUEST` 导入本地日程
+- iMIP：可把事件作为 `text/calendar; method=REQUEST` 邀请发给参会人；打开邮件时自动识别 `text/calendar`，`REPLY` 回写 `PARTSTAT`、`CANCEL` 标记取消、`REQUEST` 导入本地日程。邀请/转发/取消邮件带富文本时用 `multipart/mixed` 包裹 `multipart/alternative`（`text/plain` + `text/html`）与 `text/calendar`，无富文本保持原 `text/plain` + `text/calendar` 结构；Rust 发送前再按白名单净化 HTML（移除脚本、事件属性、危险链接/样式）。`calendar_send_invite` 优先本次传入的富文本，否则沿用日程已保存的邀请正文；`calendar_forward`/`calendar_cancel` 支持 `htmlMessage?`。数据契约 `CalendarDraft.attendees` 与 `calendarSendInvite/forward` 支持 `string | { email, role? }`，旧 `string[]` 调用兼容；新建/更新/邀请/转发/取消/回复统一保留 `ROLE=REQ-PARTICIPANT|OPT-PARTICIPANT`，`calendar_update` 未带参会人时保留原名单与角色；`DESCRIPTION` 仍保持纯文本转义
 - 日程提醒：登录后后台每 30 秒检查本地 `calendar.db` 中即将开始的日程（含循环日程实例，跳过全天、已取消和自己已拒绝的日程），默认提前 15 分钟提醒；每个到点日程弹出独立提醒窗口（不同日程互不覆盖），窗口内可「取消提醒」「推迟提醒」（下拉选项为 5/10/15/30 分钟等，均不大于设置中的提前时间，选择后到点再次弹窗）或「查看日程」；已提醒/取消/推迟记录按事件实例持久化到 localStorage，重启不重复弹；提前时间与开关可在设置里调整（1–10080 分钟）
 - 循环会议：查询窗口内展开 `DAILY`/`WEEKLY`/`MONTHLY`（含 `INTERVAL`/`COUNT`/`UNTIL`/`BYDAY`/`BYMONTHDAY`），`RECURRENCE-ID` 可覆盖或取消单次实例；编辑仍作用于整个系列
-- 已知限制：`If-Match` 在 Coremail 上返回 412，更新/删除不带条件头（最后写入胜出）；集合列表有缓存，新建事件 600 秒内不会被同步误删；不支持拖拽改期与循环规则编辑；`YEARLY/BYMONTH/BYSETPOS` 未展开
+- 已知限制：`If-Match` 在 Coremail 上返回 412，更新/删除不带条件头（最后写入胜出）；集合列表有缓存，新建事件 600 秒内不会被同步误删；不支持拖拽改期与循环规则编辑；`YEARLY/BYMONTH/BYSETPOS` 未展开；真实账号下 CalDAV 是否保留自定义属性 `X-YX-INVITE-HTML`、Coremail/Outlook 对富文本邀请的显示效果及 SMTP 实际投递仍需真机验证
 - 实施与真机证据：`doc/Coremail-Stage2实施记录.md`
 
 ### 云越通讯录（企业组织架构）
@@ -165,15 +165,18 @@ sudo launchctl bootout system/com.legendsec.trustdservice
 `jobblesshelper` / `trustuninstall` 平时不驻留，可以保留。
 
 ### 云盘
-- 列目录 / 进入 / 返回 / 刷新（`panServerUri /v1/directories/{dirId}/items`）
-- 创建目录 / 删除 / 重命名 / 移动（`/v1/directories|files/*`，与「任务与文档 → 团队文档」同一套接口）
-- 上传文件（选择或拖拽；浮动窗口显示进度，失败可点击重试）
+- 列目录 / 进入 / 返回 / 刷新（`panServerUri /v1/directories/{dirId}/items`，自动翻页拉全；列表以 pan 返回为准，不再合并旧 `/openapi/file/list`）
+- 创建目录 / 删除 / 重命名 / 移动 / 复制（`/v1/directories|files/*`、`/v1/resources/copy`，与「任务与文档 → 团队文档」同一套接口）；文件/目录行内提供「重命名」「移动」「复制」入口，重命名校验空名/非法字符，移动/复制目标目录树懒加载并禁止选自身或其子目录，复制支持进度轮询与取消（复制接口为静态证据，待生产联调）
+- 回收站：顶栏「回收站」入口（个人盘 rootId 为 `private`、公开文档用分类 id、团队/部门进入具体根或按入口列表多根 Tab），支持分页/排序、到期提示、多选恢复与永久删除（应用内二次确认）、权限判断；接口走 `panServerUri /pan/v2/trash/*`（静态证据，rootId 与字段待生产联调）
+- 上传文件（选择或拖拽；浮动窗口显示进度）：支持取消排队中/进行中的上传（前端 `AbortSignal` + Rust 取消标记并清理 spool），失败/已取消任务保留并可重试、清除已取消，账号切换/登出立即中止并隔离旧账号任务；**未做**真正暂停/断点续传、重名覆盖/跳过策略、并发/限速设置
 - 上传目录：顶部「上传目录」选择系统目录（或拖入目录），递归扫描文件并保留相对路径，在当前目录逐级创建子目录后复用上传队列与 Rust 流式上传
 - 目录内即时筛选（按名称/扩展名过滤文档与子目录，不区分大小写），并显示条目总数及目录/文件数量
 - 云盘搜索（`panIndexServerUri /v2/search`，支持文件名/全文、整个云盘/当前文件夹；结果显示所在位置、支持加载更多，目录可打开，文件和目录都能定位到所在文件夹）
 - 文件下载（`/openapi/stream/download`，302 到 S3 签名地址）
-- 历史版本：文件行内「历史版本」按 `panServerUri /v1/files/{fileId}/versions` 分页列出（版本号、操作、操作人、时间、大小、备注，首行为当前版本），可下载任意历史版本；「还原」二次确认后调 `/v1/file/version/{versionId}/restore` 覆盖当前版本并刷新列表
+- 预览：普通目录、搜索结果与共享文件统一按权限（`permissions.previewable !== false`）和扩展名显示「预览」入口（覆盖文档/PDF/文本/图片，统一走 `services/disk-preview.ts`）；在线编辑与历史版本入口并存。后端对非文档类可能返回 430601（不支持预览），由错误条提示
+- 历史版本：文件行内「历史版本」按 `panServerUri /v1/files/{fileId}/versions` 分页列出（版本号、操作、操作人、时间、大小、备注，首行为当前版本），支持历史版本预览、下载、还原（二次确认覆盖当前版本）、删除单个版本（二次确认，当前版本不可删）、编辑版本备注，以及显示/修改保留版本数（需相应权限；扩展接口来自静态证据，待联调）
 - 目录下载：递归列出目录树后逐文件保存到本机「下载目录/YX/<目录名>/…」（pan 没有打包下载接口，不生成 zip），带进度、取消、失败计数，完成后可打开落地文件夹；共享给我里的目录同样支持
+- 同步到本地（单向下行 MVP）：目录行「同步到本地/已同步」与顶栏「本地同步」入口（`DiskSyncDialog.vue`，`App.vue` 全局挂载并初始化调度器）。Rust `disk_sync.rs` 维护独立 `disk_sync.db`（`sync_tasks`/`sync_entries`/`sync_runs`），负责任务管理、差异计划、结构动作（建目录/重命名/删除）、原始字节分片写盘（`disk_sync_file_chunk` 走 `Request`/`InvokeBody::Raw`）、原子 commit 与跨卷回退、冲突备份、路径安全（拒绝 `..`/绝对路径/符号链接穿越）、打开本地文件夹，启动时清理残留 `.yx-sync-part`。支持首次/手动/自动同步（默认每 15 分钟，可选 5/15/30/60 分钟或关闭）、暂停/继续、取消同步（可选同时删除本地）、失败重试、冲突策略（备份本地改动后覆盖 / 跳过本地修改）、权限受限条目保留本地不误删、账号切换中止与隔离、同步摘要。**限制**：目前仅单向下行（云端→本地），不上传本地新增/修改、不做双向同步，不移植原版 `ftp-fs`/`pan-sync`/FUSE，应用退出后不后台同步；增量基于 `size + updatedAt`（未做 sha256）；跨卷与真实生产账号待验证
 - 在线编辑（优先 `panDocUri /v1/doc/open`；Office 与 PDF 均支持，仅旧 openapi 的历史文件退回 `driveWpsUri /v1/api/file/wps3rd`）
 - 团队盘入口按 `taskUri /v1/group/formal/page` 列出全部正式团队群（分页拉全），进入后按 groupId 浏览；旧实现走 `/openapi/team/list?filter={"onlyMember":true}`，只返回单独创建的云盘团队，团队数量远少于原版
 - 部门盘入口按 `panServerUri /v1/principals/departments` 列出用户可见的部门链；旧 `/openapi/org/list` 加 `fileNotEmpty` 会漏掉仍有文档的上级部门
@@ -327,8 +330,9 @@ pnpm tauri build  # 打包
 - macOS 包只有 ad-hoc 签名（无 Developer ID、不公证）：首次打开需在 系统设置 → 隐私与安全性 里点「仍要打开」。v0.1.27 及更早的包没有整体签名，会提示「“YX.app”已损坏」，先执行 `xattr -cr /Applications/YX.app` 再打开
 - 在线更新在 ad-hoc 签名下理论可用（updater 校验的是更新包自己的 ed25519 签名，不校验 Apple 代码签名），但「替换 → 重启 → 新包可启动」全链路仍需真实设备验证；首次发版前需先把 `TAURI_SIGNING_PRIVATE_KEY` 配成 GitHub Secret
 - 网盘旧的 `/openapi/file/*` 写接口已被服务端以 `app.ex.666` 退役，目录与写操作统一走 `panServerUri /pan/v1`
-- 上传走对象存储 `store/putFile` + `v2/{id}/share/document`（与聊天附件保存到云盘一致），写入文档服务；盘根会合并 `/openapi/file/list` 展示历史文件
-- 回收站、文件属性/标签等入口尚未实现；历史版本只做了查看/下载/还原（删除单个版本、版本备注、保留版本数设置未接）
+- 上传走对象存储 `store/putFile` + `v2/{id}/share/document`（与聊天附件保存到云盘一致），写入文档服务；云盘列表以 pan `/v1/directories/{dirId}/items` 为准，不再合并旧 `/openapi/file/list`
+- 回收站、重命名/移动/复制、预览入口、历史版本增强、上传取消/重试与「同步到本地（单向下行 MVP）」已实现（见「云盘」章节）；仍缺：转存目标选择/部分转存、多选批量/排序切换/分页加载、高级搜索筛选、配额/最近使用/收藏、新建空白协作文档、授权管理、文件属性/标签/关注、旧 `/openapi` 写接口类（666）、知识化/隔离区等
+- 新增 pan 接口（回收站 v2、复制进度/取消、历史版本扩展）与同步下载链路（openapi stream + pan sign 回退）尚未用真实生产账号联调；同步到本地不做双向同步/FUSE/应用退出后后台同步，增量未做 sha256
 - 群管理已实现（见上文「核心能力」）；已知边界：审批入群无 REST 列表接口（官方经 IM 系统消息卡片审批），群机器人的机器人/模板/工作区归档能力未做，公告附件（resources）未做
 - 团队任务/文档依赖配置中心下发对应地址；部分账号可能没有权限
 - 零信任需要本机已安装官方客户端（`/Applications/TrustAgentLauncher.app`），不需要它常驻；未登录时 SDK 报 `offline`
