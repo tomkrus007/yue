@@ -6,11 +6,15 @@ import { authService } from '../services/auth'
 import { getServerPaths } from '../services/config'
 import { downloadDiskTree } from '../services/disk-download'
 import {
+  cancelCopy as cancelCopyTask,
   clearInvalidShares,
+  copyProgress as fetchCopyProgress,
+  copyResources,
   createFolder,
   createShare,
   deleteItem,
   deleteShare,
+  listChildDirs,
   listDepartmentSpaces,
   listDir,
   listMyShares,
@@ -18,13 +22,18 @@ import {
   listSharedDir,
   listTeamSpaces,
   modifyShare,
+  moveItem,
+  normalizeDiskName,
   panItemToDiskFile,
   previewUrl,
+  renameItem,
   resourceChain,
   searchDiskIndex,
   sharedDownloadUrl,
   sharedPreviewUrl,
   transferShare,
+  type PanCopyProgress,
+  type PanCopyResult,
   type PanResourceChain,
   type PanShareInput,
   type PanShareItem,
@@ -35,6 +44,9 @@ import {
   type DiskFile,
 } from '../services/disk-client'
 import { editUrl } from '../services/pan-client'
+
+/** 重命名/移动/复制只需要条目的基础字段，兼容 DiskFile 与搜索/共享等精简条目 */
+export type DiskFileRef = Pick<DiskFile, 'id' | 'name' | 'type'>
 
 export interface DiskDrive {
   /** 盘标识：/Private /Team /Org /Public/<classId> /Shared */
@@ -358,6 +370,98 @@ export const useDiskStore = defineStore('disk', () => {
     if (!currentDirId.value) throw new Error('请先进入一个目录')
     await createFolder(currentDirId.value, name)
     await refresh()
+  }
+
+  /** 重命名文件/目录；成功后刷新当前目录，失败时保留可读错误并抛出给弹窗 */
+  async function rename(file: DiskFileRef, name: string) {
+    error.value = ''
+    const nextName = normalizeDiskName(name)
+    try {
+      await renameItem(
+        { id: file.id, name: file.name, type: file.type },
+        nextName,
+      )
+    } catch (e: any) {
+      error.value = '重命名失败：' + (e?.message || String(e))
+      throw e
+    }
+    await refresh()
+  }
+
+  /** 移动一批文件/目录到目标目录；目录逐个调用目录移动接口，文件逐个调用文件移动接口 */
+  async function move(files: DiskFileRef[], targetDirId: string) {
+    error.value = ''
+    if (!files.length) throw new Error('请选择要移动的文件或目录')
+    if (!targetDirId) throw new Error('请选择目标目录')
+    if (files.some((f) => f.type === 'D' && f.id === targetDirId)) {
+      throw new Error('不能移动到自身目录')
+    }
+    const dirs = files.filter((f) => f.type === 'D')
+    const plainFiles = files.filter((f) => f.type !== 'D')
+    try {
+      for (const dir of dirs) {
+        await moveItem({ id: dir.id, name: dir.name, type: 'D' }, targetDirId)
+      }
+      for (const file of plainFiles) {
+        await moveItem({ id: file.id, name: file.name, type: 'F' }, targetDirId)
+      }
+    } catch (e: any) {
+      error.value = '移动失败：' + (e?.message || String(e))
+      throw e
+    }
+    await refresh()
+  }
+
+  /**
+   * 复制一批文件/目录到目标目录。
+   * 按类型分组一次提交；status===9 为立即完成并刷新，异步任务由调用方轮询进度。
+   */
+  async function copy(
+    files: DiskFileRef[],
+    targetDirId: string,
+  ): Promise<PanCopyResult> {
+    error.value = ''
+    if (!files.length) throw new Error('请选择要复制的文件或目录')
+    if (!targetDirId) throw new Error('请选择目标目录')
+    if (files.some((f) => f.type === 'D' && f.id === targetDirId)) {
+      throw new Error('不能复制到自身目录')
+    }
+    const fileIds = files
+      .filter((f) => f.type !== 'D')
+      .map((f) => f.id)
+      .filter(Boolean)
+    const dirIds = files
+      .filter((f) => f.type === 'D')
+      .map((f) => f.id)
+      .filter(Boolean)
+    let result: PanCopyResult
+    try {
+      result = await copyResources({
+        fileIds,
+        dirIds,
+        targetParentId: targetDirId,
+      })
+    } catch (e: any) {
+      error.value = '复制失败：' + (e?.message || String(e))
+      throw e
+    }
+    if (result.done) await refresh()
+    return result
+  }
+
+  /** 查询异步复制任务进度 */
+  function copyProgress(taskId: string): Promise<PanCopyProgress> {
+    return fetchCopyProgress(taskId)
+  }
+
+  /** 取消异步复制任务 */
+  function cancelCopy(taskId: string): Promise<unknown> {
+    return cancelCopyTask(taskId)
+  }
+
+  /** 懒加载某目录下的子目录（移动/复制目标树） */
+  function listDirs(dirId: string): Promise<DiskFile[]> {
+    return listChildDirs(dirId)
   }
 
   async function remove(file: DiskFile) {
@@ -855,6 +959,12 @@ export const useDiskStore = defineStore('disk', () => {
     jumpTo,
     refresh,
     mkdir,
+    rename,
+    move,
+    copy,
+    copyProgress,
+    cancelCopy,
+    listDirs,
     remove,
     search,
     loadMoreSearch,
