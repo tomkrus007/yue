@@ -81,6 +81,8 @@ export interface DiskSyncProgress {
   backups: number
   /** 冲突策略 skip：按策略跳过，本地文件保留 */
   skipped: number
+  /** 按忽略规则/大小上限过滤跳过的文件数 */
+  filtered: number
   /** 路径安全/类型冲突导致受阻，未产生动作 */
   blocked: number
   /** 远端与本地一致、无需下载的文件数 */
@@ -94,6 +96,10 @@ export interface ConfirmCreateOptions {
   /** 本地父目录；默认由 Rust 取 `{下载目录}/同步盘`（传 null） */
   baseDir?: string | null
   conflictPolicy?: 'backup_and_overwrite' | 'skip'
+  /** 忽略规则（分号/逗号分隔）；省略时使用 Rust 默认规则 */
+  ignorePatterns?: string
+  /** 跳过超过该大小的文件（MB）；null/0 表示不限 */
+  maxFileSizeMb?: number | null
 }
 
 export const DISK_SYNC_DEFAULT_INTERVAL_MIN = 15
@@ -217,6 +223,7 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
       conflicts: 0,
       backups: 0,
       skipped: 0,
+      filtered: 0,
       blocked: 0,
       unchanged: 0,
       summary: '',
@@ -336,6 +343,7 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
       conflicts: 0,
       backups: 0,
       skipped: 0,
+      filtered: 0,
       blocked: 0,
       unchanged: 0,
       summary: '',
@@ -400,11 +408,15 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
       progress.backups = backups
       progress.skipped = skipped
       progress.blocked = blocked
+      progress.filtered = plan.filteredCount ?? plan.filtered?.length ?? 0
       progress.unchanged = plan.unchangedCount ?? 0
       const summaryParts: string[] = []
       if (backups > 0) summaryParts.push(`${backups} 项本地修改按「备份后覆盖」处理`)
       if (skipped > 0) summaryParts.push(`${skipped} 项本地修改按「跳过」处理`)
       if (blocked > 0) summaryParts.push(`${blocked} 项路径冲突未同步`)
+      if (progress.filtered > 0) {
+        summaryParts.push(`${progress.filtered} 项按忽略规则/大小上限跳过`)
+      }
       if (!summaryParts.length && downloads.length === 0 && structural.length === 0 && progress.unchanged > 0) {
         summaryParts.push(`已是最新（${progress.unchanged} 项未变化）`)
       }
@@ -751,6 +763,56 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
     }
   }
 
+  async function updateTaskSettings(
+    taskId: string,
+    patch: { ignorePatterns?: string; maxFileSizeMb?: number | null },
+  ): Promise<boolean> {
+    const task = tasks.value.find((item) => item.id === taskId)
+    const accountId = activeAccountId()
+    if (!task || !accountId) return false
+    const epoch = sessionEpoch
+    const payload: {
+      ignorePatterns?: string
+      maxFileSizeMb?: number | null
+    } = {}
+    if (patch.ignorePatterns !== undefined) {
+      payload.ignorePatterns = patch.ignorePatterns.trim()
+    }
+    if (patch.maxFileSizeMb !== undefined) {
+      const value = patch.maxFileSizeMb
+      payload.maxFileSizeMb =
+        value === null || !Number.isFinite(value) || value <= 0 ? null : value
+    }
+    try {
+      const updated = await updateSyncTask(taskId, accountId, payload)
+      if (!isSessionCurrent(epoch, accountId)) return false
+      if (updated && updated.id) {
+        upsertTask(updated)
+      } else {
+        tasks.value = tasks.value.map((item) =>
+          item.id === taskId
+            ? {
+                ...item,
+                ...(payload.ignorePatterns !== undefined
+                  ? { ignorePatterns: payload.ignorePatterns }
+                  : {}),
+                ...(payload.maxFileSizeMb !== undefined
+                  ? { maxFileSizeMb: payload.maxFileSizeMb }
+                  : {}),
+              }
+            : item,
+        )
+      }
+      error.value = ''
+      return true
+    } catch (e) {
+      if (isSessionCurrent(epoch, accountId)) {
+        error.value = '保存过滤设置失败：' + sanitizeSyncError(e, '请稍后重试')
+      }
+      return false
+    }
+  }
+
   async function openFolder(taskId: string): Promise<void> {
     const accountId = activeAccountId()
     if (!accountId) return
@@ -813,6 +875,8 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
         dirName: target.name,
         serverLabel: target.serverLabel,
         baseDir: options.baseDir?.trim() || null,
+        ignorePatterns: options.ignorePatterns,
+        maxFileSizeMb: options.maxFileSizeMb ?? null,
       })
       if (!isSessionCurrent(epoch, accountId)) return null
       if (!task || !task.id) throw new Error('同步服务未返回任务信息')
@@ -970,6 +1034,7 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
     pauseTask,
     resumeTask,
     removeTask,
+    updateTaskSettings,
     openFolder,
     beginCreate,
     cancelCreate,

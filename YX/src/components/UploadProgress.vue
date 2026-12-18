@@ -18,10 +18,11 @@
       </div>
 
       <template v-else>
-        <ul class="task-list">
+        <ul v-if="uploads.tasks.length" class="task-list">
           <li v-for="task in uploads.tasks" :key="task.id" class="task">
             <div class="task-line">
               <span class="task-name" :title="task.name">{{ task.name }}</span>
+              <!-- 重名冲突：服务端覆盖/跳过策略尚未联调，当前保留同名提示并按默认上传流程处理，不做假选项。 -->
               <span
                 v-if="duplicateName(task)"
                 class="dup-tag"
@@ -36,6 +37,7 @@
                   done: task.status === 'done',
                   err: task.status === 'error',
                   cancelled: task.status === 'cancelled',
+                  paused: task.status === 'paused',
                 }"
                 :style="{
                   width:
@@ -52,18 +54,97 @@
                 <span v-if="progressText(task)" class="task-size">{{ progressText(task) }}</span>
               </span>
               <span class="task-actions">
-                <button v-if="isActive(task)" class="task-btn" @click="uploads.cancel(task.id)">取消</button>
-                <template v-if="task.status === 'error' || task.status === 'cancelled'">
+                <template v-if="task.status === 'queued'">
+                  <button class="task-btn" @click="uploads.pause(task.id)">暂停</button>
+                  <button class="task-btn" @click="uploads.cancel(task.id)">取消</button>
+                </template>
+                <template v-else-if="task.status === 'uploading'">
+                  <button
+                    class="task-btn"
+                    :disabled="!canPauseTask(task)"
+                    :title="canPauseTask(task) ? '暂停上传' : pauseDisabledHint(task)"
+                    @click="uploads.pause(task.id)"
+                  >暂停</button>
+                  <button class="task-btn" @click="uploads.cancel(task.id)">取消</button>
+                </template>
+                <template v-else-if="task.status === 'saving'">
+                  <button
+                    class="task-btn"
+                    disabled
+                    title="正在保存到云盘，暂不可暂停"
+                  >暂停</button>
+                  <button class="task-btn" @click="uploads.cancel(task.id)">取消</button>
+                </template>
+                <template v-else-if="task.status === 'paused'">
+                  <button class="task-btn primary" @click="uploads.resume(task.id)">继续</button>
+                  <button class="task-btn" @click="uploads.cancel(task.id)">取消</button>
+                </template>
+                <template v-else-if="task.status === 'error' || task.status === 'cancelled'">
                   <button class="task-btn primary" @click="uploads.retry(task.id)">重试</button>
                   <button class="task-btn" @click="uploads.remove(task.id)">移除</button>
                 </template>
                 <button v-if="task.status === 'done'" class="task-btn" @click="uploads.remove(task.id)">移除</button>
               </span>
             </div>
+            <p
+              v-if="task.localFile && (task.status === 'uploading' || task.status === 'saving')"
+              class="task-note"
+            >
+              本地路径直传暂不支持暂停，可取消后重新上传
+            </p>
             <p v-if="task.status === 'error'" class="task-error" :title="task.error">{{ task.error }}</p>
           </li>
         </ul>
+        <div v-else-if="visibleHistory.length" class="empty-tasks">本次会话没有上传任务</div>
+
+        <div v-if="visibleHistory.length" class="history-block">
+          <div class="history-head">
+            <span>历史记录（{{ visibleHistory.length }}）</span>
+            <button class="mini-text" @click="uploads.clearHistory()">清除历史</button>
+          </div>
+          <ul class="history-list">
+            <li v-for="record in visibleHistory" :key="record.id" class="history-item">
+              <div class="task-line">
+                <span class="task-name" :title="record.name">{{ record.name }}</span>
+                <span class="task-state" :class="record.status">{{ historyStateText(record) }}</span>
+              </div>
+              <div class="task-sub">
+                <span class="task-meta">
+                  <span class="task-dir" :title="record.dirLabel">{{ record.dirLabel || '云盘' }}</span>
+                  <span class="task-size">{{ fmtSize(record.size) }}</span>
+                  <span class="task-size">{{ fmtTime(record.finishedAt) }}</span>
+                </span>
+                <span class="task-actions">
+                  <template v-if="record.status !== 'done'">
+                    <button
+                      v-if="record.source === 'local' && record.localPath"
+                      class="task-btn primary"
+                      @click="uploads.reuploadFromHistory(record.id)"
+                    >重试</button>
+                    <span
+                      v-else-if="record.source === 'file'"
+                      class="history-hint"
+                      title="浏览器文件句柄已失效，需重新选择文件上传"
+                    >需重新选择文件</span>
+                  </template>
+                  <button class="task-btn" @click="uploads.dismissHistory(record.id)">移除</button>
+                </span>
+              </div>
+              <p v-if="record.error" class="task-error" :title="record.error">{{ record.error }}</p>
+            </li>
+          </ul>
+        </div>
+
         <footer class="panel-foot">
+          <label class="concurrency">
+            <span>并发</span>
+            <select :value="uploads.concurrency" @change="onConcurrencyChange">
+              <option v-for="n in concurrencyOptions" :key="n" :value="n">{{ n }}</option>
+            </select>
+          </label>
+          <span class="foot-spacer"></span>
+          <button v-if="uploads.queuePaused || hasPaused" class="mini-text" @click="uploads.resumeAll()">全部继续</button>
+          <button v-else-if="hasRunningOrQueued" class="mini-text" @click="uploads.pauseAll()">全部暂停</button>
           <button v-if="activeCount" class="mini-text" @click="uploads.cancelAll()">全部取消</button>
           <button v-if="hasError" class="mini-text" @click="uploads.retryAll()">重试全部失败</button>
           <button v-if="hasCancelled" class="mini-text" @click="uploads.clearCancelled()">清除已取消</button>
@@ -76,18 +157,44 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
-import { useUploadStore, type UploadTask } from '../stores/uploads'
+import { useUploadStore, type UploadHistoryRecord, type UploadTask } from '../stores/uploads'
 
 const uploads = useUploadStore()
+const concurrencyOptions = [1, 2, 3, 4]
 
 function isActive(task: UploadTask): boolean {
-  return task.status === 'queued' || task.status === 'uploading' || task.status === 'saving'
+  return (
+    task.status === 'queued' ||
+    task.status === 'uploading' ||
+    task.status === 'saving' ||
+    task.status === 'paused'
+  )
+}
+
+function canPauseTask(task: UploadTask): boolean {
+  return task.status === 'uploading' && !!task.file && !task.localFile
+}
+
+function pauseDisabledHint(task: UploadTask): string {
+  if (task.localFile) {
+    return '本地路径直传由 Rust 流式读取，暂不支持暂停；可取消后重新上传'
+  }
+  if (task.status === 'saving') return '正在保存到云盘，暂不可暂停'
+  return '当前状态暂不可暂停'
 }
 
 const activeCount = computed(() => uploads.tasks.filter(isActive).length)
+const hasRunningOrQueued = computed(() =>
+  uploads.tasks.some(
+    (t) => t.status === 'queued' || t.status === 'uploading' || t.status === 'saving',
+  ),
+)
+const hasPaused = computed(() => uploads.tasks.some((t) => t.status === 'paused'))
 const hasError = computed(() => uploads.tasks.some((t) => t.status === 'error'))
 const hasDone = computed(() => uploads.tasks.some((t) => t.status === 'done'))
 const hasCancelled = computed(() => uploads.tasks.some((t) => t.status === 'cancelled'))
+const visibleHistory = computed(() => uploads.visibleHistory())
+
 const overall = computed(() => {
   const items = uploads.tasks.filter((t) => t.status !== 'cancelled')
   if (!items.length) return 0
@@ -107,9 +214,14 @@ const overall = computed(() => {
   )
   return Math.round(sum / items.length)
 })
+
 const summary = computed(() => {
+  if (uploads.queuePaused) {
+    return activeCount.value ? `队列已暂停 · ${activeCount.value} 项待处理` : '队列已暂停'
+  }
   if (hasError.value && activeCount.value) return `${activeCount.value} 个进行中 · 有失败`
   if (hasError.value) return '有失败任务'
+  if (hasPaused.value) return '已暂停'
   if (activeCount.value) return `${activeCount.value} 个进行中`
   if (hasCancelled.value) return '已取消'
   return '已完成'
@@ -118,11 +230,26 @@ const summary = computed(() => {
 function stateText(task: UploadTask): string {
   switch (task.status) {
     case 'queued':
-      return '等待'
+      return uploads.queuePaused ? '等待（队列暂停）' : '等待'
     case 'uploading':
       return `${task.progress}%`
     case 'saving':
       return '保存中…'
+    case 'paused':
+      return '已暂停'
+    case 'done':
+      return '已完成'
+    case 'error':
+      return '失败'
+    case 'cancelled':
+      return '已取消'
+    default:
+      return ''
+  }
+}
+
+function historyStateText(record: UploadHistoryRecord): string {
+  switch (record.status) {
     case 'done':
       return '已完成'
     case 'error':
@@ -142,9 +269,14 @@ function fmtSize(n: number): string {
   return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`
 }
 
+function fmtTime(ts: number): string {
+  if (!ts) return ''
+  return new Date(ts).toLocaleString('zh-CN', { hour12: false })
+}
+
 function progressText(task: UploadTask): string {
   if (!task.size) return ''
-  if (task.status === 'uploading' || task.status === 'saving') {
+  if (task.status === 'uploading' || task.status === 'saving' || task.status === 'paused') {
     const sent = Math.round((task.size * Math.max(0, Math.min(100, task.progress))) / 100)
     return `${fmtSize(sent)} / ${fmtSize(task.size)}`
   }
@@ -161,6 +293,10 @@ function duplicateName(task: UploadTask): boolean {
       other.status !== 'cancelled',
   )
 }
+
+function onConcurrencyChange(event: Event): void {
+  uploads.setConcurrency(Number((event.target as HTMLSelectElement).value))
+}
 </script>
 
 <style scoped>
@@ -169,7 +305,7 @@ function duplicateName(task: UploadTask): boolean {
   right: 18px;
   bottom: 18px;
   z-index: 60;
-  width: 340px;
+  width: 380px;
   max-width: calc(100vw - 36px);
   background: var(--surface);
   border: 1px solid var(--border);
@@ -210,6 +346,7 @@ function duplicateName(task: UploadTask): boolean {
   max-height: 280px;
   overflow-y: auto;
 }
+.empty-tasks { padding: 10px; color: var(--text-muted); text-align: center; }
 .task { padding: 7px 0; border-bottom: 1px dashed var(--divider); }
 .task:last-child { border-bottom: none; }
 .task-line { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
@@ -235,6 +372,7 @@ function duplicateName(task: UploadTask): boolean {
 .task-state.done { color: var(--success); }
 .task-state.error { color: var(--danger); }
 .task-state.cancelled { color: var(--text-muted); }
+.task-state.paused { color: var(--warning, var(--primary)); }
 .bar {
   height: 4px;
   margin-top: 5px;
@@ -250,6 +388,7 @@ function duplicateName(task: UploadTask): boolean {
 .bar-fill.done { background: var(--success); }
 .bar-fill.err { background: var(--danger); }
 .bar-fill.cancelled { background: var(--text-muted); }
+.bar-fill.paused { background: var(--warning, var(--primary)); }
 .task-sub {
   display: flex;
   align-items: center;
@@ -276,8 +415,15 @@ function duplicateName(task: UploadTask): boolean {
   cursor: pointer;
   font-size: 11px;
 }
-.task-btn:hover { background: var(--hover); color: var(--text); }
+.task-btn:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.task-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .task-btn.primary { color: var(--primary); }
+.task-note {
+  margin-top: 4px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
 .task-error {
   margin-top: 4px;
   color: var(--danger);
@@ -288,14 +434,56 @@ function duplicateName(task: UploadTask): boolean {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
+.history-block {
+  border-top: 1px solid var(--border);
+  padding: 6px 10px 2px;
+}
+.history-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--text-muted);
+  font-size: 11px;
+  padding: 2px 0 4px;
+}
+.history-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.history-item { padding: 6px 0; border-bottom: 1px dashed var(--divider); }
+.history-item:last-child { border-bottom: none; }
+.history-hint { color: var(--text-muted); font-size: 10px; white-space: nowrap; }
 .panel-foot {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
+  align-items: center;
+  gap: 8px;
   justify-content: flex-end;
   padding: 6px 10px 8px;
   border-top: 1px solid var(--border);
 }
+.foot-spacer { flex: 1; }
+.concurrency {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+.concurrency select {
+  padding: 1px 4px;
+  font-family: inherit;
+  font-size: 11px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  outline: none;
+}
+.concurrency select:focus { border-color: var(--primary); }
 .mini-text {
   border: none;
   background: transparent;

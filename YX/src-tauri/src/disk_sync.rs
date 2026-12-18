@@ -30,6 +30,8 @@ const CONFLICT_DIR: &str = ".yx-conflict";
 const PART_SUFFIX: &str = ".yx-sync-part";
 const VALID_STATUSES: [&str; 5] = ["idle", "syncing", "paused", "error", "abandoned"];
 const VALID_POLICIES: [&str; 2] = ["backup_and_overwrite", "skip"];
+/// 默认忽略规则：分号/逗号分隔的后缀、`~$` 前缀或通配符（`*`/`?`）。
+const DEFAULT_IGNORE_PATTERNS: &str = ".DS_Store;.saving;.partial;.download;.tmp;~$";
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -71,6 +73,8 @@ pub struct SyncTask {
     pub local_path: String,
     pub mode: String,
     pub conflict_policy: String,
+    pub ignore_patterns: String,
+    pub max_file_size_mb: Option<f64>,
     pub status: String,
     pub last_sync_at: Option<i64>,
     pub last_error: Option<String>,
@@ -96,6 +100,17 @@ pub struct SyncEntry {
     pub updated_at: i64,
 }
 
+fn deserialize_nullable_f64<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<f64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // 字段存在时：JSON null -> Some(None)（清空上限），数字 -> Some(Some(v))；
+    // 字段缺失由 `#[serde(default)]` 给出 None（保持原值）。
+    Option::<f64>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncTaskPatch {
@@ -105,6 +120,10 @@ pub struct SyncTaskPatch {
     pub conflict_policy: Option<String>,
     #[serde(default)]
     pub local_name: Option<String>,
+    #[serde(default)]
+    pub ignore_patterns: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_nullable_f64")]
+    pub max_file_size_mb: Option<Option<f64>>,
 }
 
 /// 前端从云盘递归拉取后传入的远端条目（字段对齐 `PanDiskItem`）。
@@ -184,12 +203,22 @@ pub struct SyncConflict {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SyncFilteredItem {
+    pub remote_id: String,
+    pub rel_path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SyncPlan {
     pub task_id: String,
     pub actions: Vec<SyncAction>,
     pub conflicts: Vec<SyncConflict>,
     pub download_count: usize,
     pub unchanged_count: usize,
+    pub filtered_count: usize,
+    pub filtered: Vec<SyncFilteredItem>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -289,7 +318,7 @@ impl DiskSyncDb {
         let mut stmt = conn
             .prepare(
                 "SELECT id, account_id, drive_kind, dir_id, dir_name, server_label, local_path,
-                        mode, conflict_policy, status, last_sync_at, last_error, created_at
+                        mode, conflict_policy, ignore_patterns, max_file_size_mb, status, last_sync_at, last_error, created_at
                    FROM sync_tasks WHERE account_id = ?1 ORDER BY created_at, id",
             )
             .map_err(|_| "读取同步任务失败")?;
@@ -305,7 +334,7 @@ impl DiskSyncDb {
         let mut stmt = conn
             .prepare(
                 "SELECT id, account_id, drive_kind, dir_id, dir_name, server_label, local_path,
-                        mode, conflict_policy, status, last_sync_at, last_error, created_at
+                        mode, conflict_policy, ignore_patterns, max_file_size_mb, status, last_sync_at, last_error, created_at
                    FROM sync_tasks ORDER BY created_at, id",
             )
             .map_err(|_| "读取同步任务失败")?;
@@ -320,7 +349,7 @@ impl DiskSyncDb {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT id, account_id, drive_kind, dir_id, dir_name, server_label, local_path,
-                    mode, conflict_policy, status, last_sync_at, last_error, created_at
+                    mode, conflict_policy, ignore_patterns, max_file_size_mb, status, last_sync_at, last_error, created_at
                FROM sync_tasks WHERE id = ?1 AND account_id = ?2",
             params![task_id, account_id],
             row_to_task,
@@ -334,7 +363,7 @@ impl DiskSyncDb {
         let conn = self.lock()?;
         conn.query_row(
             "SELECT id, account_id, drive_kind, dir_id, dir_name, server_label, local_path,
-                    mode, conflict_policy, status, last_sync_at, last_error, created_at
+                    mode, conflict_policy, ignore_patterns, max_file_size_mb, status, last_sync_at, last_error, created_at
                FROM sync_tasks WHERE account_id = ?1 AND dir_id = ?2",
             params![account_id, dir_id],
             row_to_task,
@@ -348,8 +377,9 @@ impl DiskSyncDb {
         conn.execute(
             "INSERT INTO sync_tasks
                (id, account_id, drive_kind, dir_id, dir_name, server_label, local_path,
-                mode, conflict_policy, status, last_sync_at, last_error, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                mode, conflict_policy, ignore_patterns, max_file_size_mb, status,
+                last_sync_at, last_error, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 task.id,
                 task.account_id,
@@ -360,6 +390,8 @@ impl DiskSyncDb {
                 task.local_path,
                 task.mode,
                 task.conflict_policy,
+                task.ignore_patterns,
+                task.max_file_size_mb,
                 task.status,
                 task.last_sync_at,
                 task.last_error,
@@ -383,13 +415,23 @@ impl DiskSyncDb {
         status: &str,
         conflict_policy: &str,
         local_path: &str,
+        ignore_patterns: &str,
+        max_file_size_mb: Option<f64>,
     ) -> Result<(), String> {
         let conn = self.lock()?;
         conn.execute(
             "UPDATE sync_tasks
-                SET status = ?2, conflict_policy = ?3, local_path = ?4
+                SET status = ?2, conflict_policy = ?3, local_path = ?4,
+                    ignore_patterns = ?5, max_file_size_mb = ?6
               WHERE id = ?1",
-            params![task_id, status, conflict_policy, local_path],
+            params![
+                task_id,
+                status,
+                conflict_policy,
+                local_path,
+                ignore_patterns,
+                max_file_size_mb
+            ],
         )
         .map(|_| ())
         .map_err(|e| format!("更新同步任务失败：{e}"))
@@ -663,10 +705,12 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncTask> {
         local_path: row.get(6)?,
         mode: row.get(7)?,
         conflict_policy: row.get(8)?,
-        status: row.get(9)?,
-        last_sync_at: row.get(10)?,
-        last_error: row.get(11)?,
-        created_at: row.get(12)?,
+        ignore_patterns: row.get(9)?,
+        max_file_size_mb: row.get(10)?,
+        status: row.get(11)?,
+        last_sync_at: row.get(12)?,
+        last_error: row.get(13)?,
+        created_at: row.get(14)?,
     })
 }
 
@@ -696,6 +740,27 @@ fn db_entry_error(error: rusqlite::Error, context: &str) -> String {
     } else {
         format!("{context}：{text}")
     }
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("读取同步库结构失败：{e}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|e| format!("读取同步库结构失败：{e}"))?;
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| format!("读取同步库结构失败：{e}"))?
+    {
+        let name: String = row
+            .get(1)
+            .map_err(|e| format!("读取同步库结构失败：{e}"))?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// 迁移只增不改：新表/新列一律追加新版本号。
@@ -757,6 +822,34 @@ fn migrate(conn: &Connection) -> Result<(), String> {
              COMMIT;",
         )
         .map_err(|e| format!("初始化同步库失败：{e}"))?;
+    }
+    // v2：同步任务增加忽略规则与文件大小上限。已发布版本只增不改，
+    // 用 PRAGMA table_info 自愈「版本号已前进但列缺失」的库，旧任务保留并按默认规则补齐。
+    let current: i64 = conn
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .map_err(|e| format!("读取同步库版本失败：{e}"))?;
+    let has_ignore = table_has_column(conn, "sync_tasks", "ignore_patterns")?;
+    let has_max_size = table_has_column(conn, "sync_tasks", "max_file_size_mb")?;
+    if !has_ignore {
+        let default_patterns = DEFAULT_IGNORE_PATTERNS.replace('\'', "''");
+        conn.execute(
+            &format!(
+                "ALTER TABLE sync_tasks ADD COLUMN ignore_patterns TEXT NOT NULL DEFAULT '{default_patterns}'"
+            ),
+            [],
+        )
+        .map_err(|e| format!("升级同步库失败（ignore_patterns）：{e}"))?;
+    }
+    if !has_max_size {
+        conn.execute(
+            "ALTER TABLE sync_tasks ADD COLUMN max_file_size_mb REAL",
+            [],
+        )
+        .map_err(|e| format!("升级同步库失败（max_file_size_mb）：{e}"))?;
+    }
+    if current < 2 {
+        conn.pragma_update(None, "user_version", 2)
+            .map_err(|e| format!("更新同步库版本失败：{e}"))?;
     }
     Ok(())
 }
@@ -1171,6 +1264,30 @@ fn move_path(from: &Path, to: &Path) -> Result<(), String> {
 // 同步任务命令
 // ---------------------------------------------------------------------------
 
+fn normalize_ignore_patterns(raw: Option<String>) -> Result<String, String> {
+    match raw {
+        None => Ok(DEFAULT_IGNORE_PATTERNS.to_string()),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.chars().count() > 4000 {
+                return Err("忽略规则过长（最多 4000 个字符）".into());
+            }
+            Ok(trimmed.to_string())
+        }
+    }
+}
+
+fn normalize_max_file_size_mb(value: Option<f64>) -> Result<Option<f64>, String> {
+    match value {
+        None => Ok(None),
+        Some(value) if !value.is_finite() || value < 0.0 => {
+            Err("跳过文件大小上限无效（必须为不小于 0 的数字）".into())
+        }
+        Some(value) if value == 0.0 => Ok(None),
+        Some(value) => Ok(Some(value)),
+    }
+}
+
 fn create_task_core(
     db: &DiskSyncDb,
     account_id: &str,
@@ -1179,6 +1296,31 @@ fn create_task_core(
     dir_name: &str,
     server_label: &str,
     base_dir: &Path,
+) -> Result<SyncTask, String> {
+    create_task_core_with_options(
+        db,
+        account_id,
+        drive_kind,
+        dir_id,
+        dir_name,
+        server_label,
+        base_dir,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_task_core_with_options(
+    db: &DiskSyncDb,
+    account_id: &str,
+    drive_kind: &str,
+    dir_id: &str,
+    dir_name: &str,
+    server_label: &str,
+    base_dir: &Path,
+    ignore_patterns: Option<String>,
+    max_file_size_mb: Option<f64>,
 ) -> Result<SyncTask, String> {
     let account_id = account_id.trim();
     if account_id.is_empty() {
@@ -1232,6 +1374,8 @@ fn create_task_core(
         return Err("本地同步目录无效".into());
     }
     cleanup_stale_dir(&local_path);
+    let ignore_patterns = normalize_ignore_patterns(ignore_patterns)?;
+    let max_file_size_mb = normalize_max_file_size_mb(max_file_size_mb)?;
     let task = SyncTask {
         id: gen_id("ds"),
         account_id: account_id.to_string(),
@@ -1242,6 +1386,8 @@ fn create_task_core(
         local_path: local_path.to_string_lossy().into_owned(),
         mode: "download_only".into(),
         conflict_policy: "backup_and_overwrite".into(),
+        ignore_patterns,
+        max_file_size_mb,
         status: "idle".into(),
         last_sync_at: None,
         last_error: None,
@@ -1274,6 +1420,8 @@ pub fn disk_sync_add_task(
     dir_name: String,
     server_label: String,
     base_dir: Option<String>,
+    ignore_patterns: Option<String>,
+    max_file_size_mb: Option<f64>,
 ) -> Result<SyncTask, String> {
     let base = match base_dir
         .as_deref()
@@ -1283,7 +1431,7 @@ pub fn disk_sync_add_task(
         Some(value) => PathBuf::from(value),
         None => crate::store_download::download_dir(&app, config.inner()),
     };
-    create_task_core(
+    create_task_core_with_options(
         db.inner(),
         &account_id,
         &drive_kind,
@@ -1291,6 +1439,8 @@ pub fn disk_sync_add_task(
         &dir_name,
         &server_label,
         &base,
+        ignore_patterns,
+        max_file_size_mb,
     )
 }
 
@@ -1317,6 +1467,14 @@ fn update_task_core(
             return Err("冲突策略无效".into());
         }
         policy = value.to_string();
+    }
+    let mut ignore_patterns = task.ignore_patterns.clone();
+    if let Some(value) = patch.ignore_patterns {
+        ignore_patterns = normalize_ignore_patterns(Some(value))?;
+    }
+    let mut max_file_size_mb = task.max_file_size_mb;
+    if let Some(value) = patch.max_file_size_mb {
+        max_file_size_mb = normalize_max_file_size_mb(value)?;
     }
     let mut local_path = task.local_path.clone();
     if let Some(name_raw) = patch.local_name.as_deref() {
@@ -1370,7 +1528,14 @@ fn update_task_core(
             local_path = new_path.to_string_lossy().into_owned();
         }
     }
-    db.update_task_fields(&task.id, &status, &policy, &local_path)?;
+    db.update_task_fields(
+        &task.id,
+        &status,
+        &policy,
+        &local_path,
+        &ignore_patterns,
+        max_file_size_mb,
+    )?;
     db.get_task(&task.id, account_id)
 }
 
@@ -1524,6 +1689,7 @@ struct RemoteTree {
     skipped_ids: HashSet<String>,
     present_ids: HashSet<String>,
     skipped_dir_rels: HashSet<String>,
+    filtered: Vec<SyncFilteredItem>,
 }
 
 fn permissions_denied(item: &SyncRemoteItem) -> bool {
@@ -1538,6 +1704,79 @@ fn permissions_denied(item: &SyncRemoteItem) -> bool {
         return true;
     }
     false
+}
+
+fn parse_ignore_patterns(raw: &str) -> Vec<String> {
+    raw.split([';', ',', '；', '，', '\n', '\r'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pattern: Vec<char> = pattern.chars().collect();
+    let text: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut matched_after_star = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            star = Some(pi);
+            pi += 1;
+            matched_after_star = ti;
+        } else if let Some(star_index) = star {
+            pi = star_index + 1;
+            matched_after_star += 1;
+            ti = matched_after_star;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
+fn matched_ignore_pattern(patterns_raw: &str, file_name: &str) -> Option<String> {
+    let name = file_name.to_lowercase();
+    for pattern in parse_ignore_patterns(patterns_raw) {
+        let lower = pattern.to_lowercase();
+        let matched = if lower.contains('*') || lower.contains('?') {
+            wildcard_match(&lower, &name)
+        } else if lower.starts_with("~$") {
+            // Office 临时锁文件前缀（如 ~$合同.docx）。
+            name.starts_with(&lower)
+        } else {
+            // 扩展名/后缀匹配：.tmp、.DS_Store 等。
+            name.ends_with(&lower)
+        };
+        if matched {
+            return Some(pattern);
+        }
+    }
+    None
+}
+
+/// 返回过滤跳过原因；None 表示不跳过。
+fn filter_skip_reason(task: &SyncTask, file_name: &str, size: Option<i64>) -> Option<String> {
+    if let Some(pattern) = matched_ignore_pattern(&task.ignore_patterns, file_name) {
+        return Some(format!("匹配忽略规则：{pattern}"));
+    }
+    if let Some(limit_mb) = task.max_file_size_mb {
+        if limit_mb > 0.0 {
+            if let Some(bytes) = size {
+                if bytes >= 0 && (bytes as f64) > limit_mb * 1024.0 * 1024.0 {
+                    return Some(format!("文件大小超过上限 {limit_mb} MB"));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn build_remote_tree(task: &SyncTask, items: Vec<SyncRemoteItem>) -> Result<RemoteTree, String> {
@@ -1589,6 +1828,7 @@ fn build_remote_tree(task: &SyncTask, items: Vec<SyncRemoteItem>) -> Result<Remo
     let mut skipped_ids: HashSet<String> = HashSet::new();
     let mut present_ids: HashSet<String> = HashSet::new();
     let mut skipped_dir_rels: HashSet<String> = HashSet::new();
+    let mut filtered: Vec<SyncFilteredItem> = Vec::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
     let mut stack: Vec<(String, String, usize, bool)> = roots
         .into_iter()
@@ -1615,29 +1855,44 @@ fn build_remote_tree(task: &SyncTask, items: Vec<SyncRemoteItem>) -> Result<Remo
         };
         let skipped = parent_skipped || permissions_denied(item);
         present_ids.insert(id.clone());
+        let mut filtered_by_rule = false;
         if skipped {
             skipped_ids.insert(id.clone());
             if item.item_type == "D" {
                 skipped_dir_rels.insert(rel_path.clone());
             }
-        } else {
+        } else if item.item_type == "F" {
+            // 过滤规则/大小上限只影响文件：条目仍算 present（绝不触发远端删除），
+            // 但不产生下载/重命名动作，已有本地文件保留。
+            if let Some(reason) = filter_skip_reason(task, &item.name, item.size) {
+                filtered_by_rule = true;
+                filtered.push(SyncFilteredItem {
+                    remote_id: id.clone(),
+                    rel_path: rel_path.clone(),
+                    reason,
+                });
+            }
+        }
+        if !skipped {
             if !seen_paths.insert(rel_path.clone()) {
                 return Err(format!("远端存在同名路径：{rel_path}"));
             }
-            active.push(RemoteNode {
-                id: id.clone(),
-                parent_id: item
-                    .parent_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string),
-                item_type: item.item_type.clone(),
-                size: item.size,
-                updated_at: item.updated_at,
-                rel_path: rel_path.clone(),
-                depth,
-            });
+            if !filtered_by_rule {
+                active.push(RemoteNode {
+                    id: id.clone(),
+                    parent_id: item
+                        .parent_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string),
+                    item_type: item.item_type.clone(),
+                    size: item.size,
+                    updated_at: item.updated_at,
+                    rel_path: rel_path.clone(),
+                    depth,
+                });
+            }
         }
         if item.item_type == "D" {
             let mut kids = children.remove(&id).unwrap_or_default();
@@ -1652,11 +1907,13 @@ fn build_remote_tree(task: &SyncTask, items: Vec<SyncRemoteItem>) -> Result<Remo
     if visited.len() != by_id.len() {
         return Err("远端目录树不完整：存在无法定位的条目".into());
     }
+    filtered.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     Ok(RemoteTree {
         active,
         skipped_ids,
         present_ids,
         skipped_dir_rels,
+        filtered,
     })
 }
 
@@ -1752,6 +2009,8 @@ fn prepare_plan_core(
         .map(|entry| (entry.remote_id.clone(), entry))
         .collect();
     let tree = build_remote_tree(&task, remote_items)?;
+    let filtered = tree.filtered.clone();
+    let filtered_count = filtered.len();
     let policy = task.conflict_policy.as_str();
     let mut conflicts: Vec<SyncConflict> = Vec::new();
     let mut early: Vec<SyncAction> = Vec::new();
@@ -2017,6 +2276,8 @@ fn prepare_plan_core(
         conflicts,
         download_count,
         unchanged_count,
+        filtered_count,
+        filtered,
     })
 }
 
@@ -3074,6 +3335,8 @@ mod tests {
                 paused: None,
                 conflict_policy: Some("skip".into()),
                 local_name: None,
+                ignore_patterns: None,
+                max_file_size_mb: None,
             },
         )
         .unwrap();
@@ -3102,6 +3365,8 @@ mod tests {
                 paused: None,
                 conflict_policy: Some("backup_and_overwrite".into()),
                 local_name: None,
+                ignore_patterns: None,
+                max_file_size_mb: None,
             },
         )
         .unwrap();
@@ -3130,6 +3395,8 @@ mod tests {
                 paused: None,
                 conflict_policy: Some("skip".into()),
                 local_name: None,
+                ignore_patterns: None,
+                max_file_size_mb: None,
             },
         )
         .unwrap();
@@ -3305,6 +3572,8 @@ mod tests {
                 paused: Some(true),
                 conflict_policy: None,
                 local_name: None,
+                ignore_patterns: None,
+                max_file_size_mb: None,
             },
         )
         .unwrap();
@@ -3317,6 +3586,8 @@ mod tests {
                 paused: None,
                 conflict_policy: Some("bad".into()),
                 local_name: None,
+                ignore_patterns: None,
+                max_file_size_mb: None,
             },
         )
         .is_err());
@@ -3328,6 +3599,8 @@ mod tests {
                 paused: None,
                 conflict_policy: None,
                 local_name: Some("../escape".into()),
+                ignore_patterns: None,
+                max_file_size_mb: None,
             },
         )
         .is_err());
@@ -3339,6 +3612,8 @@ mod tests {
                 paused: Some(false),
                 conflict_policy: Some("skip".into()),
                 local_name: Some("新名字".into()),
+                ignore_patterns: None,
+                max_file_size_mb: None,
             },
         )
         .unwrap();
@@ -3461,6 +3736,8 @@ mod tests {
                 paused: None,
                 conflict_policy: None,
                 local_name: Some("改名后".into()),
+                ignore_patterns: None,
+                max_file_size_mb: None,
             },
         )
         .unwrap();
@@ -3534,13 +3811,42 @@ mod tests {
             }],
             download_count: 1,
             unchanged_count: 2,
+            filtered_count: 1,
+            filtered: vec![SyncFilteredItem {
+                remote_id: "f2".into(),
+                rel_path: "目录/big.bin".into(),
+                reason: "文件大小超过上限 100 MB".into(),
+            }],
         };
         let plan_json = serde_json::to_value(&plan).unwrap();
         assert_eq!(plan_json["taskId"], "ds-1");
         assert_eq!(plan_json["downloadCount"], 1);
         assert_eq!(plan_json["unchangedCount"], 2);
+        assert_eq!(plan_json["filteredCount"], 1);
+        assert_eq!(plan_json["filtered"][0]["remoteId"], "f2");
+        assert_eq!(plan_json["filtered"][0]["relPath"], "目录/big.bin");
         assert_eq!(plan_json["conflicts"][0]["remoteId"], "f1");
         assert_eq!(plan_json["conflicts"][0]["relPath"], "目录/a.txt");
+
+        // SyncTaskPatch：缺失字段保持原值；null 清空大小上限；数字设置上限。
+        let absent: SyncTaskPatch = serde_json::from_value(serde_json::json!({
+            "paused": true
+        }))
+        .unwrap();
+        assert!(absent.max_file_size_mb.is_none());
+        assert!(absent.ignore_patterns.is_none());
+        let clear: SyncTaskPatch = serde_json::from_value(serde_json::json!({
+            "maxFileSizeMb": null
+        }))
+        .unwrap();
+        assert_eq!(clear.max_file_size_mb, Some(None));
+        let set: SyncTaskPatch = serde_json::from_value(serde_json::json!({
+            "ignorePatterns": ".tmp;*.bak",
+            "maxFileSizeMb": 2.5
+        }))
+        .unwrap();
+        assert_eq!(set.ignore_patterns.as_deref(), Some(".tmp;*.bak"));
+        assert_eq!(set.max_file_size_mb, Some(Some(2.5)));
     }
 
     #[test]
@@ -3551,6 +3857,273 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
+    }
+
+    #[test]
+    fn migrate_v2_preserves_existing_tasks_and_adds_filter_columns() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sync_tasks (
+               id TEXT PRIMARY KEY,
+               account_id TEXT NOT NULL,
+               drive_kind TEXT NOT NULL,
+               dir_id TEXT NOT NULL,
+               dir_name TEXT NOT NULL,
+               server_label TEXT NOT NULL,
+               local_path TEXT NOT NULL,
+               mode TEXT NOT NULL DEFAULT 'download_only',
+               conflict_policy TEXT NOT NULL DEFAULT 'backup_and_overwrite',
+               status TEXT NOT NULL DEFAULT 'idle',
+               last_sync_at INTEGER,
+               last_error TEXT,
+               created_at INTEGER NOT NULL,
+               UNIQUE(account_id, dir_id)
+             );
+             CREATE TABLE sync_entries (
+               task_id TEXT NOT NULL,
+               remote_id TEXT NOT NULL,
+               parent_remote_id TEXT,
+               rel_path TEXT NOT NULL,
+               item_type TEXT NOT NULL,
+               size INTEGER,
+               remote_updated_at INTEGER,
+               synced_updated_at INTEGER,
+               local_mtime INTEGER,
+               local_size INTEGER,
+               local_hash TEXT,
+               state TEXT NOT NULL DEFAULT 'synced',
+               last_error TEXT,
+               updated_at INTEGER NOT NULL,
+               PRIMARY KEY (task_id, remote_id),
+               UNIQUE (task_id, rel_path)
+             );
+             CREATE TABLE sync_runs (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               task_id TEXT NOT NULL,
+               started_at INTEGER NOT NULL,
+               finished_at INTEGER,
+               total_files INTEGER DEFAULT 0,
+               done_files INTEGER DEFAULT 0,
+               failed_files INTEGER DEFAULT 0,
+               error TEXT
+             );
+             INSERT INTO sync_tasks
+               (id, account_id, drive_kind, dir_id, dir_name, server_label, local_path,
+                mode, conflict_policy, status, last_sync_at, last_error, created_at)
+             VALUES
+               ('old-task', 'u1', 'private', 'dir-1', '旧任务', '个人盘/旧任务',
+                '/tmp/old-task', 'download_only', 'backup_and_overwrite', 'idle', NULL, NULL, 123);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+        let (id, ignore_patterns, max_size): (String, String, Option<f64>) = conn
+            .query_row(
+                "SELECT id, ignore_patterns, max_file_size_mb FROM sync_tasks WHERE id = 'old-task'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(id, "old-task");
+        assert_eq!(ignore_patterns, DEFAULT_IGNORE_PATTERNS);
+        assert!(max_size.is_none());
+
+        // 版本号已前进但列缺失（异常中间态）也能自愈补列。
+        let conn2 = Connection::open_in_memory().unwrap();
+        conn2
+            .execute_batch(
+                "CREATE TABLE sync_tasks (
+                   id TEXT PRIMARY KEY,
+                   account_id TEXT NOT NULL,
+                   drive_kind TEXT NOT NULL,
+                   dir_id TEXT NOT NULL,
+                   dir_name TEXT NOT NULL,
+                   server_label TEXT NOT NULL,
+                   local_path TEXT NOT NULL,
+                   mode TEXT NOT NULL DEFAULT 'download_only',
+                   conflict_policy TEXT NOT NULL DEFAULT 'backup_and_overwrite',
+                   status TEXT NOT NULL DEFAULT 'idle',
+                   last_sync_at INTEGER,
+                   last_error TEXT,
+                   created_at INTEGER NOT NULL,
+                   UNIQUE(account_id, dir_id)
+                 );
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        migrate(&conn2).unwrap();
+        assert!(table_has_column(&conn2, "sync_tasks", "ignore_patterns").unwrap());
+        assert!(table_has_column(&conn2, "sync_tasks", "max_file_size_mb").unwrap());
+    }
+
+    #[test]
+    fn ignore_patterns_match_extensions_prefixes_and_wildcards() {
+        assert_eq!(DEFAULT_IGNORE_PATTERNS, ".DS_Store;.saving;.partial;.download;.tmp;~$");
+        assert_eq!(
+            matched_ignore_pattern(DEFAULT_IGNORE_PATTERNS, ".DS_Store").as_deref(),
+            Some(".DS_Store")
+        );
+        assert_eq!(
+            matched_ignore_pattern(DEFAULT_IGNORE_PATTERNS, "report.TMP").as_deref(),
+            Some(".tmp")
+        );
+        assert_eq!(
+            matched_ignore_pattern(DEFAULT_IGNORE_PATTERNS, "~$合同.docx").as_deref(),
+            Some("~$")
+        );
+        assert_eq!(
+            matched_ignore_pattern("*.bak;  ；cache/*", "old.BAK").as_deref(),
+            Some("*.bak")
+        );
+        assert!(matched_ignore_pattern("*.bak", "normal.txt").is_none());
+        assert!(matched_ignore_pattern("", "anything.tmp").is_none());
+    }
+
+    #[tokio::test]
+    async fn filters_skip_ignored_and_oversized_files_without_deleting_local() {
+        let temp = TempDir::new("filter");
+        let db = DiskSyncDb::open_memory().unwrap();
+        let transfers = SyncTransfers::default();
+        let task = create_task_core_with_options(
+            &db,
+            "u1",
+            "private",
+            "root-dir",
+            "项目",
+            "个人盘/项目",
+            temp.path(),
+            Some(".DS_Store;.tmp;~$;*.bak".into()),
+            Some(1.0),
+        )
+        .unwrap();
+        assert_eq!(task.ignore_patterns, ".DS_Store;.tmp;~$;*.bak");
+        assert_eq!(task.max_file_size_mb, Some(1.0));
+        let root = PathBuf::from(&task.local_path);
+
+        let items = vec![
+            file_item("keep", Some("root-dir"), "keep.txt", 5, 100),
+            file_item("tmp", Some("root-dir"), "temp.tmp", 5, 100),
+            file_item("big", Some("root-dir"), "big.bin", 2 * 1024 * 1024, 100),
+            file_item("lock", Some("root-dir"), "~$doc.docx", 5, 100),
+            file_item("bak", Some("root-dir"), "old.bak", 5, 100),
+        ];
+        let plan = prepare_plan_core(&db, &task.id, "u1", items.clone()).unwrap();
+        assert_eq!(plan.download_count, 1);
+        assert_eq!(plan.filtered_count, 4);
+        assert_eq!(plan.filtered.len(), 4);
+        assert!(plan
+            .filtered
+            .iter()
+            .any(|item| item.remote_id == "big" && item.reason.contains("超过上限")));
+        assert!(plan
+            .filtered
+            .iter()
+            .any(|item| item.remote_id == "tmp" && item.reason.contains(".tmp")));
+        assert_eq!(plan.actions.len(), 1, "{:?}", plan.actions);
+        assert!(matches!(
+            &plan.actions[0],
+            SyncAction::DownloadFile { remote_id, rel_path, .. }
+                if remote_id == "keep" && rel_path == "keep.txt"
+        ));
+        let errors = apply_structural_core(&db, &task.id, "u1", &plan.actions).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        download(&db, &transfers, &task, "keep", "keep.txt", b"hello", Some(100)).await;
+        assert_eq!(std::fs::read(root.join("keep.txt")).unwrap(), b"hello");
+        assert!(!root.join("temp.tmp").exists());
+        assert!(!root.join("big.bin").exists());
+
+        // 过滤条目在远端树中仍算 present：已有本地文件保留，不产生删除/下载动作。
+        std::fs::write(root.join("temp.tmp"), b"local-tmp").unwrap();
+        std::fs::write(root.join("big.bin"), b"local-big").unwrap();
+        let plan = prepare_plan_core(&db, &task.id, "u1", items.clone()).unwrap();
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert_eq!(plan.download_count, 0);
+        assert_eq!(plan.filtered_count, 4);
+        assert_eq!(std::fs::read(root.join("temp.tmp")).unwrap(), b"local-tmp");
+        assert_eq!(std::fs::read(root.join("big.bin")).unwrap(), b"local-big");
+
+        // 把已同步的 keep.txt 也过滤掉：不下载、不误删本地已有文件。
+        let updated = update_task_core(
+            &db,
+            &task.id,
+            "u1",
+            SyncTaskPatch {
+                paused: None,
+                conflict_policy: None,
+                local_name: None,
+                ignore_patterns: Some(".DS_Store;.tmp;~$;*.bak;keep.txt".into()),
+                max_file_size_mb: Some(Some(0.000001)),
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.max_file_size_mb, Some(0.000001));
+        let plan = prepare_plan_core(&db, &task.id, "u1", items).unwrap();
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert_eq!(plan.filtered_count, 5);
+        assert_eq!(std::fs::read(root.join("keep.txt")).unwrap(), b"hello");
+
+        // 配置往返：更新忽略规则/上限、0 或 null 清空上限。
+        let cleared = update_task_core(
+            &db,
+            &task.id,
+            "u1",
+            SyncTaskPatch {
+                paused: None,
+                conflict_policy: None,
+                local_name: None,
+                ignore_patterns: Some(".tmp;*.bak".into()),
+                max_file_size_mb: Some(None),
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared.ignore_patterns, ".tmp;*.bak");
+        assert!(cleared.max_file_size_mb.is_none());
+        let zero = update_task_core(
+            &db,
+            &task.id,
+            "u1",
+            SyncTaskPatch {
+                paused: None,
+                conflict_policy: None,
+                local_name: None,
+                ignore_patterns: None,
+                max_file_size_mb: Some(Some(0.0)),
+            },
+        )
+        .unwrap();
+        assert!(zero.max_file_size_mb.is_none());
+        let kept = update_task_core(
+            &db,
+            &task.id,
+            "u1",
+            SyncTaskPatch {
+                paused: None,
+                conflict_policy: None,
+                local_name: None,
+                ignore_patterns: None,
+                max_file_size_mb: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(kept.ignore_patterns, ".tmp;*.bak");
+        assert!(kept.max_file_size_mb.is_none());
+        assert!(update_task_core(
+            &db,
+            &task.id,
+            "u1",
+            SyncTaskPatch {
+                paused: None,
+                conflict_policy: None,
+                local_name: None,
+                ignore_patterns: None,
+                max_file_size_mb: Some(Some(-1.0)),
+            },
+        )
+        .is_err());
     }
 }

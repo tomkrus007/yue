@@ -387,6 +387,11 @@ pub async fn store_upload_commit(
 
 /// 目录上传直接读取用户选择的本地文件，省去“WebView 分片 → 临时文件”的往返。
 /// 与分片上传共用流式 multipart 实现，文件内容不会经过 JS/IPC。
+///
+/// 暂停说明：路径上传由 reqwest 在连接任务中直接消费流式 body，暂停读文件会让
+/// 请求体停在半途（可能触发服务端读超时/连接回收），无法在不破坏大文件流式上传
+/// 与取消语义的前提下安全暂停；前端对活动中的路径上传禁用暂停按钮并提示取消后重传，
+/// 仅 File 分片链路在写下一片与 commit 前等待恢复。
 #[tauri::command]
 pub async fn store_upload_path(
     id: Option<String>,

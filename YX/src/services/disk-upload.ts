@@ -27,11 +27,23 @@ export interface LocalUploadEntry {
   size: number
 }
 
+/** 暂停闸门：上传分片循环在写下一片 / commit 前等待恢复，恢复后从当前 offset 继续。 */
+export interface UploadPauseGate {
+  /** 暂停时等待恢复；signal 取消时以取消错误拒绝。未暂停时立即 resolve。 */
+  wait(signal?: AbortSignal): Promise<void>
+}
+
 export interface UploadTransferOptions {
   /** 取消/中止信号：用户取消或账号切换时中止当前分片、网络上传并清理 spool */
   signal?: AbortSignal
   /** 发起上传时的账号 id；默认取当前登录账号，上传全程核对，避免切换账号后继续写入 */
   accountId?: string
+  /**
+   * 暂停闸门：仅 File 分片链路使用（写下一片前、commit 前等待）。
+   * 本地路径直传由 Rust 在 reqwest 流式 body 中读取文件，暂不支持暂停，
+   * 因此 `uploadLocalFileToDir` 不使用该闸门。
+   */
+  pauseGate?: UploadPauseGate
 }
 
 /** 单次写入临时文件的分片大小：决定内存峰值，与文件大小无关。 */
@@ -237,12 +249,24 @@ async function uploadPathToStore(
   throw lastErr || new Error('上传失败')
 }
 
-/** 前端按 8MB 分片写 Rust 临时文件，再由 Rust 流式上传；支持取消与账号核对。 */
+/** 暂停时在写下一片 / commit 前等待；恢复后调用方继续当前 offset，已写分片保留在 Rust spool。 */
+async function waitWhilePaused(
+  pauseGate: UploadPauseGate | undefined,
+  signal: AbortSignal | undefined,
+  accountId: string,
+): Promise<void> {
+  if (!pauseGate) return
+  await pauseGate.wait(signal)
+  ensureUploadActive(accountId, signal)
+}
+
+/** 前端按 8MB 分片写 Rust 临时文件，再由 Rust 流式上传；支持取消、暂停与账号核对。 */
 async function uploadFileToStore(
   file: File,
   onProgress: ((pct: number) => void) | undefined,
   accountId: string,
   signal?: AbortSignal,
+  pauseGate?: UploadPauseGate,
 ): Promise<string> {
   if (!file || !file.size) throw new Error('不能发送空文件')
   const urls = storeUploadCandidates()
@@ -258,8 +282,11 @@ async function uploadFileToStore(
     ensureUploadActive(accountId, signal)
     for (let offset = 0; offset < file.size; offset += SPOOL_CHUNK) {
       ensureUploadActive(accountId, signal)
+      // 暂停时停在当前 offset：不丢已写分片，也不继续读下一片。
+      await waitWhilePaused(pauseGate, signal, accountId)
       const end = Math.min(offset + SPOOL_CHUNK, file.size)
       const bytes = new Uint8Array(await file.slice(offset, end).arrayBuffer())
+      await waitWhilePaused(pauseGate, signal, accountId)
       ensureUploadActive(accountId, signal)
       // 原始字节通道：不要改成普通对象参数，否则会退化成 JSON 数字数组。
       await invoke('store_upload_chunk', bytes, {
@@ -269,6 +296,8 @@ async function uploadFileToStore(
       onProgress?.(spoolPct(Math.round((end / file.size) * 100)))
     }
 
+    // 暂停时不能提交 commit；恢复后从已写好的 spool 继续。
+    await waitWhilePaused(pauseGate, signal, accountId)
     let lastErr: Error | null = null
     for (const url of urls) {
       for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -346,7 +375,13 @@ export async function uploadFileToDir(
   if (!dirId) throw new Error('请先进入一个目录')
   const accountId = options.accountId ?? authService.getCurrentUserId()
   ensureUploadActive(accountId, options.signal)
-  const storeFileId = await uploadFileToStore(file, onProgress, accountId, options.signal)
+  const storeFileId = await uploadFileToStore(
+    file,
+    onProgress,
+    accountId,
+    options.signal,
+    options.pauseGate,
+  )
   ensureUploadActive(accountId, options.signal)
   await shareStoreFileToDocument(storeFileId, dirId, {
     signal: options.signal,
