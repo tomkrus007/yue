@@ -31,6 +31,10 @@ export type SyncTaskStatus =
 
 export type SyncConflictPolicy = 'backup_and_overwrite' | 'skip'
 
+/** 与 Rust `DEFAULT_IGNORE_PATTERNS` 保持一致；分号/逗号分隔的后缀、前缀或通配符。 */
+export const DEFAULT_SYNC_IGNORE_PATTERNS =
+  '.DS_Store;.saving;.partial;.download;.tmp;~$'
+
 /** Rust `SyncTask`（`disk_sync.db` sync_tasks 行，JSON camelCase） */
 export interface SyncTask {
   id: string
@@ -42,6 +46,10 @@ export interface SyncTask {
   localPath: string
   mode: string
   conflictPolicy: SyncConflictPolicy | string
+  /** 忽略规则（分号/逗号分隔）；旧后端可能缺省 */
+  ignorePatterns?: string
+  /** 跳过超过该大小的文件（MB）；null/0 表示不限 */
+  maxFileSizeMb?: number | null
   status: SyncTaskStatus
   lastSyncAt?: number | null
   lastError?: string | null
@@ -107,13 +115,22 @@ export interface SyncConflict {
   policy: string
 }
 
-/** T1 `SyncPlan`（camelCase）；不再丢弃 conflicts/downloadCount/unchangedCount */
+/** T1 `SyncPlan`（camelCase）；不再丢弃 conflicts/downloadCount/unchangedCount/filtered */
+export interface SyncFilteredItem {
+  remoteId: string
+  relPath: string
+  reason: string
+}
+
 export interface SyncPlan {
   taskId: string
   actions: SyncAction[]
   conflicts: SyncConflict[]
   downloadCount: number
   unchangedCount: number
+  /** 按忽略规则/大小上限过滤跳过的文件数（保留本地已有文件，不算远端删除） */
+  filteredCount: number
+  filtered: SyncFilteredItem[]
 }
 
 export type SyncLocalScanReport = Record<string, unknown>
@@ -348,6 +365,8 @@ export interface AddSyncTaskInput {
   dirName: string
   serverLabel: string
   baseDir?: string | null
+  ignorePatterns?: string
+  maxFileSizeMb?: number | null
 }
 
 export function addSyncTask(input: AddSyncTaskInput): Promise<SyncTask> {
@@ -358,6 +377,8 @@ export function addSyncTask(input: AddSyncTaskInput): Promise<SyncTask> {
     dirName: input.dirName,
     serverLabel: input.serverLabel,
     baseDir: input.baseDir ?? null,
+    ignorePatterns: input.ignorePatterns ?? null,
+    maxFileSizeMb: input.maxFileSizeMb ?? null,
   })
 }
 
@@ -365,6 +386,8 @@ export interface SyncTaskPatch {
   paused?: boolean
   conflictPolicy?: SyncConflictPolicy | string
   localName?: string
+  ignorePatterns?: string
+  maxFileSizeMb?: number | null
 }
 
 export function updateSyncTask(
@@ -411,9 +434,12 @@ export async function prepareSyncPlan(
       conflicts: [],
       downloadCount: plan.filter((action) => action?.kind === 'download_file').length,
       unchangedCount: 0,
+      filteredCount: 0,
+      filtered: [],
     }
   }
   const actions = Array.isArray(plan?.actions) ? plan.actions : []
+  const filtered = Array.isArray(plan?.filtered) ? plan.filtered : []
   return {
     taskId: typeof plan?.taskId === 'string' ? plan.taskId : taskId,
     actions,
@@ -424,6 +450,11 @@ export async function prepareSyncPlan(
         : actions.filter((action) => action?.kind === 'download_file').length,
     unchangedCount:
       typeof plan?.unchangedCount === 'number' ? plan.unchangedCount : 0,
+    filteredCount:
+      typeof plan?.filteredCount === 'number'
+        ? plan.filteredCount
+        : filtered.length,
+    filtered,
   }
 }
 

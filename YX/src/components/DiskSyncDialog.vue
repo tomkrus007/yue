@@ -72,6 +72,36 @@
             </div>
           </div>
 
+          <div class="field">
+            <span class="field-label">过滤与大小限制</span>
+            <div class="filter-grid">
+              <label class="filter-field">
+                <span class="filter-label">跳过超过（MB）</span>
+                <input
+                  v-model="maxFileSizeMbInput"
+                  class="text-input"
+                  type="number"
+                  min="0"
+                  step="1"
+                  placeholder="0 或留空表示不限"
+                />
+                <small class="field-hint">超过该大小的云端文件不下载，已有本地文件保留</small>
+              </label>
+              <label class="filter-field">
+                <span class="filter-label">忽略规则（分号分隔）</span>
+                <input
+                  v-model="ignorePatternsInput"
+                  class="text-input"
+                  type="text"
+                  :placeholder="DEFAULT_SYNC_IGNORE_PATTERNS"
+                />
+                <small class="field-hint">
+                  支持后缀（.tmp）、Office 锁文件前缀（~$）与通配符（*.bak），逗号也可分隔
+                </small>
+              </label>
+            </div>
+          </div>
+
           <p class="down-only-hint">
             当前为单向下行：只下载云端新增、修改和删除，不会上传本地的修改或新增文件。
           </p>
@@ -145,6 +175,12 @@
                   重试
                 </button>
                 <button class="secondary small" @click="openFolder(task)">打开本地</button>
+                <button
+                  class="secondary small"
+                  @click="toggleSettings(task)"
+                >
+                  {{ editingSettingsId === task.id ? '收起设置' : '过滤设置' }}
+                </button>
                 <button class="secondary small danger-text" @click="askCancel(task)">取消同步</button>
               </div>
             </div>
@@ -168,12 +204,61 @@
                 <span class="meta-label">最后同步</span>
                 <span class="meta-value">{{ fmtTime(task.lastSyncAt) }}</span>
               </span>
+              <span class="meta-item">
+                <span class="meta-label">过滤</span>
+                <span class="meta-value filter-summary" :title="taskFilterSummary(task)">
+                  {{ taskFilterSummary(task) }}
+                </span>
+              </span>
             </div>
 
             <p v-if="task.status === 'abandoned'" class="task-message warn">
               远端目录已删除或无权访问，任务已失效，本地文件保留。请取消同步后重新添加。
             </p>
             <p v-else-if="taskError(task)" class="task-message error">{{ taskError(task) }}</p>
+
+            <div v-if="editingSettingsId === task.id" class="settings-panel">
+              <div class="filter-grid">
+                <label class="filter-field">
+                  <span class="filter-label">跳过超过（MB）</span>
+                  <input
+                    v-model="editMaxFileSizeInput"
+                    class="text-input"
+                    type="number"
+                    min="0"
+                    step="1"
+                    placeholder="0 或留空表示不限"
+                  />
+                  <small class="field-hint">0 或留空表示不限制大小</small>
+                </label>
+                <label class="filter-field">
+                  <span class="filter-label">忽略规则（分号分隔）</span>
+                  <input
+                    v-model="editIgnorePatterns"
+                    class="text-input"
+                    type="text"
+                    :placeholder="DEFAULT_SYNC_IGNORE_PATTERNS"
+                  />
+                  <small class="field-hint">修改后下次同步生效；已有本地文件不会被误删</small>
+                </label>
+              </div>
+              <div class="settings-actions">
+                <button
+                  class="secondary small"
+                  :disabled="savingSettings"
+                  @click="cancelSettings"
+                >
+                  取消
+                </button>
+                <button
+                  class="small"
+                  :disabled="savingSettings"
+                  @click="saveSettings(task)"
+                >
+                  {{ savingSettings ? '保存中…' : '保存设置' }}
+                </button>
+              </div>
+            </div>
 
             <div
               v-if="
@@ -315,18 +400,27 @@ import {
 } from '../stores/diskSync'
 import { usePreferencesStore } from '../stores/preferences'
 import type { SyncTask } from '../services/disk-sync'
-import { sanitizeSyncError } from '../services/disk-sync'
+import {
+  DEFAULT_SYNC_IGNORE_PATTERNS,
+  sanitizeSyncError,
+} from '../services/disk-sync'
 
 const sync = useDiskSyncStore()
 const prefs = usePreferencesStore()
 
 const baseDir = ref('')
 const conflictPolicy = ref<'backup_and_overwrite' | 'skip'>('backup_and_overwrite')
+const maxFileSizeMbInput = ref('')
+const ignorePatternsInput = ref(DEFAULT_SYNC_IGNORE_PATTERNS)
 const submitting = ref(false)
 const pickingDir = ref(false)
 const cancelTaskId = ref('')
 const deleteLocalOnCancel = ref(false)
 const removing = ref(false)
+const editingSettingsId = ref('')
+const editMaxFileSizeInput = ref('')
+const editIgnorePatterns = ref(DEFAULT_SYNC_IGNORE_PATTERNS)
+const savingSettings = ref(false)
 
 function stripTrailingSep(path: string): string {
   return path.replace(/[\\/]+$/, '')
@@ -406,6 +500,8 @@ watch(
     if (!target) return
     baseDir.value = ''
     conflictPolicy.value = 'backup_and_overwrite'
+    maxFileSizeMbInput.value = ''
+    ignorePatternsInput.value = DEFAULT_SYNC_IGNORE_PATTERNS
     submitting.value = false
     void prefs.load().catch(() => {})
   },
@@ -419,6 +515,8 @@ watch(
       cancelTaskId.value = ''
       deleteLocalOnCancel.value = false
       removing.value = false
+      editingSettingsId.value = ''
+      savingSettings.value = false
     }
   },
 )
@@ -484,6 +582,67 @@ function percent(taskId: string): number {
 
 function taskError(task: SyncTask): string {
   return task.lastError ? sanitizeSyncError(task.lastError, '同步失败') : ''
+}
+
+function parseMaxFileSizeMb(raw: string): number | null {
+  const text = raw.trim()
+  if (!text) return null
+  const value = Number(text)
+  if (!Number.isFinite(value) || value <= 0) return null
+  return value
+}
+
+function formatMaxFileSizeMb(value?: number | null): string {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return ''
+  return String(value)
+}
+
+function taskFilterSummary(task: SyncTask): string {
+  const patterns =
+    task.ignorePatterns !== undefined && task.ignorePatterns !== null
+      ? task.ignorePatterns
+      : DEFAULT_SYNC_IGNORE_PATTERNS
+  const patternsText = patterns.trim() ? `忽略 ${patterns.trim()}` : '不忽略临时文件'
+  const maxText =
+    typeof task.maxFileSizeMb === 'number' && task.maxFileSizeMb > 0
+      ? `大小上限 ${task.maxFileSizeMb} MB`
+      : '大小不限'
+  return `${patternsText} · ${maxText}`
+}
+
+function toggleSettings(task: SyncTask): void {
+  if (editingSettingsId.value === task.id) {
+    editingSettingsId.value = ''
+    return
+  }
+  editingSettingsId.value = task.id
+  editMaxFileSizeInput.value = formatMaxFileSizeMb(task.maxFileSizeMb)
+  editIgnorePatterns.value =
+    task.ignorePatterns !== undefined && task.ignorePatterns !== null
+      ? task.ignorePatterns
+      : DEFAULT_SYNC_IGNORE_PATTERNS
+  savingSettings.value = false
+}
+
+function cancelSettings(): void {
+  editingSettingsId.value = ''
+  savingSettings.value = false
+}
+
+async function saveSettings(task: SyncTask): Promise<void> {
+  if (savingSettings.value) return
+  savingSettings.value = true
+  try {
+    const ok = await sync.updateTaskSettings(task.id, {
+      ignorePatterns: editIgnorePatterns.value.trim(),
+      maxFileSizeMb: parseMaxFileSizeMb(editMaxFileSizeInput.value),
+    })
+    if (ok) {
+      editingSettingsId.value = ''
+    }
+  } finally {
+    savingSettings.value = false
+  }
 }
 
 function syncNow(task: SyncTask): void {
@@ -556,6 +715,8 @@ async function submitCreate(): Promise<void> {
     await sync.confirmCreate({
       baseDir: effectiveBaseDir.value || null,
       conflictPolicy: conflictPolicy.value,
+      ignorePatterns: ignorePatternsInput.value.trim(),
+      maxFileSizeMb: parseMaxFileSizeMb(maxFileSizeMbInput.value),
     })
   } finally {
     submitting.value = false
@@ -649,6 +810,51 @@ function onIntervalChange(event: Event): void {
 }
 .field { display: flex; flex-direction: column; gap: 8px; }
 .field-label { font-size: 13px; font-weight: 600; }
+.filter-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+  gap: 10px;
+}
+@media (max-width: 620px) {
+  .filter-grid { grid-template-columns: minmax(0, 1fr); }
+}
+.filter-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.filter-label { font-size: 12px; color: var(--text); }
+.field-hint { color: var(--text-muted); font-size: 11px; line-height: 1.5; }
+.sync-dialog .text-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px;
+  font-family: inherit;
+  font-size: 12px;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  outline: none;
+}
+.sync-dialog .text-input:focus { border-color: var(--primary); }
+.sync-dialog .text-input::placeholder { color: var(--text-muted); opacity: 0.75; }
+.filter-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-subtle);
+}
+.settings-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .policy-list { display: flex; flex-direction: column; gap: 8px; }
 .policy-list label {
   display: flex; align-items: flex-start; gap: 8px;
