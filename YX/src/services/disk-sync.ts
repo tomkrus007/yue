@@ -51,23 +51,20 @@ export interface SyncTask {
 }
 
 /**
- * 传给 `disk_sync_prepare_plan` 的远端条目。
+ * 传给 `disk_sync_prepare_plan` 的远端条目（与 T1 Rust `SyncRemoteItem` 一一对应）。
  *
- * 字段以 §6.3.2 的 sync_entries 列为准（remoteId/parentRemoteId/itemType…）；
- * 同时带上 pan 列表原始命名（id/parentId/type），方便 T1 联调时对齐字段。
+ * `type` 字段在 Rust 侧是 `#[serde(rename = "type", alias = "itemType")]`：
+ * 同时发送 `type` 与 `itemType` 会触发 serde duplicate field，因此这里只保留 `type`。
+ * 权限受限条目也必须保留并携带 `permissions`，由 Rust 标记 skipped 并保留本地文件。
  */
 export interface SyncRemoteItem {
-  remoteId: string
-  parentRemoteId: string | null
-  relPath: string
-  name: string
-  itemType: 'D' | 'F'
-  size: number | null
-  updatedAt: number | null
-  /** 兼容别名：与 PanDiskItem 同名字段 */
   id: string
   parentId: string | null
+  name: string
   type: 'D' | 'F'
+  size: number | null
+  updatedAt: number | null
+  permissions?: Record<string, boolean>
 }
 
 /** Rust `SyncAction`；T1 约定 camelCase，同时兼容文档示例里的 snake_case 字段。 */
@@ -90,6 +87,8 @@ export interface SyncAction {
 }
 
 export interface SyncActionError {
+  actionIndex?: number
+  kind?: string
   relPath?: string | null
   rel_path?: string | null
   remoteId?: string | null
@@ -97,6 +96,24 @@ export interface SyncActionError {
   error?: string
   message?: string
   [key: string]: unknown
+}
+
+/** T1 `SyncConflict`（camelCase） */
+export interface SyncConflict {
+  remoteId: string
+  relPath: string
+  reason: string
+  /** backup_and_overwrite | skip | blocked */
+  policy: string
+}
+
+/** T1 `SyncPlan`（camelCase）；不再丢弃 conflicts/downloadCount/unchangedCount */
+export interface SyncPlan {
+  taskId: string
+  actions: SyncAction[]
+  conflicts: SyncConflict[]
+  downloadCount: number
+  unchangedCount: number
 }
 
 export type SyncLocalScanReport = Record<string, unknown>
@@ -173,6 +190,7 @@ function ensureAccount(accountId: string, signal: AbortSignal): void {
 
 const INVALID_ROOT_PATTERN =
   /HTTP\s*40[34]\b|\b40[34]\b|not\s*found|forbidden|access\s*denied|不存在|已删除|无权|无权限|权限不足|insufficient.*permission/i
+const AUTH_ERROR_PATTERN = /HTTP\s*401|\b401\b|认证|未授权|token|登录/i
 
 function isInvalidRootMessage(message: string): boolean {
   return INVALID_ROOT_PATTERN.test(message)
@@ -184,6 +202,7 @@ async function listDirWithRetry(
   signal: AbortSignal,
 ): Promise<PanDiskItem[]> {
   let lastError: unknown = null
+  let refreshed = false
   for (let attempt = 1; attempt <= LIST_ATTEMPTS; attempt += 1) {
     ensureAccount(accountId, signal)
     try {
@@ -193,6 +212,16 @@ async function listDirWithRetry(
     } catch (error) {
       if (signal.aborted || authService.getCurrentUserId() !== accountId) throw error
       lastError = error
+      // disk-pan 的 requestRaw 不处理 401：这里补一次刷新并重放当前目录请求。
+      if (!refreshed && AUTH_ERROR_PATTERN.test(errorMessage(error))) {
+        refreshed = true
+        ensureAccount(accountId, signal)
+        const fresh = await authService.refreshToken()
+        ensureAccount(accountId, signal)
+        if (!fresh) throw new Error('认证已过期，请重新登录')
+        attempt -= 1
+        continue
+      }
       if (attempt === LIST_ATTEMPTS) throw error
     }
     await sleep(attempt === 1 ? 250 : 500)
@@ -215,7 +244,9 @@ export interface RemoteTreeOptions {
 /**
  * 递归拉取远端目录树（广度优先）。
  *
- * - 跳过 `permissions.readable === false` 的目录与 `permissions.downloadable === false` 的文件；
+ * - `permissions.readable === false` 的目录与 `permissions.downloadable === false` 的文件
+ *   仍作为条目返回并带上 `permissions`，但不递归其子目录、不下载；Rust 会据此标记
+ *   skipped 并保留本地已有文件，若直接跳过条目会被误判成远端已删除。
  * - 自己维护 parentId / relPath，按 id 去重防环；
  * - 深度上限 32 层、条目上限 10000 项；
  * - 根目录 404/无权限抛 `SyncRootInvalidError`，由上层标记任务失效且不动本地文件。
@@ -256,11 +287,7 @@ export async function fetchRemoteTree(
       const id = String(item?.id || '')
       if (!id || id === rootId || seenItems.has(id)) continue
       const isDir = item.type === 'D'
-      if (isDir) {
-        if (item.permissions?.readable === false) continue
-      } else if (item.permissions?.downloadable === false) {
-        continue
-      }
+      const readableDenied = isDir && item.permissions?.readable === false
       if (items.length >= maxItems) {
         throw new Error(`同步目录条目过多（超过 ${maxItems} 项），已停止扫描`)
       }
@@ -276,24 +303,28 @@ export async function fetchRemoteTree(
         typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt)
           ? item.updatedAt
           : null
+      const permissions =
+        item.permissions &&
+        typeof item.permissions === 'object' &&
+        !Array.isArray(item.permissions)
+          ? { ...item.permissions }
+          : undefined
       seenItems.add(id)
       items.push({
-        remoteId: id,
-        parentRemoteId,
-        relPath,
-        name,
-        itemType,
-        size,
-        updatedAt,
         id,
         parentId: parentRemoteId,
+        name,
         type: itemType,
+        size,
+        updatedAt,
+        ...(permissions ? { permissions } : {}),
       })
       if (isDir) {
         if (dir.depth + 1 > maxDepth) {
           throw new Error(`同步目录层级过深（超过 ${maxDepth} 层），已停止扫描`)
         }
-        if (!seenDirs.has(id)) {
+        // 无读取权限的目录不递归子目录；条目本身已保留给 Rust 标记 skipped。
+        if (!readableDenied && !seenDirs.has(id)) {
           seenDirs.add(id)
           queue.push({ id, relPath, depth: dir.depth + 1 })
         }
@@ -368,13 +399,32 @@ export async function prepareSyncPlan(
   taskId: string,
   accountId: string,
   remoteItems: SyncRemoteItem[],
-): Promise<SyncAction[]> {
-  const plan = await invoke<{ actions?: SyncAction[] } | SyncAction[]>(
+): Promise<SyncPlan> {
+  const plan = await invoke<Partial<SyncPlan> | SyncAction[] | null>(
     'disk_sync_prepare_plan',
     { taskId, accountId, remoteItems },
   )
-  if (Array.isArray(plan)) return plan
-  return Array.isArray(plan?.actions) ? plan.actions : []
+  if (Array.isArray(plan)) {
+    return {
+      taskId,
+      actions: plan,
+      conflicts: [],
+      downloadCount: plan.filter((action) => action?.kind === 'download_file').length,
+      unchangedCount: 0,
+    }
+  }
+  const actions = Array.isArray(plan?.actions) ? plan.actions : []
+  return {
+    taskId: typeof plan?.taskId === 'string' ? plan.taskId : taskId,
+    actions,
+    conflicts: Array.isArray(plan?.conflicts) ? plan.conflicts : [],
+    downloadCount:
+      typeof plan?.downloadCount === 'number'
+        ? plan.downloadCount
+        : actions.filter((action) => action?.kind === 'download_file').length,
+    unchangedCount:
+      typeof plan?.unchangedCount === 'number' ? plan.unchangedCount : 0,
+  }
 }
 
 export async function applySyncStructural(
@@ -466,8 +516,6 @@ export interface DownloadSyncFileOptions {
   signal: AbortSignal
   onProgress?: (written: number, total?: number) => void
 }
-
-const AUTH_ERROR_PATTERN = /HTTP\s*401|\b401\b|认证|未授权|token|登录/i
 
 async function resolveUrlWithRefresh(
   resolve: () => Promise<string> | string,
@@ -596,6 +644,10 @@ export async function downloadSyncFile(
   try {
     response = await requestFirstOk(downloadCandidates(remoteId), signal, accountId)
     ensureAccount(accountId, signal)
+    // 有 Content-Encoding 时 Content-Length 是传输压缩后的长度，不能拿来当进度总量；
+    // 此时退回云端元数据 expectedSize（0 字节也按 0 处理）。
+    // commit 仍严格校验写入字节数与 expectedSize：服务端若重编码导致大小不符会明确报错，
+    // 不会静默写坏文件；0 字节文件在无分片时也能正常 commit。
     const length = response.headers.get('content-length')
     const headerTotal =
       length !== null &&

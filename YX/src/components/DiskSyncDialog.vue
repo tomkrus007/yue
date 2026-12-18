@@ -176,7 +176,11 @@
             <p v-else-if="taskError(task)" class="task-message error">{{ taskError(task) }}</p>
 
             <div
-              v-if="isRunning(task) || (sync.progressFor(task.id)?.failures.length ?? 0) > 0"
+              v-if="
+                isRunning(task) ||
+                (sync.progressFor(task.id)?.failures.length ?? 0) > 0 ||
+                !!sync.progressFor(task.id)?.summary
+              "
               class="progress-box"
             >
               <template v-if="isRunning(task)">
@@ -211,22 +215,36 @@
                   <span class="current-name" :title="sync.progressFor(task.id)?.current">
                     {{ sync.progressFor(task.id)?.current }}
                   </span>
-                  <span v-if="sync.progressFor(task.id)?.totalBytes" class="bytes">
+                  <span
+                    v-if="
+                      typeof sync.progressFor(task.id)?.totalBytes === 'number' &&
+                      (sync.progressFor(task.id)?.totalBytes ?? 0) > 0
+                    "
+                    class="bytes"
+                  >
                     {{ fmtSize(sync.progressFor(task.id)?.received ?? 0) }} /
                     {{ fmtSize(sync.progressFor(task.id)?.totalBytes ?? 0) }}
                   </span>
                 </div>
+                <p v-if="sync.progressFor(task.id)?.summary" class="progress-summary">
+                  {{ sync.progressFor(task.id)?.summary }}
+                </p>
               </template>
               <template v-else>
-                <div class="failure-head">
-                  失败明细（{{ sync.progressFor(task.id)?.failed ?? 0 }}）
-                </div>
-                <ul class="failure-list">
-                  <li v-for="(failure, index) in sync.progressFor(task.id)?.failures ?? []" :key="index">
-                    <span class="failure-name" :title="failure.name">{{ failure.name }}</span>
-                    <span class="failure-error">{{ failure.error }}</span>
-                  </li>
-                </ul>
+                <p v-if="sync.progressFor(task.id)?.summary" class="progress-summary">
+                  {{ sync.progressFor(task.id)?.summary }}
+                </p>
+                <template v-if="(sync.progressFor(task.id)?.failures.length ?? 0) > 0">
+                  <div class="failure-head">
+                    失败明细（{{ sync.progressFor(task.id)?.failed ?? 0 }}）
+                  </div>
+                  <ul class="failure-list">
+                    <li v-for="(failure, index) in sync.progressFor(task.id)?.failures ?? []" :key="index">
+                      <span class="failure-name" :title="failure.name">{{ failure.name }}</span>
+                      <span class="failure-error">{{ failure.error }}</span>
+                    </li>
+                  </ul>
+                </template>
               </template>
             </div>
 
@@ -324,16 +342,38 @@ function joinPath(parent: string, child: string): string {
   return base + detectSep(base) + child
 }
 
+/**
+ * 与 T1 `normalize_sync_base` 保持一致：折叠连续的「同步盘」并保证父目录以「同步盘」结尾，
+ * 这样界面预览的本地路径就是 Rust 实际创建/同步的路径。
+ */
+function normalizeSyncBaseDir(input: string): string {
+  const raw = input.trim()
+  if (!raw) return ''
+  const sep = detectSep(raw)
+  const trimmed = raw.replace(/[\\/]+$/, '')
+  // 根目录（/ 或 C:\）单独处理，避免 split 产生多余空段。
+  if (!trimmed || /^[A-Za-z]:$/.test(trimmed)) {
+    return trimmed ? trimmed + sep + '同步盘' : sep + '同步盘'
+  }
+  const segments = trimmed.split(/[\\/]+/)
+  const collapsed: string[] = []
+  for (const segment of segments) {
+    if (segment === '同步盘' && collapsed[collapsed.length - 1] === '同步盘') continue
+    collapsed.push(segment)
+  }
+  if (collapsed[collapsed.length - 1] !== '同步盘') collapsed.push('同步盘')
+  return collapsed.join(sep)
+}
+
 const defaultBaseDir = computed(() => {
   const dir = stripTrailingSep(prefs.downloadDir || prefs.downloadDirDefault || '')
-  if (!dir) return ''
-  const sep = detectSep(dir)
-  return /(^|[\\/])同步盘$/.test(dir) ? dir : dir + sep + '同步盘'
+  return dir ? normalizeSyncBaseDir(dir) : ''
 })
 
-const effectiveBaseDir = computed(
-  () => stripTrailingSep(baseDir.value) || defaultBaseDir.value,
-)
+const effectiveBaseDir = computed(() => {
+  const custom = stripTrailingSep(baseDir.value.trim())
+  return custom ? normalizeSyncBaseDir(custom) : defaultBaseDir.value
+})
 
 const displayBaseDir = computed(
   () => effectiveBaseDir.value || '默认（下载目录/同步盘）',
@@ -722,6 +762,7 @@ function onIntervalChange(event: Event): void {
 }
 .bytes { flex: none; color: var(--text-muted); font-size: 11px; }
 
+.progress-summary { color: var(--text-muted); line-height: 1.5; word-break: break-word; }
 .failure-head { color: var(--danger); font-weight: 500; }
 .failure-list {
   list-style: none; display: flex; flex-direction: column; gap: 4px;

@@ -75,6 +75,18 @@ export interface DiskSyncProgress {
   failures: DiskSyncFailure[]
   received: number
   totalBytes?: number
+  /** 计划中的冲突总数（本地已修改/路径受阻等） */
+  conflicts: number
+  /** 冲突策略 backup_and_overwrite：本地修改将被备份后处理 */
+  backups: number
+  /** 冲突策略 skip：按策略跳过，本地文件保留 */
+  skipped: number
+  /** 路径安全/类型冲突导致受阻，未产生动作 */
+  blocked: number
+  /** 远端与本地一致、无需下载的文件数 */
+  unchanged: number
+  /** 面向用户的结果摘要（冲突/跳过/已是最新等），空串表示无额外提示 */
+  summary: string
   error: string
 }
 
@@ -202,6 +214,12 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
       failures: [],
       received: 0,
       totalBytes: undefined,
+      conflicts: 0,
+      backups: 0,
+      skipped: 0,
+      blocked: 0,
+      unchanged: 0,
+      summary: '',
       error: '',
     }
     progressByTask.value = { ...progressByTask.value, [taskId]: initial }
@@ -315,6 +333,12 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
       failures: [],
       received: 0,
       totalBytes: undefined,
+      conflicts: 0,
+      backups: 0,
+      skipped: 0,
+      blocked: 0,
+      unchanged: 0,
+      summary: '',
       error: '',
     })
     tasks.value = tasks.value.map((item) =>
@@ -355,15 +379,36 @@ export const useDiskSyncStore = defineStore('diskSync', () => {
       check()
 
       progress.phase = 'planning'
-      const actions = await prepareSyncPlan(taskId, accountId, remoteItems)
+      const plan = await prepareSyncPlan(taskId, accountId, remoteItems)
       check()
 
+      const actions = plan.actions
       const downloads: SyncAction[] = []
       const structural: SyncAction[] = []
       for (const action of actions) {
         if (action && action.kind === 'download_file') downloads.push(action)
         else if (action) structural.push(action)
       }
+
+      const conflicts = plan.conflicts ?? []
+      const backups = conflicts.filter((item) => item.policy === 'backup_and_overwrite').length
+      const skipped = conflicts.filter((item) => item.policy === 'skip').length
+      const blocked = conflicts.filter(
+        (item) => item.policy !== 'backup_and_overwrite' && item.policy !== 'skip',
+      ).length
+      progress.conflicts = conflicts.length
+      progress.backups = backups
+      progress.skipped = skipped
+      progress.blocked = blocked
+      progress.unchanged = plan.unchangedCount ?? 0
+      const summaryParts: string[] = []
+      if (backups > 0) summaryParts.push(`${backups} 项本地修改按「备份后覆盖」处理`)
+      if (skipped > 0) summaryParts.push(`${skipped} 项本地修改按「跳过」处理`)
+      if (blocked > 0) summaryParts.push(`${blocked} 项路径冲突未同步`)
+      if (!summaryParts.length && downloads.length === 0 && structural.length === 0 && progress.unchanged > 0) {
+        summaryParts.push(`已是最新（${progress.unchanged} 项未变化）`)
+      }
+      progress.summary = summaryParts.join('，')
 
       progress.phase = 'applying'
       if (structural.length) {
