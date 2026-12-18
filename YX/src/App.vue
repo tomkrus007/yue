@@ -3,6 +3,7 @@
   <template v-if="isMainWindow">
     <UploadProgress />
     <MeetingInvitePrompt />
+    <DiskSyncDialog />
     <SettingsModal v-if="ui.settingsOpen" />
     <UpdateModal v-if="ui.updateOpen" />
     <GlobalSearch
@@ -33,6 +34,7 @@ import { useUpdatesStore } from './stores/updates'
 import { useAiStore } from './stores/ai'
 import { startMailBadge, stopMailBadge } from './stores/mailUnread'
 import { startCalendarReminders, stopCalendarReminders } from './stores/calendarReminders'
+import { initDiskSyncScheduler } from './stores/diskSync'
 import { authService } from './services/auth'
 import { initNotificationClick, showMainWindow } from './services/notifications'
 import {
@@ -45,6 +47,7 @@ import type { DiskFile } from './services/disk-client'
 import type { SearchAction, SearchItem } from './services/global-search'
 import UploadProgress from './components/UploadProgress.vue'
 import MeetingInvitePrompt from './components/MeetingInvitePrompt.vue'
+import DiskSyncDialog from './components/DiskSyncDialog.vue'
 import SettingsModal from './components/SettingsModal.vue'
 import UpdateModal from './components/UpdateModal.vue'
 import GlobalSearch from './components/GlobalSearch.vue'
@@ -63,6 +66,14 @@ const router = useRouter()
  * IM 连接、邮件角标、更新检查、通知跳转都只在主窗口里跑一份。
  */
 const isMainWindow = getCurrentWindow().label === 'main'
+
+/** 云盘本地同步调度器：主窗口已登录时初始化一次，卸载时释放 */
+let disposeDiskSync: (() => void) | null = null
+
+function ensureDiskSyncScheduler() {
+  if (!isMainWindow || disposeDiskSync) return
+  disposeDiskSync = initDiskSyncScheduler()
+}
 
 /** 同一版本只自动弹一次确认窗口，避免定时检查反复打断用户。 */
 let promptedVersion = ''
@@ -236,6 +247,7 @@ function scheduleUpdateChecks() {
 
 onMounted(async () => {
   if (!isMainWindow) return
+  if (auth.isLoggedIn) ensureDiskSyncScheduler()
   window.addEventListener('keydown', onGlobalSearchKey)
   window.addEventListener('keydown', onAiPanelKey)
   // 独立日程提醒窗口点「查看日程」：唤起主窗口并跳到对应日程详情。
@@ -308,6 +320,7 @@ watch(
   (logged) => {
     if (!isMainWindow) return
     if (logged) {
+      ensureDiskSyncScheduler()
       void prefs.load().then(() => {
         im.start()
         startCalendarReminders()
@@ -348,5 +361,7 @@ onUnmounted(() => {
   unlistenReminderAction?.()
   unlistenReminderAction = null
   stopCalendarReminders()
+  disposeDiskSync?.()
+  disposeDiskSync = null
 })
 </script>

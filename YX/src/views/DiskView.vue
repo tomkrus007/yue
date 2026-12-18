@@ -58,6 +58,22 @@
           <!-- 操作区：与导航分开，上传是主操作 -->
           <div class="action-group">
             <span v-if="activeUploads" class="upload-note">{{ activeUploads }} 个上传中</span>
+            <button
+              class="action-btn"
+              :class="{ 'sync-active-btn': diskSync.isSyncing || activeSyncCount > 0 }"
+              :title="syncButtonTitle"
+              @click="diskSync.openManager()"
+            >
+              {{ syncButtonLabel }}
+            </button>
+            <button
+              class="action-btn"
+              :disabled="!trashAvailable || !trashReady"
+              :title="trashButtonTitle"
+              @click="trashOpen = true"
+            >
+              回收站
+            </button>
             <button class="action-btn" @click="disk.refresh()">刷新</button>
             <template v-if="canWrite">
               <button class="action-btn" :disabled="!disk.currentDirId" @click="toggleMkdir">
@@ -225,7 +241,7 @@
                   <button v-if="s.permissions?.downloadable !== false" class="secondary small" @click.stop="askTransfer(s)">转存</button>
                 </template>
                 <template v-else-if="isShareValid(s)">
-                  <button v-if="canPreviewName(s.title) && s.permissions?.previewable !== false" class="small" @click.stop="onPreviewShare(s)">预览</button>
+                  <button v-if="canPreviewShare(s)" class="small" @click.stop="onPreviewShare(s)">预览</button>
                   <button v-if="s.permissions?.downloadable !== false" class="secondary small" @click.stop="onDownloadShare(s)">下载</button>
                   <button v-if="s.permissions?.downloadable !== false" class="secondary small" @click.stop="askTransfer(s)">转存</button>
                 </template>
@@ -264,8 +280,20 @@
                   <button v-if="f.type === 'D'" class="small" @click.stop="onOpenSearchDir(f)">打开</button>
                   <button class="secondary small" @click.stop="onLocate(f)">定位</button>
                 </template>
-                <button v-if="(disk.currentShareId || disk.searchKeyword) && canPreview(f) && f.permissions?.previewable !== false" class="small" @click.stop="onPreview(f)">预览</button>
+                <button v-if="canPreviewFile(f)" class="small" @click.stop="onPreview(f)">预览</button>
                 <button v-if="!disk.currentShareId && canOnlineEdit(f) && f.permissions?.onlineEditable !== false" class="small" @click.stop="onOnlineEdit(f)">在线编辑</button>
+                <button v-if="canEditItem(f)" class="secondary small" @click.stop="onRename(f)">重命名</button>
+                <button v-if="canEditItem(f)" class="secondary small" @click.stop="onMoveCopy(f, 'move')">移动</button>
+                <button v-if="canEditItem(f)" class="secondary small" @click.stop="onMoveCopy(f, 'copy')">复制</button>
+                <button
+                  v-if="canSyncDir(f)"
+                  class="secondary small"
+                  :class="{ 'synced-btn': !!syncTaskFor(f) }"
+                  :title="syncTaskFor(f) ? '该目录已有同步任务，点击管理同步' : '将该目录同步到本地'"
+                  @click.stop="onSyncDir(f)"
+                >
+                  {{ syncTaskFor(f) ? '已同步' : '同步到本地' }}
+                </button>
                 <button v-if="canShare(f)" class="secondary small" @click.stop="onShare(f)">分享</button>
                 <button v-if="f.type === 'F' && !disk.currentShareId" class="secondary small" @click.stop="onVersions(f)">历史版本</button>
                 <button v-if="f.type === 'F' && f.permissions?.downloadable !== false" class="secondary small" @click.stop="onDownload(f)">下载</button>
@@ -328,6 +356,35 @@
       @restored="onVersionRestored"
     />
 
+    <!-- 重命名 -->
+    <DiskRenameDialog
+      v-model:open="renameOpen"
+      :item="renameItem"
+      @renamed="onFileRenamed"
+    />
+
+    <!-- 移动 / 复制 -->
+    <DiskMoveCopyDialog
+      v-model:open="moveCopyOpen"
+      :mode="moveCopyMode"
+      :files="moveCopyFiles"
+      :roots="moveCopyRoots"
+      :root-dir-id="moveCopyRootDirId"
+      :root-name="moveCopyRootName"
+      @done="onFileOpsDone"
+      @cancelled="onMoveCopyCancelled"
+    />
+
+    <!-- 回收站 -->
+    <DiskTrashDialog
+      v-model:open="trashOpen"
+      :drive="disk.currentDrive"
+      :root-id="trashRootId"
+      :roots="trashRoots"
+      @restored="onTrashChanged"
+      @deleted="onTrashChanged"
+    />
+
     <!-- 取消共享 / 删除收到的共享 -->
     <div v-if="pendingRevoke" class="confirm-mask" @click.self="closeRevoke">
       <section class="confirm-dialog" role="alertdialog" aria-modal="true">
@@ -370,6 +427,9 @@ import { open } from '@tauri-apps/plugin-dialog'
 import SideNav from '../components/SideNav.vue'
 import ShareDialog from '../components/ShareDialog.vue'
 import DiskVersionDialog from '../components/DiskVersionDialog.vue'
+import DiskRenameDialog from '../components/DiskRenameDialog.vue'
+import DiskMoveCopyDialog from '../components/DiskMoveCopyDialog.vue'
+import DiskTrashDialog from '../components/DiskTrashDialog.vue'
 import { useAuthStore } from '../stores/auth'
 import { useDiskStore, type DiskDrive } from '../stores/disk'
 import { OFFICE_EXT } from '../services/pan-client'
@@ -378,13 +438,19 @@ import { type DiskFile } from '../services/disk-client'
 import { authService } from '../services/auth'
 import { scanLocalUploadPaths } from '../services/disk-upload'
 import { shareInfo, type PanShareItem } from '../services/disk-pan'
+import { canPreviewFile, canPreviewName } from '../services/disk-preview'
+import type { TrashRootOption } from '../services/disk-trash'
+import { useDiskSyncStore } from '../stores/diskSync'
+import type { SyncTask } from '../services/disk-sync'
 
 const auth = useAuthStore()
 const disk = useDiskStore()
+const diskSync = useDiskSyncStore()
 const router = useRouter()
 const route = useRoute()
 
 const keyword = ref('')
+const notice = ref('')
 const showMkdir = ref(false)
 const mkdirName = ref('')
 const uploadInput = ref<HTMLInputElement | null>(null)
@@ -408,6 +474,220 @@ const dirDownloadFailures = computed(() =>
 const canServerSearch = computed(
   () => disk.currentDrive?.kind !== 'shared' && disk.currentDrive?.kind !== 'myshare',
 )
+
+/* ============ 本地同步入口 ============ */
+
+/** 普通云盘（个人/团队/部门/公开文档）目录才支持同步到本地 */
+const SYNCABLE_KINDS = new Set(['private', 'team', 'org', 'public'])
+
+const syncTaskByDirId = computed(() => {
+  const map = new Map<string, SyncTask>()
+  for (const task of diskSync.tasks) {
+    if (task.dirId) map.set(task.dirId, task)
+  }
+  return map
+})
+
+function syncTaskFor(f: DiskFile): SyncTask | undefined {
+  return f.id ? syncTaskByDirId.value.get(f.id) : undefined
+}
+
+const activeSyncCount = computed(() => {
+  const ids = new Set<string>()
+  if (diskSync.runningTaskId) ids.add(diskSync.runningTaskId)
+  for (const task of diskSync.tasks) {
+    if (task.status === 'syncing') ids.add(task.id)
+  }
+  return ids.size
+})
+
+const syncButtonLabel = computed(() => {
+  if (diskSync.isSyncing) {
+    return activeSyncCount.value > 1
+      ? `本地同步 · 同步中(${activeSyncCount.value})`
+      : '本地同步 · 同步中'
+  }
+  if (activeSyncCount.value > 0) return `本地同步 · ${activeSyncCount.value} 个进行中`
+  return '本地同步'
+})
+
+const syncButtonTitle = computed(() =>
+  diskSync.isSyncing || activeSyncCount.value > 0
+    ? '打开本地同步管理，查看进行中的同步任务'
+    : '打开本地同步管理',
+)
+
+function canSyncDir(f: DiskFile): boolean {
+  const kind = disk.currentDrive?.kind
+  return (
+    f.type === 'D' &&
+    !!f.id &&
+    !disk.currentShareId &&
+    !disk.searchKeyword &&
+    !!kind &&
+    SYNCABLE_KINDS.has(kind)
+  )
+}
+
+function onSyncDir(f: DiskFile) {
+  if (!f.id) return
+  if (syncTaskByDirId.value.has(f.id)) {
+    diskSync.openManager()
+    return
+  }
+  const drive = disk.currentDrive
+  if (!drive) return
+  diskSync.beginCreate({
+    dirId: f.id,
+    name: f.name,
+    driveKind: drive.kind,
+    serverLabel: `${drive.name || '云盘'} / ${disk.currentPath}`,
+  })
+}
+
+/* ============ 回收站入口 ============ */
+
+const trashOpen = ref(false)
+
+const trashAvailable = computed(() => {
+  const kind = disk.currentDrive?.kind
+  return kind === 'private' || kind === 'team' || kind === 'org' || kind === 'public'
+})
+
+/**
+ * 当前盘对应的回收站 root：
+ * - 个人盘固定 private；
+ * - 公开文档为分类 id（classId / trail[0].id）；
+ * - 团队/部门已进入具体根时传该根 id，处于入口列表时由 subEntries 组成多根选项。
+ */
+const trashRootId = computed(() => {
+  const drive = disk.currentDrive
+  if (!drive) return ''
+  if (drive.kind === 'private') return 'private'
+  if (drive.kind === 'public') {
+    return String(drive.classId || disk.trail[0]?.id || '')
+  }
+  if (drive.kind === 'team' || drive.kind === 'org') {
+    return disk.trail[1]?.id || ''
+  }
+  return ''
+})
+
+const trashRoots = computed<TrashRootOption[]>(() => {
+  const drive = disk.currentDrive
+  if (!drive) return []
+  if (drive.kind !== 'team' && drive.kind !== 'org') return []
+  if (disk.trail[1]?.id) return []
+  return disk.subEntries
+    .filter((entry) => entry.type === 'D' && !!entry.id)
+    .map((entry) => ({ rootId: entry.id, name: entry.name, kind: drive.kind }))
+})
+
+const trashReady = computed(() => {
+  const drive = disk.currentDrive
+  if (!drive) return false
+  if (drive.kind === 'private') return true
+  if (drive.kind === 'public') return !!trashRootId.value
+  if (drive.kind === 'team' || drive.kind === 'org') {
+    return !!trashRootId.value || trashRoots.value.length > 0
+  }
+  return false
+})
+
+const trashButtonTitle = computed(() => {
+  if (!trashAvailable.value) return '共享协作没有回收站'
+  if (!trashReady.value) return '请先进入一个团队/部门后再查看回收站'
+  return '查看当前盘的回收站'
+})
+
+async function onTrashChanged() {
+  await disk.refresh()
+}
+
+/* ============ 重命名 / 移动 / 复制 ============ */
+
+const renameOpen = ref(false)
+const renameItem = ref<DiskFile | null>(null)
+const moveCopyOpen = ref(false)
+const moveCopyMode = ref<'move' | 'copy'>('move')
+const moveCopyFiles = ref<DiskFile[]>([])
+
+/** 共享协作内容不可重命名/移动/复制；权限字段缺失按允许处理 */
+function canEditItem(f: DiskFile): boolean {
+  const kind = disk.currentDrive?.kind
+  return (
+    !!f.id &&
+    !disk.currentShareId &&
+    kind !== 'shared' &&
+    kind !== 'myshare' &&
+    f.permissions?.editable !== false
+  )
+}
+
+function onRename(f: DiskFile) {
+  renameItem.value = f
+  renameOpen.value = true
+}
+
+function onMoveCopy(f: DiskFile, mode: 'move' | 'copy') {
+  moveCopyMode.value = mode
+  moveCopyFiles.value = [f]
+  moveCopyOpen.value = true
+}
+
+async function onFileRenamed(name: string) {
+  notice.value = `已重命名为「${name}」`
+  await disk.refresh()
+}
+
+async function onFileOpsDone(payload: {
+  mode: 'move' | 'copy'
+  targetName: string
+  count: number
+}) {
+  notice.value =
+    payload.mode === 'move'
+      ? `已移动 ${payload.count} 项到「${payload.targetName}」`
+      : `已复制 ${payload.count} 项到「${payload.targetName}」`
+  await disk.refresh()
+}
+
+function onMoveCopyCancelled() {
+  notice.value = '复制已取消'
+}
+
+/** 移动/复制目标根：个人盘用当前用户 id，公开文档用分类 id，团队/部门按是否已进入具体根推导 */
+const moveCopyRoots = computed<Array<{ id: string; name: string }> | undefined>(() => {
+  const drive = disk.currentDrive
+  if (!drive) return undefined
+  if ((drive.kind === 'team' || drive.kind === 'org') && !disk.trail[1]?.id) {
+    const list = disk.subEntries
+      .filter((entry) => entry.type === 'D' && !!entry.id)
+      .map((entry) => ({ id: entry.id, name: entry.name }))
+    return list.length ? list : undefined
+  }
+  return undefined
+})
+
+const moveCopyRootDirId = computed(() => {
+  const drive = disk.currentDrive
+  if (!drive) return ''
+  if (drive.kind === 'private') return authService.getCurrentUserId()
+  if (drive.kind === 'public') return String(drive.classId || disk.trail[0]?.id || '')
+  if (drive.kind === 'team' || drive.kind === 'org') return disk.trail[1]?.id || ''
+  return ''
+})
+
+const moveCopyRootName = computed(() => {
+  const drive = disk.currentDrive
+  if (!drive) return ''
+  if (drive.kind === 'private') return drive.name || '个人盘'
+  if (drive.kind === 'public') return drive.name || '公开文档'
+  if (drive.kind === 'team' || drive.kind === 'org') {
+    return disk.trail[1]?.name || drive.name || '目标目录'
+  }
+  return ''
+})
 
 /* ============ 路径导航 ============ */
 
@@ -673,7 +953,6 @@ async function onVersionRestored() {
   await disk.refresh()
 }
 
-const notice = ref('')
 const shareOpen = ref(false)
 const shareItem = ref<{ id: string; name: string; type: 'D' | 'F' } | null>(null)
 const shareEdit = ref<PanShareItem | null>(null)
@@ -828,6 +1107,11 @@ async function confirmTransfer() {
 
 async function onPreview(f: DiskFile) {
   await disk.preview(f)
+}
+
+/** 共享列表中的单文件分享：按文件名扩展名 + 预览权限判断 */
+function canPreviewShare(s: PanShareItem): boolean {
+  return canPreviewName(s.title) && s.permissions?.previewable !== false
 }
 
 async function onGlobalSearch() {
@@ -1085,20 +1369,8 @@ function canOnlineEdit(f: DiskFile): boolean {
   return f.type === 'F' && !!f.ext && OFFICE_EXT.has(f.ext.toLowerCase())
 }
 
-/** 预览只对文档类有效：图片/压缩包等 `/v1/files/{id}/preview` 会返回 430601；编辑集合已含 PDF。 */
-const PREVIEW_EXT = new Set(OFFICE_EXT)
-
-function canPreview(f: DiskFile): boolean {
-  return f.type === 'F' && !!f.ext && PREVIEW_EXT.has(f.ext.toLowerCase())
-}
-
 function extOf(name: string): string | undefined {
   return name.includes('.') ? name.split('.').pop()!.toLowerCase() : undefined
-}
-
-function canPreviewName(name: string): boolean {
-  const ext = extOf(name)
-  return !!ext && PREVIEW_EXT.has(ext)
 }
 
 function iconFor(ext?: string): string {
@@ -1195,14 +1467,16 @@ function fmtExpire(t?: number | string | null): string {
 /* 操作区：与导航簇之间用竖线隔开，上传是主操作 */
 .action-group {
   flex: 0 0 auto;
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px 8px;
   padding-left: 12px;
   border-left: 1px solid var(--border);
 }
-.action-btn { padding: 5px 12px; font-size: 12px; background: var(--surface-2); color: var(--text); }
+.action-btn { padding: 5px 12px; font-size: 12px; background: var(--surface-2); color: var(--text); white-space: nowrap; }
 .action-btn:hover:not(:disabled) { background: var(--hover); }
+.action-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .action-btn.primary-action { background: var(--primary); color: #fff; }
 .action-btn.primary-action:hover:not(:disabled) { background: var(--primary-hover); }
+.action-btn.sync-active-btn { color: var(--primary); border: 1px solid var(--primary); }
 .upload-note { color: var(--text-muted); font-size: 12px; white-space: nowrap; }
 .drop-mask {
   position: absolute; inset: 8px; z-index: 20;
@@ -1272,7 +1546,9 @@ thead th {
 tbody td { padding: 10px 12px; border-bottom: 1px solid var(--divider); font-size: 13px; }
 tbody tr:hover { background: var(--hover); }
 .name .f-icon { margin-right: 6px; }
-.ops { display: flex; gap: 6px; flex-wrap: wrap; }
+.ops { display: flex; gap: 5px; flex-wrap: wrap; }
+.ops .small { padding: 4px 9px; }
+.ops .synced-btn { color: var(--primary); border-color: var(--primary); }
 /* 共享列表：名称列可换行，其余列不挤压 */
 .share-table th { white-space: nowrap; }
 .share-table td.nowrap { white-space: nowrap; }
