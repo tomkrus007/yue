@@ -9,6 +9,7 @@
           </span>
         </div>
         <button
+          type="button"
           class="secondary small"
           :disabled="busy"
           title="关闭"
@@ -64,6 +65,7 @@
         </div>
         <div class="toolbar-actions">
           <button
+            type="button"
             class="secondary small"
             :disabled="busy || loading"
             @click="goUp"
@@ -71,6 +73,7 @@
             返回上级
           </button>
           <button
+            type="button"
             class="secondary small"
             :disabled="busy || loading || !shareId"
             @click="refresh"
@@ -78,6 +81,7 @@
             刷新
           </button>
           <button
+            type="button"
             class="secondary small"
             :disabled="actionBusy || !shareId"
             @click="copyShareLink"
@@ -85,6 +89,7 @@
             {{ copying ? '准备链接…' : '复制链接' }}
           </button>
           <button
+            type="button"
             class="small"
             :disabled="actionBusy || !shareId"
             @click="openShareInBrowser"
@@ -97,10 +102,68 @@
       <p v-if="notice" class="items-notice" role="status">{{ notice }}</p>
       <p v-if="actionError" class="items-error" role="alert">{{ actionError }}</p>
 
+      <div v-if="dirDownload" class="download-box">
+        <div class="download-head">
+          <span>目录下载：{{ dirDownload.name }}</span>
+          <span class="muted">{{ dirDownloadStatusText }}</span>
+        </div>
+        <div
+          v-if="dirDownloading"
+          class="progress-track"
+          role="progressbar"
+          :aria-valuenow="dirDownloadPercent"
+          aria-valuemin="0"
+          aria-valuemax="100"
+        >
+          <div class="progress-fill" :style="{ width: dirDownloadPercent + '%' }" />
+        </div>
+        <div class="download-meta muted">
+          <span v-if="dirDownload.phase !== 'scanning'">
+            已完成 {{ dirDownload.done }} / {{ dirDownload.total }} 个文件
+            <template v-if="dirDownload.failed">
+              ，失败 {{ dirDownload.failed }} 个
+            </template>
+          </span>
+          <span v-if="dirDownload.current" :title="dirDownload.current">
+            当前：{{ dirDownload.current }}
+          </span>
+          <span v-if="dirDownload.folder" :title="dirDownload.folder">
+            保存位置：下载目录/YX/{{ dirDownload.folder }}
+          </span>
+          <span v-if="dirDownload.error">{{ dirDownload.error }}</span>
+        </div>
+        <div class="download-actions">
+          <button
+            v-if="dirDownloading"
+            type="button"
+            class="secondary small"
+            @click="cancelDirDownload"
+          >
+            取消下载
+          </button>
+          <button
+            v-else-if="dirDownload.phase === 'done' && dirDownload.folder"
+            type="button"
+            class="secondary small"
+            @click="openDownloadFolder"
+          >
+            打开文件夹
+          </button>
+          <button
+            v-if="!dirDownloading"
+            type="button"
+            class="secondary small"
+            @click="dismissDirDownload"
+          >
+            关闭提示
+          </button>
+        </div>
+      </div>
+
       <div v-if="loading" class="state">加载中…</div>
       <div v-else-if="listError" class="items-error list-error" role="alert">
         <span>{{ listError }}</span>
-        <button class="secondary small" :disabled="busy" @click="load">
+        <button type="button" class="secondary small" :disabled="busy" @click="load">
           重试
         </button>
       </div>
@@ -130,14 +193,63 @@
               </div>
               <div class="col-ops">
                 <button
-                  v-if="item.type === 'D'"
-                  class="secondary small"
-                  :disabled="busy"
-                  @click="enterDir(item)"
+                  type="button"
+                  class="secondary small op-btn"
+                  :disabled="opsLocked || !canDownload(item)"
+                  :title="canDownload(item) ? '下载' : '该资源没有下载权限'"
+                  @click.stop="downloadItem(item)"
                 >
-                  进入
+                  下载
                 </button>
-                <span v-else class="muted">—</span>
+                <template v-if="item.type === 'D'">
+                  <button
+                    type="button"
+                    class="secondary small op-btn"
+                    :disabled="opsLocked"
+                    title="进入目录查看"
+                    @click.stop="enterDir(item)"
+                  >
+                    进入
+                  </button>
+                </template>
+                <template v-else>
+                  <button
+                    type="button"
+                    class="secondary small op-btn"
+                    :disabled="opsLocked || !canPreview(item)"
+                    :title="canPreview(item) ? '预览文件' : '该文件没有预览权限'"
+                    @click.stop="previewItem(item)"
+                  >
+                    预览
+                  </button>
+                  <button
+                    type="button"
+                    class="secondary small op-btn"
+                    :disabled="opsLocked || !canEdit(item)"
+                    :title="canEdit(item) ? '在线编辑' : '该文件没有在线编辑权限'"
+                    @click.stop="editItem(item)"
+                  >
+                    在线编辑
+                  </button>
+                </template>
+                <button
+                  type="button"
+                  class="secondary small op-btn"
+                  :disabled="opsLocked"
+                  title="移动至其他目录"
+                  @click.stop="openMove(item)"
+                >
+                  移动至
+                </button>
+                <button
+                  type="button"
+                  class="secondary small op-btn"
+                  :disabled="opsLocked"
+                  title="重命名"
+                  @click.stop="openRename(item)"
+                >
+                  重命名
+                </button>
               </div>
             </div>
           </div>
@@ -145,22 +257,80 @@
         <div v-else class="state">该目录下暂无内容</div>
 
         <p class="hint">
-          分享内子项目前支持查看与进入目录；原版新模块未提供取消单个子项共享的独立接口，
-          如需停止分享请返回「我的共享」取消整条共享。
+          目录支持下载、进入查看、移动至、重命名；文件支持下载、预览、在线编辑、移动至、重命名。
+          在线编辑/移动/重命名依赖服务端分享上下文权限，失败时会显示具体原因。
+          原版新模块未提供取消单个子项共享的独立接口，如需停止分享请返回「我的共享」取消整条共享。
         </p>
       </template>
 
       <footer>
-        <button class="secondary small" :disabled="busy" @click="close">关闭</button>
+        <button type="button" class="secondary small" :disabled="busy" @click="close">
+          关闭
+        </button>
       </footer>
     </section>
+
+    <!-- 重命名小弹窗 -->
+    <div v-if="renameTarget" class="sub-mask" @click.self="cancelRename">
+      <form class="sub-dialog" @submit.prevent="submitRename">
+        <h4>重命名{{ renameTarget.type === 'D' ? '目录' : '文件' }}</h4>
+        <p class="muted rename-old" :title="renameTarget.name">
+          原名称：{{ renameTarget.name }}
+        </p>
+        <input
+          ref="renameInputEl"
+          v-model="renameValue"
+          class="rename-input"
+          type="text"
+          maxlength="255"
+          placeholder="请输入新名称"
+          :disabled="renaming"
+          @keydown.esc.stop="cancelRename"
+        />
+        <p v-if="renameError" class="items-error" role="alert">{{ renameError }}</p>
+        <div class="sub-actions">
+          <button
+            type="button"
+            class="secondary small"
+            :disabled="renaming"
+            @click="cancelRename"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            class="small"
+            :disabled="renaming || !renameValue.trim()"
+          >
+            {{ renaming ? '保存中…' : '保存' }}
+          </button>
+        </div>
+      </form>
+    </div>
+
+    <!-- 移动至目标目录 -->
+    <DiskShareMoveDialog
+      v-model:open="moveOpen"
+      :share-id="shareId"
+      :item="moveTarget"
+      :root-id="moveRoot.id"
+      :root-name="moveRoot.name"
+      :list-way="moveRoot.way"
+      :current-parent-id="currentParentId"
+      @moved="onMoved"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
 import { openUrl } from '@tauri-apps/plugin-opener'
+import { authService } from '../services/auth'
 import {
+  normalizeDiskName,
+  sharedDownloadUrl,
+  sharedPreviewUrl,
   shareInfo,
   type PanShareItem,
 } from '../services/disk-pan'
@@ -169,8 +339,12 @@ import {
   listMyShareChildren,
   normalizeResourceType,
   openSharePage,
+  renameShareItem,
+  shareItemEditUrl,
   type DiskShareResourceItem,
 } from '../services/disk-share-extra'
+import { downloadDiskTree } from '../services/disk-download'
+import DiskShareMoveDialog from './DiskShareMoveDialog.vue'
 
 const props = defineProps<{
   open: boolean
@@ -191,6 +365,23 @@ interface Crumb {
   name: string
 }
 
+interface ShareItemRef {
+  id: string
+  name: string
+  type: 'D' | 'F'
+}
+
+interface DirDownloadState {
+  name: string
+  phase: 'scanning' | 'downloading' | 'done' | 'failed' | 'cancelled'
+  done: number
+  total: number
+  current: string
+  failed: number
+  folder: string
+  error: string
+}
+
 const items = ref<DiskShareResourceItem[]>([])
 const crumbs = ref<Crumb[]>([])
 const loading = ref(false)
@@ -199,6 +390,16 @@ const notice = ref('')
 const actionError = ref('')
 const copying = ref(false)
 const opening = ref(false)
+const rowBusy = ref('')
+const renaming = ref(false)
+const renameTarget = ref<ShareItemRef | null>(null)
+const renameValue = ref('')
+const renameError = ref('')
+const renameInputEl = ref<HTMLInputElement | null>(null)
+const moveOpen = ref(false)
+const moveTarget = ref<ShareItemRef | null>(null)
+const dirDownload = ref<DirDownloadState | null>(null)
+let dirDownloadController: AbortController | null = null
 let openSeq = 0
 
 const shareId = computed(() => String(props.share?.id || '').trim())
@@ -211,11 +412,100 @@ const isShareValid = computed(() => {
   const s = props.share?.status
   return s === undefined || s === 0 || s === -2
 })
-const busy = computed(() => loading.value)
-const actionBusy = computed(() => copying.value || opening.value)
+const dirDownloading = computed(() => {
+  const phase = dirDownload.value?.phase
+  return phase === 'scanning' || phase === 'downloading'
+})
+const actionBusy = computed(
+  () =>
+    copying.value ||
+    opening.value ||
+    renaming.value ||
+    !!rowBusy.value ||
+    dirDownloading.value,
+)
+const busy = computed(() => loading.value || actionBusy.value)
+const opsLocked = computed(() => busy.value || !isShareValid.value)
+
+const dirDownloadPercent = computed(() => {
+  const d = dirDownload.value
+  if (!d) return 0
+  if (d.phase === 'done') return 100
+  if (!d.total) return 0
+  return Math.max(0, Math.min(100, Math.round((d.done / d.total) * 100)))
+})
+
+const dirDownloadStatusText = computed(() => {
+  const d = dirDownload.value
+  if (!d) return ''
+  if (d.phase === 'scanning') return '正在扫描目录…'
+  if (d.phase === 'downloading') return `正在下载 ${d.done} / ${d.total} 个文件`
+  if (d.phase === 'done') return '下载完成'
+  if (d.phase === 'cancelled') return '已取消'
+  return '下载失败'
+})
+
+const moveRoot = computed<{ id: string; name: string; way: 1 | 2 }>(() => {
+  if (shareType.value === 'D') {
+    const rid = String(props.share?.resourceId || '').trim()
+    if (rid) {
+      return {
+        id: rid,
+        name: shareTitle.value || '分享根目录',
+        way: shareWay.value,
+      }
+    }
+  }
+  // 文件分享没有目录树根，退回到个人盘根选择目标目录
+  const uid = String(authService.getCurrentUserId() || '').trim()
+  return { id: uid, name: '个人盘', way: 1 }
+})
+
+const currentParentId = computed(() => {
+  if (crumbs.value.length) {
+    return crumbs.value[crumbs.value.length - 1]!.id
+  }
+  return shareType.value === 'D'
+    ? String(props.share?.resourceId || '').trim()
+    : ''
+})
+
+function errText(error: unknown): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : ''
+  return String(raw || '操作失败').replace(/https?:\/\/[^\s)]+/g, '[请求地址]')
+}
+
+function canDownload(item: DiskShareResourceItem): boolean {
+  return item.permissions?.downloadable !== false
+}
+
+function canPreview(item: DiskShareResourceItem): boolean {
+  return item.permissions?.previewable !== false
+}
+
+function canEdit(item: DiskShareResourceItem): boolean {
+  return item.permissions?.onlineEditable !== false
+}
+
+function itemRef(item: DiskShareResourceItem): ShareItemRef | null {
+  const id = String(item.id || item.resourceId || '').trim()
+  if (!id) return null
+  return {
+    id,
+    name: String(item.name || item.title || id),
+    type: item.type === 'D' ? 'D' : 'F',
+  }
+}
 
 function resetState() {
   openSeq++
+  dirDownloadController?.abort()
+  dirDownloadController = null
   items.value = []
   crumbs.value = []
   loading.value = false
@@ -224,6 +514,14 @@ function resetState() {
   actionError.value = ''
   copying.value = false
   opening.value = false
+  rowBusy.value = ''
+  renaming.value = false
+  renameTarget.value = null
+  renameValue.value = ''
+  renameError.value = ''
+  moveOpen.value = false
+  moveTarget.value = null
+  dirDownload.value = null
 }
 
 async function load() {
@@ -275,7 +573,7 @@ async function load() {
   } catch (e: any) {
     if (seq !== openSeq) return
     items.value = []
-    listError.value = '加载分享内子项失败：' + (e?.message || String(e))
+    listError.value = '加载分享内子项失败：' + errText(e)
   } finally {
     if (seq === openSeq) loading.value = false
   }
@@ -292,8 +590,17 @@ function refresh() {
   })
 }
 
+async function afterMutation(message: string) {
+  notice.value = message
+  actionError.value = ''
+  await load()
+  if (shareId.value) {
+    emit('changed', { shareId: shareId.value, action: 'refresh' })
+  }
+}
+
 function enterDir(item: DiskShareResourceItem) {
-  if (item.type !== 'D' || loading.value) return
+  if (item.type !== 'D' || loading.value || actionBusy.value) return
   const id = String(item.id || item.resourceId || '').trim()
   if (!id) return
   crumbs.value = [
@@ -306,7 +613,7 @@ function enterDir(item: DiskShareResourceItem) {
 }
 
 function goUp() {
-  if (!crumbs.value.length || loading.value) return
+  if (!crumbs.value.length || loading.value || actionBusy.value) return
   crumbs.value = crumbs.value.slice(0, -1)
   notice.value = ''
   actionError.value = ''
@@ -314,7 +621,7 @@ function goUp() {
 }
 
 function gotoCrumb(index: number) {
-  if (loading.value) return
+  if (loading.value || actionBusy.value) return
   if (index < 0) crumbs.value = []
   else crumbs.value = crumbs.value.slice(0, index + 1)
   notice.value = ''
@@ -400,7 +707,7 @@ async function copyShareLink() {
     }
     emit('changed', { shareId: shareId.value, action: 'copy-link' })
   } catch (e: any) {
-    actionError.value = '复制链接失败：' + (e?.message || String(e))
+    actionError.value = '复制链接失败：' + errText(e)
   } finally {
     copying.value = false
   }
@@ -418,9 +725,320 @@ async function openShareInBrowser() {
     notice.value = '已在系统浏览器打开分享页'
     emit('changed', { shareId: shareId.value, action: 'open-page' })
   } catch (e: any) {
-    actionError.value = '打开分享页失败：' + (e?.message || String(e))
+    actionError.value = '打开分享页失败：' + errText(e)
   } finally {
     opening.value = false
+  }
+}
+
+async function downloadItem(item: DiskShareResourceItem) {
+  if (busy.value) return
+  if (!isShareValid.value) {
+    actionError.value = '该分享已过期或失效，无法下载'
+    return
+  }
+  if (!canDownload(item)) {
+    actionError.value = '该资源没有下载权限'
+    return
+  }
+  const target = itemRef(item)
+  if (!target) {
+    actionError.value = '缺少资源 ID'
+    return
+  }
+  const id = shareId.value
+  if (!id) {
+    actionError.value = '缺少分享 ID'
+    return
+  }
+  notice.value = ''
+  actionError.value = ''
+  if (target.type === 'D') {
+    await startDirDownload(target)
+    return
+  }
+  rowBusy.value = `download:${target.id}`
+  try {
+    const url = await sharedDownloadUrl(target.id, id)
+    if (!url) throw new Error('服务端未返回下载地址')
+    await openUrl(url)
+    notice.value = `已开始下载「${target.name}」`
+  } catch (e: any) {
+    actionError.value = '下载失败：' + errText(e)
+  } finally {
+    rowBusy.value = ''
+  }
+}
+
+async function previewItem(item: DiskShareResourceItem) {
+  if (busy.value) return
+  if (!isShareValid.value) {
+    actionError.value = '该分享已过期或失效，无法预览'
+    return
+  }
+  if (!canPreview(item)) {
+    actionError.value = '该文件没有预览权限'
+    return
+  }
+  const target = itemRef(item)
+  if (!target || target.type === 'D') return
+  const id = shareId.value
+  if (!id) {
+    actionError.value = '缺少分享 ID'
+    return
+  }
+  notice.value = ''
+  actionError.value = ''
+  rowBusy.value = `preview:${target.id}`
+  try {
+    const url = await sharedPreviewUrl(target.id, id)
+    if (!url) throw new Error('服务端未返回预览地址')
+    await openUrl(url)
+    notice.value = `已打开预览「${target.name}」`
+  } catch (e: any) {
+    actionError.value = '预览失败：' + errText(e)
+  } finally {
+    rowBusy.value = ''
+  }
+}
+
+async function editItem(item: DiskShareResourceItem) {
+  if (busy.value) return
+  if (!isShareValid.value) {
+    actionError.value = '该分享已过期或失效，无法在线编辑'
+    return
+  }
+  if (!canEdit(item)) {
+    actionError.value = '该文件没有在线编辑权限'
+    return
+  }
+  const target = itemRef(item)
+  if (!target || target.type === 'D') return
+  const id = shareId.value
+  if (!id) {
+    actionError.value = '缺少分享 ID'
+    return
+  }
+  notice.value = ''
+  actionError.value = ''
+  rowBusy.value = `edit:${target.id}`
+  let url = ''
+  try {
+    url = await shareItemEditUrl(id, target.id)
+  } catch (e: any) {
+    actionError.value = '获取在线编辑地址失败：' + errText(e)
+    rowBusy.value = ''
+    return
+  }
+  try {
+    await openUrl(url)
+    notice.value = `已打开在线编辑「${target.name}」`
+    emit('changed', { shareId: id, action: 'refresh' })
+  } catch (e: any) {
+    actionError.value = '打开在线编辑失败：' + errText(e)
+  } finally {
+    rowBusy.value = ''
+  }
+}
+
+function openRename(item: DiskShareResourceItem) {
+  if (busy.value) return
+  if (!isShareValid.value) {
+    actionError.value = '该分享已过期或失效，无法重命名'
+    return
+  }
+  const target = itemRef(item)
+  if (!target) {
+    actionError.value = '缺少资源 ID'
+    return
+  }
+  notice.value = ''
+  actionError.value = ''
+  renameError.value = ''
+  renameTarget.value = target
+  renameValue.value = target.name
+  void nextTick(() => {
+    renameInputEl.value?.focus()
+    renameInputEl.value?.select()
+  })
+}
+
+function cancelRename() {
+  if (renaming.value) return
+  renameTarget.value = null
+  renameValue.value = ''
+  renameError.value = ''
+}
+
+async function submitRename() {
+  const target = renameTarget.value
+  if (!target || renaming.value) return
+  const id = shareId.value
+  if (!id) {
+    renameError.value = '缺少分享 ID'
+    return
+  }
+  if (!isShareValid.value) {
+    renameError.value = '该分享已过期或失效，无法重命名'
+    return
+  }
+  let nextName = ''
+  try {
+    nextName = normalizeDiskName(renameValue.value)
+  } catch (e: any) {
+    renameError.value = errText(e)
+    return
+  }
+  if (nextName === target.name.trim()) {
+    renameError.value = '新名称与原名称相同'
+    return
+  }
+  renameError.value = ''
+  renaming.value = true
+  try {
+    await renameShareItem(id, target, nextName)
+    const oldName = target.name
+    renameTarget.value = null
+    renameValue.value = ''
+    await afterMutation(`已将「${oldName}」重命名为「${nextName}」`)
+  } catch (e: any) {
+    renameError.value = errText(e)
+  } finally {
+    renaming.value = false
+  }
+}
+
+function openMove(item: DiskShareResourceItem) {
+  if (busy.value) return
+  if (!isShareValid.value) {
+    actionError.value = '该分享已过期或失效，无法移动'
+    return
+  }
+  const target = itemRef(item)
+  if (!target) {
+    actionError.value = '缺少资源 ID'
+    return
+  }
+  notice.value = ''
+  actionError.value = ''
+  moveTarget.value = target
+  moveOpen.value = true
+}
+
+function onMoved(payload: {
+  shareId: string
+  targetId: string
+  targetName: string
+}) {
+  moveOpen.value = false
+  const name = moveTarget.value?.name || ''
+  void afterMutation(`已移动「${name}」到「${payload.targetName}」`)
+}
+
+async function startDirDownload(target: ShareItemRef) {
+  if (dirDownloadController) {
+    actionError.value = '已有目录正在下载，请等待完成或先取消'
+    return
+  }
+  const id = shareId.value
+  if (!id) {
+    actionError.value = '缺少分享 ID'
+    return
+  }
+  notice.value = ''
+  actionError.value = ''
+  dirDownload.value = {
+    name: target.name,
+    phase: 'scanning',
+    done: 0,
+    total: 0,
+    current: '',
+    failed: 0,
+    folder: '',
+    error: '',
+  }
+  const state = dirDownload.value
+  const controller = new AbortController()
+  dirDownloadController = controller
+  try {
+    const result = await downloadDiskTree(
+      { id: target.id, name: target.name },
+      {
+        shareId: id,
+        signal: controller.signal,
+        onFound: (total) => {
+          state.phase = 'downloading'
+          state.total = total
+        },
+        onProgress: (progress) => {
+          state.done = progress.done
+          state.current = progress.current
+          state.failed = progress.failed
+        },
+      },
+    )
+    state.folder = result.folder
+    state.done = result.files
+    state.failed = result.failed.length
+    state.current = ''
+    if (result.failed.length && !result.files) {
+      state.phase = 'failed'
+      state.error = result.failed[0]!.error
+      actionError.value = '目录下载失败：' + result.failed[0]!.error
+    } else {
+      state.phase = 'done'
+      const failText = result.failed.length
+        ? `，失败 ${result.failed.length} 个`
+        : ''
+      notice.value = `目录「${target.name}」下载完成：成功 ${result.files} 个文件${failText}`
+      if (result.failed.length) {
+        const brief = result.failed
+          .slice(0, 3)
+          .map((f) => `${f.name}（${f.error}）`)
+          .join('；')
+        actionError.value = `部分文件下载失败：${brief}${
+          result.failed.length > 3 ? ' 等' : ''
+        }`
+      }
+    }
+  } catch (e: any) {
+    const message = errText(e)
+    if (
+      controller.signal.aborted ||
+      message.includes('下载已取消') ||
+      message.includes('账号已切换')
+    ) {
+      state.phase = 'cancelled'
+      notice.value = `已取消下载目录「${target.name}」`
+    } else {
+      state.phase = 'failed'
+      state.error = message
+      actionError.value = '目录下载失败：' + message
+    }
+  } finally {
+    if (dirDownloadController === controller) {
+      dirDownloadController = null
+    }
+  }
+}
+
+function cancelDirDownload() {
+  dirDownloadController?.abort()
+}
+
+function dismissDirDownload() {
+  if (dirDownloading.value) return
+  dirDownload.value = null
+}
+
+async function openDownloadFolder() {
+  const folder = dirDownload.value?.folder
+  if (!folder) return
+  actionError.value = ''
+  try {
+    await invoke('download_open_folder', { subdir: folder })
+  } catch (e: any) {
+    actionError.value = '打开下载目录失败：' + errText(e)
   }
 }
 
@@ -459,7 +1077,7 @@ function fmtTime(value?: number | string | null): string {
 }
 
 function close() {
-  if (loading.value || actionBusy.value) return
+  if (busy.value) return
   emit('update:open', false)
 }
 
@@ -478,6 +1096,8 @@ watch(
 
 onBeforeUnmount(() => {
   openSeq++
+  dirDownloadController?.abort()
+  dirDownloadController = null
 })
 </script>
 
@@ -489,7 +1109,7 @@ onBeforeUnmount(() => {
   padding: 24px;
 }
 .items-dialog {
-  width: min(760px, 100%); max-height: min(88vh, 800px); overflow-y: auto;
+  width: min(960px, 100%); max-height: min(88vh, 840px); overflow-y: auto;
   padding: 22px 24px; background: var(--surface); border-radius: 12px;
   box-shadow: var(--shadow-2);
   display: flex; flex-direction: column; gap: 14px;
@@ -559,10 +1179,10 @@ onBeforeUnmount(() => {
   border: 1px solid var(--divider); border-radius: 8px;
   overflow-x: auto;
 }
-.items-table { min-width: 560px; }
+.items-table { min-width: 820px; }
 .items-row {
   display: grid;
-  grid-template-columns: minmax(160px, 1.8fr) 72px 92px 150px 76px;
+  grid-template-columns: minmax(150px, 1.5fr) 60px 84px 140px minmax(320px, 1.9fr);
   align-items: center; gap: 10px;
   padding: 8px 12px;
 }
@@ -577,7 +1197,36 @@ onBeforeUnmount(() => {
 .col-name { display: flex; align-items: center; gap: 6px; }
 .item-icon { flex: none; }
 .name-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.col-ops { display: flex; justify-content: flex-end; gap: 6px; overflow: visible; }
+.col-ops {
+  display: flex; justify-content: flex-end; align-items: center;
+  flex-wrap: wrap; gap: 4px 6px;
+  overflow: visible; white-space: normal;
+}
+.items-row .small.op-btn { padding: 3px 8px; font-size: 12px; }
+
+.download-box {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--divider); border-radius: 8px;
+  background: var(--bg-subtle);
+}
+.download-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  font-weight: 600;
+}
+.download-meta {
+  display: flex; flex-direction: column; gap: 2px;
+  word-break: break-all;
+}
+.download-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.progress-track {
+  height: 8px; border-radius: 999px;
+  background: var(--surface-2); overflow: hidden;
+}
+.progress-fill {
+  height: 100%; border-radius: 999px;
+  background: var(--primary); transition: width 0.2s;
+}
 
 .hint { color: var(--text-muted); font-size: 12px; line-height: 1.6; }
 .items-error {
@@ -596,4 +1245,32 @@ onBeforeUnmount(() => {
   padding-top: 12px; border-top: 1px solid var(--divider);
 }
 .items-dialog .small { padding: 6px 14px; font-size: 12px; }
+
+.sub-mask {
+  position: fixed; inset: 0; z-index: 70;
+  background: var(--overlay);
+  display: flex; align-items: center; justify-content: center;
+  padding: 24px;
+}
+.sub-dialog {
+  width: min(420px, 100%);
+  padding: 18px 20px; background: var(--surface); border-radius: 12px;
+  box-shadow: var(--shadow-2);
+  display: flex; flex-direction: column; gap: 12px;
+  font-size: 13px;
+}
+.sub-dialog h4 { font-size: 15px; font-weight: 600; }
+.rename-old {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.rename-input {
+  width: 100%; padding: 8px 10px;
+  border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); color: var(--text);
+  font-size: 13px; outline: none;
+}
+.rename-input:focus { border-color: var(--primary); }
+.rename-input:disabled { opacity: 0.65; }
+.sub-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.sub-dialog .small { padding: 6px 14px; font-size: 12px; }
 </style>
