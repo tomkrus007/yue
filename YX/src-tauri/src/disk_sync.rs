@@ -29,7 +29,8 @@ const CONFLICT_DIR: &str = ".yx-conflict";
 /// 未完成分片临时文件后缀。
 const PART_SUFFIX: &str = ".yx-sync-part";
 const VALID_STATUSES: [&str; 5] = ["idle", "syncing", "paused", "error", "abandoned"];
-const VALID_POLICIES: [&str; 2] = ["backup_and_overwrite", "skip"];
+const VALID_POLICIES: [&str; 3] = ["backup_and_overwrite", "skip", "local_overwrite_cloud"];
+const VALID_MODES: [&str; 2] = ["download_only", "bidirectional"];
 /// 默认忽略规则：分号/逗号分隔的后缀、`~$` 前缀或通配符（`*`/`?`）。
 const DEFAULT_IGNORE_PATTERNS: &str = ".DS_Store;.saving;.partial;.download;.tmp;~$";
 
@@ -119,6 +120,8 @@ pub struct SyncTaskPatch {
     #[serde(default)]
     pub conflict_policy: Option<String>,
     #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
     pub local_name: Option<String>,
     #[serde(default)]
     pub ignore_patterns: Option<String>,
@@ -189,6 +192,40 @@ pub enum SyncAction {
         #[serde(default, rename = "remoteId", alias = "remote_id")]
         remote_id: Option<String>,
     },
+    UploadNewFile {
+        #[serde(rename = "relPath", alias = "rel_path")]
+        rel_path: String,
+        #[serde(default)]
+        size: Option<i64>,
+        #[serde(default, rename = "localMtime", alias = "local_mtime")]
+        local_mtime: Option<i64>,
+    },
+    UploadReplaceFile {
+        #[serde(rename = "relPath", alias = "rel_path")]
+        rel_path: String,
+        #[serde(rename = "remoteId", alias = "remote_id")]
+        remote_id: String,
+        #[serde(default)]
+        size: Option<i64>,
+        #[serde(default, rename = "localMtime", alias = "local_mtime")]
+        local_mtime: Option<i64>,
+    },
+    DeleteRemote {
+        #[serde(rename = "relPath", alias = "rel_path")]
+        rel_path: String,
+        #[serde(rename = "remoteId", alias = "remote_id")]
+        remote_id: String,
+    },
+    DeleteRemoteDir {
+        #[serde(rename = "relPath", alias = "rel_path")]
+        rel_path: String,
+        #[serde(rename = "remoteId", alias = "remote_id")]
+        remote_id: String,
+    },
+    CreateRemoteDir {
+        #[serde(rename = "relPath", alias = "rel_path")]
+        rel_path: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,9 +253,19 @@ pub struct SyncPlan {
     pub actions: Vec<SyncAction>,
     pub conflicts: Vec<SyncConflict>,
     pub download_count: usize,
+    pub upload_count: usize,
+    pub remote_delete_count: usize,
     pub unchanged_count: usize,
     pub filtered_count: usize,
     pub filtered: Vec<SyncFilteredItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconcileResult {
+    pub task_id: String,
+    pub entry_count: usize,
+    pub removed_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -414,6 +461,7 @@ impl DiskSyncDb {
         task_id: &str,
         status: &str,
         conflict_policy: &str,
+        mode: &str,
         local_path: &str,
         ignore_patterns: &str,
         max_file_size_mb: Option<f64>,
@@ -421,13 +469,14 @@ impl DiskSyncDb {
         let conn = self.lock()?;
         conn.execute(
             "UPDATE sync_tasks
-                SET status = ?2, conflict_policy = ?3, local_path = ?4,
-                    ignore_patterns = ?5, max_file_size_mb = ?6
+                SET status = ?2, conflict_policy = ?3, mode = ?4, local_path = ?5,
+                    ignore_patterns = ?6, max_file_size_mb = ?7
               WHERE id = ?1",
             params![
                 task_id,
                 status,
                 conflict_policy,
+                mode,
                 local_path,
                 ignore_patterns,
                 max_file_size_mb
@@ -692,9 +741,108 @@ impl DiskSyncDb {
         tx.commit().map_err(|_| "提交同步条目路径失败")?;
         Ok(())
     }
+
+    /// reconcile 写入用：先清掉同 rel_path 但 remote_id 不同的旧条目，再按 remote_id upsert。
+    #[allow(clippy::too_many_arguments)]
+    fn apply_reconcile(
+        &self,
+        task_id: &str,
+        desired: &[ReconcileEntry],
+        present_ids: &HashSet<String>,
+    ) -> Result<(usize, usize), String> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|_| "更新同步条目失败")?;
+        let now = now_millis();
+        let mut removed_count = 0usize;
+        for item in desired {
+            removed_count += tx
+                .execute(
+                    "DELETE FROM sync_entries
+                      WHERE task_id = ?1 AND rel_path = ?2 AND remote_id <> ?3",
+                    params![task_id, item.rel_path, item.remote_id],
+                )
+                .map_err(|_| "清理旧同步条目失败")?;
+            tx.execute(
+                "INSERT INTO sync_entries
+                   (task_id, remote_id, parent_remote_id, rel_path, item_type, size,
+                    remote_updated_at, synced_updated_at, local_mtime, local_size,
+                    local_hash, state, last_error, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 'synced', NULL, ?11)
+                 ON CONFLICT(task_id, remote_id) DO UPDATE SET
+                   parent_remote_id = excluded.parent_remote_id,
+                   rel_path = excluded.rel_path,
+                   item_type = excluded.item_type,
+                   size = excluded.size,
+                   remote_updated_at = excluded.remote_updated_at,
+                   synced_updated_at = excluded.synced_updated_at,
+                   local_mtime = excluded.local_mtime,
+                   local_size = excluded.local_size,
+                   local_hash = NULL,
+                   state = 'synced',
+                   last_error = NULL,
+                   updated_at = excluded.updated_at",
+                params![
+                    task_id,
+                    item.remote_id,
+                    item.parent_remote_id,
+                    item.rel_path,
+                    item.item_type,
+                    item.size,
+                    item.remote_updated_at,
+                    item.synced_updated_at,
+                    item.local_mtime,
+                    item.local_size,
+                    now,
+                ],
+            )
+            .map_err(|e| db_entry_error(e, "保存同步条目失败"))?;
+        }
+        let existing: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT remote_id FROM sync_entries WHERE task_id = ?1")
+                .map_err(|_| "读取同步条目失败")?;
+            let rows = stmt
+                .query_map(params![task_id], |row| row.get::<_, String>(0))
+                .map_err(|_| "读取同步条目失败")?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|_| "读取同步条目失败")?
+        };
+        for remote_id in existing {
+            if !present_ids.contains(&remote_id) {
+                removed_count += tx
+                    .execute(
+                        "DELETE FROM sync_entries WHERE task_id = ?1 AND remote_id = ?2",
+                        params![task_id, remote_id],
+                    )
+                    .map_err(|_| "清理同步条目失败")?;
+            }
+        }
+        let entry_count: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM sync_entries WHERE task_id = ?1",
+                params![task_id],
+                |row| row.get(0),
+            )
+            .map_err(|_| "统计同步条目失败")?;
+        tx.commit().map_err(|_| "提交同步条目失败")?;
+        Ok((entry_count.max(0) as usize, removed_count))
+    }
+}
+
+struct ReconcileEntry {
+    remote_id: String,
+    parent_remote_id: Option<String>,
+    rel_path: String,
+    item_type: String,
+    size: Option<i64>,
+    remote_updated_at: Option<i64>,
+    synced_updated_at: Option<i64>,
+    local_mtime: Option<i64>,
+    local_size: Option<i64>,
 }
 
 fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncTask> {
+    let mode: String = row.get(7)?;
     Ok(SyncTask {
         id: row.get(0)?,
         account_id: row.get(1)?,
@@ -703,7 +851,11 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncTask> {
         dir_name: row.get(4)?,
         server_label: row.get(5)?,
         local_path: row.get(6)?,
-        mode: row.get(7)?,
+        mode: if mode.trim().is_empty() {
+            "download_only".into()
+        } else {
+            mode
+        },
         conflict_policy: row.get(8)?,
         ignore_patterns: row.get(9)?,
         max_file_size_mb: row.get(10)?,
@@ -1277,6 +1429,22 @@ fn normalize_ignore_patterns(raw: Option<String>) -> Result<String, String> {
     }
 }
 
+fn normalize_mode(raw: Option<String>) -> Result<String, String> {
+    match raw {
+        None => Ok("download_only".to_string()),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Ok("download_only".to_string());
+            }
+            if !VALID_MODES.contains(&trimmed) {
+                return Err("同步模式无效".into());
+            }
+            Ok(trimmed.to_string())
+        }
+    }
+}
+
 fn normalize_max_file_size_mb(value: Option<f64>) -> Result<Option<f64>, String> {
     match value {
         None => Ok(None),
@@ -1288,6 +1456,7 @@ fn normalize_max_file_size_mb(value: Option<f64>) -> Result<Option<f64>, String>
     }
 }
 
+#[allow(dead_code)]
 fn create_task_core(
     db: &DiskSyncDb,
     account_id: &str,
@@ -1310,7 +1479,7 @@ fn create_task_core(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 fn create_task_core_with_options(
     db: &DiskSyncDb,
     account_id: &str,
@@ -1321,6 +1490,33 @@ fn create_task_core_with_options(
     base_dir: &Path,
     ignore_patterns: Option<String>,
     max_file_size_mb: Option<f64>,
+) -> Result<SyncTask, String> {
+    create_task_core_with_mode(
+        db,
+        account_id,
+        drive_kind,
+        dir_id,
+        dir_name,
+        server_label,
+        base_dir,
+        ignore_patterns,
+        max_file_size_mb,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_task_core_with_mode(
+    db: &DiskSyncDb,
+    account_id: &str,
+    drive_kind: &str,
+    dir_id: &str,
+    dir_name: &str,
+    server_label: &str,
+    base_dir: &Path,
+    ignore_patterns: Option<String>,
+    max_file_size_mb: Option<f64>,
+    mode: Option<String>,
 ) -> Result<SyncTask, String> {
     let account_id = account_id.trim();
     if account_id.is_empty() {
@@ -1376,6 +1572,7 @@ fn create_task_core_with_options(
     cleanup_stale_dir(&local_path);
     let ignore_patterns = normalize_ignore_patterns(ignore_patterns)?;
     let max_file_size_mb = normalize_max_file_size_mb(max_file_size_mb)?;
+    let mode = normalize_mode(mode)?;
     let task = SyncTask {
         id: gen_id("ds"),
         account_id: account_id.to_string(),
@@ -1384,7 +1581,7 @@ fn create_task_core_with_options(
         dir_name: cleaned_name,
         server_label: server_label.to_string(),
         local_path: local_path.to_string_lossy().into_owned(),
-        mode: "download_only".into(),
+        mode,
         conflict_policy: "backup_and_overwrite".into(),
         ignore_patterns,
         max_file_size_mb,
@@ -1420,6 +1617,7 @@ pub fn disk_sync_add_task(
     dir_name: String,
     server_label: String,
     base_dir: Option<String>,
+    mode: Option<String>,
     ignore_patterns: Option<String>,
     max_file_size_mb: Option<f64>,
 ) -> Result<SyncTask, String> {
@@ -1431,7 +1629,7 @@ pub fn disk_sync_add_task(
         Some(value) => PathBuf::from(value),
         None => crate::store_download::download_dir(&app, config.inner()),
     };
-    create_task_core_with_options(
+    create_task_core_with_mode(
         db.inner(),
         &account_id,
         &drive_kind,
@@ -1441,6 +1639,7 @@ pub fn disk_sync_add_task(
         &base,
         ignore_patterns,
         max_file_size_mb,
+        mode,
     )
 }
 
@@ -1467,6 +1666,14 @@ fn update_task_core(
             return Err("冲突策略无效".into());
         }
         policy = value.to_string();
+    }
+    let mut mode = task.mode.clone();
+    if let Some(value) = patch.mode.as_deref() {
+        let trimmed = value.trim();
+        if !VALID_MODES.contains(&trimmed) {
+            return Err("同步模式无效".into());
+        }
+        mode = trimmed.to_string();
     }
     let mut ignore_patterns = task.ignore_patterns.clone();
     if let Some(value) = patch.ignore_patterns {
@@ -1532,6 +1739,7 @@ fn update_task_core(
         &task.id,
         &status,
         &policy,
+        &mode,
         &local_path,
         &ignore_patterns,
         max_file_size_mb,
@@ -1971,6 +2179,15 @@ fn action_kind_and_path(action: &SyncAction) -> (&'static str, String) {
         SyncAction::RenameLocal { to_rel, .. } => ("rename_local", to_rel.clone()),
         SyncAction::DeleteLocal { rel_path, .. } => ("delete_local", rel_path.clone()),
         SyncAction::RemoveLocalDir { rel_path, .. } => ("remove_local_dir", rel_path.clone()),
+        SyncAction::UploadNewFile { rel_path, .. } => ("upload_new_file", rel_path.clone()),
+        SyncAction::UploadReplaceFile { rel_path, .. } => {
+            ("upload_replace_file", rel_path.clone())
+        }
+        SyncAction::DeleteRemote { rel_path, .. } => ("delete_remote", rel_path.clone()),
+        SyncAction::DeleteRemoteDir { rel_path, .. } => {
+            ("delete_remote_dir", rel_path.clone())
+        }
+        SyncAction::CreateRemoteDir { rel_path } => ("create_remote_dir", rel_path.clone()),
     }
 }
 
@@ -1981,6 +2198,11 @@ fn action_path(action: &SyncAction) -> &str {
         SyncAction::RenameLocal { to_rel, .. } => to_rel,
         SyncAction::DeleteLocal { rel_path, .. } => rel_path,
         SyncAction::RemoveLocalDir { rel_path, .. } => rel_path,
+        SyncAction::UploadNewFile { rel_path, .. } => rel_path,
+        SyncAction::UploadReplaceFile { rel_path, .. } => rel_path,
+        SyncAction::DeleteRemote { rel_path, .. } => rel_path,
+        SyncAction::DeleteRemoteDir { rel_path, .. } => rel_path,
+        SyncAction::CreateRemoteDir { rel_path } => rel_path,
     }
 }
 
@@ -1994,6 +2216,1002 @@ fn download_action(node: &RemoteNode, backup_existing: bool) -> SyncAction {
     }
 }
 
+#[derive(Debug, Clone)]
+struct LocalFileMeta {
+    size: i64,
+    mtime: Option<i64>,
+    filtered: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct LocalTree {
+    files: HashMap<String, LocalFileMeta>,
+    dirs: HashMap<String, usize>,
+}
+
+fn scan_local_tree(task: &SyncTask, root: &Path) -> Result<LocalTree, String> {
+    let mut out = LocalTree::default();
+    match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err("本地同步目录不能是符号链接".into());
+        }
+        Ok(meta) if meta.is_dir() => {
+            walk_local_tree(task, root, "", 0, &mut out)?;
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+fn walk_local_tree(
+    task: &SyncTask,
+    dir: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    out: &mut LocalTree,
+) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err("读取本地同步目录失败".into()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|_| "读取本地同步目录失败".to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if rel_prefix.is_empty() && name == CONFLICT_DIR {
+            continue;
+        }
+        if name.is_empty() || name == "." || name == ".." || name.ends_with(PART_SUFFIX) {
+            continue;
+        }
+        // 本地文件名必须能通过路径安全校验（与远端 safe_name 规则一致）。
+        if safe_name(&name) != name {
+            continue;
+        }
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let next_depth = depth + 1;
+        if next_depth > MAX_REL_DEPTH {
+            continue;
+        }
+        let meta = match std::fs::symlink_metadata(entry.path()) {
+            Ok(meta) => meta,
+            Err(_) => continue,
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            out.dirs.insert(rel.clone(), next_depth);
+            walk_local_tree(task, &entry.path(), &rel, next_depth, out)?;
+        } else if meta.is_file() {
+            let size = meta.len() as i64;
+            let filtered = filter_skip_reason(task, &name, Some(size));
+            out.files.insert(
+                rel,
+                LocalFileMeta {
+                    size,
+                    mtime: mtime_millis(&meta),
+                    filtered,
+                },
+            );
+        }
+    }
+    Ok(())
+}
+
+enum LocalDirState {
+    Missing,
+    Present,
+    Blocked(String),
+}
+
+fn local_dir_state(root: &Path, rel: &str) -> LocalDirState {
+    let Ok(segments) = validate_rel_path(rel) else {
+        return LocalDirState::Blocked("同步路径无效".into());
+    };
+    let mut current = root.to_path_buf();
+    for (index, segment) in segments.iter().enumerate() {
+        current.push(segment);
+        let last = index + 1 == segments.len();
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return LocalDirState::Blocked("本地路径包含符号链接".into());
+                }
+                if last {
+                    if meta.is_dir() {
+                        return LocalDirState::Present;
+                    }
+                    return LocalDirState::Blocked("本地同名文件已存在".into());
+                }
+                if !meta.is_dir() {
+                    return LocalDirState::Blocked("本地路径的上级不是目录".into());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return LocalDirState::Missing;
+            }
+            Err(_) => return LocalDirState::Blocked("读取本地目录状态失败".into()),
+        }
+    }
+    LocalDirState::Missing
+}
+
+fn rel_under_any(rel: &str, roots: &[String]) -> bool {
+    roots
+        .iter()
+        .any(|root| rel == root || rel.starts_with(&format!("{root}/")))
+}
+
+fn rel_under_rel_set(rel: &str, dirs: &HashSet<String>) -> bool {
+    dirs.iter()
+        .any(|root| rel == root || rel.starts_with(&format!("{root}/")))
+}
+
+fn ancestor_dirs_of(rel: &str) -> Vec<String> {
+    let segments: Vec<&str> = rel.split('/').collect();
+    let mut out = Vec::new();
+    let mut current = String::new();
+    for (index, segment) in segments.iter().enumerate() {
+        if index + 1 == segments.len() {
+            break;
+        }
+        if index > 0 {
+            current.push('/');
+        }
+        current.push_str(segment);
+        out.push(current.clone());
+    }
+    out
+}
+
+/// 远端变更判断：文件比较 size + updatedAt；远端 updatedAt 缺失时保守只按 size 比较。
+/// 目录多数无可靠元数据，仅在双方都有时间戳时比较时间戳，否则视为未变。
+fn remote_changed(node: &RemoteNode, entry: &SyncEntry) -> bool {
+    if entry.item_type == "D" {
+        return match (node.updated_at, entry.synced_updated_at) {
+            (Some(remote), Some(synced)) => remote != synced,
+            _ => false,
+        };
+    }
+    let size_differs = entry.size != node.size;
+    match node.updated_at {
+        None => size_differs,
+        Some(remote) => match entry.synced_updated_at {
+            Some(synced) => remote != synced || size_differs,
+            None => true,
+        },
+    }
+}
+
+fn local_size_mtime(root: &Path, rel: &str, local: &LocalTree) -> (Option<i64>, Option<i64>) {
+    if let Some(meta) = local.files.get(rel) {
+        return (Some(meta.size), meta.mtime);
+    }
+    let path = root.join(rel);
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+            (Some(meta.len() as i64), mtime_millis(&meta))
+        }
+        _ => (None, None),
+    }
+}
+
+fn local_file_filtered(local: &LocalTree, rel: &str) -> bool {
+    local
+        .files
+        .get(rel)
+        .is_some_and(|meta| meta.filtered.is_some())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_remote_dir_chain(
+    rel_path: &str,
+    include_self: bool,
+    active_dir_by_rel: &HashMap<&str, &RemoteNode>,
+    active_file_by_rel: &HashMap<&str, &RemoteNode>,
+    filtered_rels: &HashSet<String>,
+    skipped_dir_rels: &HashSet<String>,
+    created: &mut HashSet<String>,
+    out: &mut Vec<SyncAction>,
+) -> bool {
+    let segments: Vec<&str> = rel_path.split('/').collect();
+    let count = if include_self {
+        segments.len()
+    } else {
+        segments.len().saturating_sub(1)
+    };
+    let mut current = String::new();
+    for (index, segment) in segments.iter().take(count).enumerate() {
+        if index > 0 {
+            current.push('/');
+        }
+        current.push_str(segment);
+        if active_dir_by_rel.contains_key(current.as_str()) {
+            continue;
+        }
+        if active_file_by_rel.contains_key(current.as_str())
+            || filtered_rels.contains(&current)
+            || skipped_dir_rels.contains(&current)
+        {
+            return false;
+        }
+        if created.insert(current.clone()) {
+            out.push(SyncAction::CreateRemoteDir {
+                rel_path: current.clone(),
+            });
+        }
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subtree_remote_changed(
+    dir_node: &RemoteNode,
+    dir_entry: &SyncEntry,
+    tree: &RemoteTree,
+    entries: &[SyncEntry],
+    entries_by_id: &HashMap<String, SyncEntry>,
+    old_dir_rel: &str,
+) -> bool {
+    // 远端目录自身被重命名/移动也视为远端变化。
+    if dir_node.rel_path != old_dir_rel {
+        return true;
+    }
+    let prefix = format!("{}/", dir_node.rel_path);
+    for node in &tree.active {
+        if node.id == dir_node.id || !node.rel_path.starts_with(&prefix) {
+            continue;
+        }
+        match entries_by_id.get(&node.id) {
+            Some(ent) => {
+                if ent.rel_path != node.rel_path || remote_changed(node, ent) {
+                    return true;
+                }
+            }
+            None => return true,
+        }
+    }
+    for ent in entries {
+        if ent.remote_id == dir_entry.remote_id || !ent.rel_path.starts_with(&prefix) {
+            continue;
+        }
+        if tree.present_ids.contains(&ent.remote_id) {
+            continue;
+        }
+        if entry_under_skipped(
+            ent,
+            entries_by_id,
+            &tree.skipped_ids,
+            &tree.skipped_dir_rels,
+        ) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn prepare_plan_bidirectional(
+    task: &SyncTask,
+    entries: Vec<SyncEntry>,
+    tree: RemoteTree,
+) -> Result<SyncPlan, String> {
+    let root = PathBuf::from(&task.local_path);
+    let local = scan_local_tree(task, &root)?;
+    let entries_by_id: HashMap<String, SyncEntry> = entries
+        .iter()
+        .cloned()
+        .map(|entry| (entry.remote_id.clone(), entry))
+        .collect();
+    let entries_by_rel: HashMap<String, SyncEntry> = entries
+        .iter()
+        .cloned()
+        .map(|entry| (entry.rel_path.clone(), entry))
+        .collect();
+    let policy = task.conflict_policy.as_str();
+    let filtered = tree.filtered.clone();
+    let filtered_count = filtered.len();
+    let mut filtered_rels: HashSet<String> =
+        filtered.iter().map(|item| item.rel_path.clone()).collect();
+    for (rel, meta) in &local.files {
+        if meta.filtered.is_some() {
+            filtered_rels.insert(rel.clone());
+        }
+    }
+
+    let mut active_files: Vec<&RemoteNode> = tree
+        .active
+        .iter()
+        .filter(|node| node.item_type == "F")
+        .collect();
+    active_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    let mut active_dirs: Vec<&RemoteNode> = tree
+        .active
+        .iter()
+        .filter(|node| node.item_type == "D")
+        .collect();
+    active_dirs.sort_by(|a, b| {
+        a.depth
+            .cmp(&b.depth)
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    let active_file_by_rel: HashMap<&str, &RemoteNode> = active_files
+        .iter()
+        .map(|node| (node.rel_path.as_str(), *node))
+        .collect();
+    let active_dir_by_rel: HashMap<&str, &RemoteNode> = active_dirs
+        .iter()
+        .map(|node| (node.rel_path.as_str(), *node))
+        .collect();
+
+    let mut local_early: Vec<SyncAction> = Vec::new();
+    let mut local_dir_actions: Vec<SyncAction> = Vec::new();
+    let mut local_file_renames: Vec<SyncAction> = Vec::new();
+    let mut create_remote_dirs: Vec<SyncAction> = Vec::new();
+    let mut created_remote_dirs: HashSet<String> = HashSet::new();
+    let mut uploads: Vec<SyncAction> = Vec::new();
+    let mut remote_delete_files: Vec<SyncAction> = Vec::new();
+    let mut remote_delete_dirs: Vec<SyncAction> = Vec::new();
+    let mut downloads: Vec<SyncAction> = Vec::new();
+    let mut conflicts: Vec<SyncConflict> = Vec::new();
+    let mut download_count = 0usize;
+    let mut upload_count = 0usize;
+    let mut remote_delete_count = 0usize;
+    let mut unchanged_count = 0usize;
+    let mut renames: Vec<(String, String)> = Vec::new();
+
+    // 0. 预判「本地整个目录缺失 + 远端目录内也发生变化」的冲突根：
+    //    - backup_and_overwrite：云端胜，恢复本地目录/文件，不删除远端；
+    //    - skip：跳过，不删除远端也不恢复；
+    //    - local_overwrite_cloud：本地胜，沿用远端删除传播。
+    let mut restore_roots: Vec<String> = Vec::new();
+    let mut skip_roots: Vec<String> = Vec::new();
+    let mut conflict_roots: Vec<String> = Vec::new();
+    for node in &active_dirs {
+        let Some(entry) = entries_by_id.get(&node.id) else {
+            continue;
+        };
+        if entry.item_type != "D" || rel_under_any(&node.rel_path, &conflict_roots) {
+            continue;
+        }
+        if !matches!(local_dir_state(&root, &entry.rel_path), LocalDirState::Missing) {
+            continue;
+        }
+        if !subtree_remote_changed(node, entry, &tree, &entries, &entries_by_id, &entry.rel_path) {
+            continue;
+        }
+        conflict_roots.push(node.rel_path.clone());
+        match policy {
+            "local_overwrite_cloud" => conflicts.push(SyncConflict {
+                remote_id: node.id.clone(),
+                rel_path: node.rel_path.clone(),
+                reason: "本地目录已删除但远端已变化，将删除远端目录".into(),
+                policy: "local_overwrite_cloud".into(),
+            }),
+            "skip" => {
+                conflicts.push(SyncConflict {
+                    remote_id: node.id.clone(),
+                    rel_path: node.rel_path.clone(),
+                    reason: "本地目录已删除但远端已变化，已按策略跳过".into(),
+                    policy: "skip".into(),
+                });
+                skip_roots.push(node.rel_path.clone());
+            }
+            _ => {
+                conflicts.push(SyncConflict {
+                    remote_id: node.id.clone(),
+                    rel_path: node.rel_path.clone(),
+                    reason: "本地目录已删除但远端已变化，将恢复本地目录".into(),
+                    policy: "backup_and_overwrite".into(),
+                });
+                restore_roots.push(node.rel_path.clone());
+            }
+        }
+    }
+
+    // 1. 远端已不存在的条目（远端删除）：本地未修改 → 删除本地；
+    //    本地修改时按策略处理（local_overwrite_cloud 重新上传为远端新文件）。
+    let mut absent: Vec<&SyncEntry> = entries
+        .iter()
+        .filter(|entry| {
+            !tree.present_ids.contains(&entry.remote_id)
+                && !entry_under_skipped(
+                    entry,
+                    &entries_by_id,
+                    &tree.skipped_ids,
+                    &tree.skipped_dir_rels,
+                )
+        })
+        .collect();
+    absent.sort_by(|a, b| {
+        rel_depth(&b.rel_path)
+            .cmp(&rel_depth(&a.rel_path))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    for entry in absent {
+        if entry.item_type == "D" {
+            // 沿用原逻辑：远端目录已删除时清理本地目录条目（非空目录不会被物理删除）。
+            local_early.push(SyncAction::RemoveLocalDir {
+                rel_path: entry.rel_path.clone(),
+                remote_id: Some(entry.remote_id.clone()),
+            });
+            continue;
+        }
+        if local_file_filtered(&local, &entry.rel_path) {
+            continue;
+        }
+        match local_file_state(&root, &entry.rel_path, Some(entry)) {
+            LocalFileState::Missing | LocalFileState::Unchanged => {
+                local_early.push(SyncAction::DeleteLocal {
+                    rel_path: entry.rel_path.clone(),
+                    remote_id: Some(entry.remote_id.clone()),
+                });
+            }
+            LocalFileState::Modified => match policy {
+                "local_overwrite_cloud" => {
+                    conflicts.push(SyncConflict {
+                        remote_id: entry.remote_id.clone(),
+                        rel_path: entry.rel_path.clone(),
+                        reason: "远端已删除文件，本地已修改，将重新上传".into(),
+                        policy: "local_overwrite_cloud".into(),
+                    });
+                    if ensure_remote_dir_chain(
+                        &entry.rel_path,
+                        false,
+                        &active_dir_by_rel,
+                        &active_file_by_rel,
+                        &filtered_rels,
+                        &tree.skipped_dir_rels,
+                        &mut created_remote_dirs,
+                        &mut create_remote_dirs,
+                    ) {
+                        let (size, local_mtime) =
+                            local_size_mtime(&root, &entry.rel_path, &local);
+                        uploads.push(SyncAction::UploadNewFile {
+                            rel_path: entry.rel_path.clone(),
+                            size,
+                            local_mtime,
+                        });
+                        upload_count += 1;
+                    }
+                }
+                "skip" => {
+                    conflicts.push(SyncConflict {
+                        remote_id: entry.remote_id.clone(),
+                        rel_path: entry.rel_path.clone(),
+                        reason: "本地文件已修改，已跳过远端删除".into(),
+                        policy: "skip".into(),
+                    });
+                    // 沿用原逻辑：结构阶段执行 DeleteLocal，apply 按 skip 保留本地修改文件并移除条目。
+                    local_early.push(SyncAction::DeleteLocal {
+                        rel_path: entry.rel_path.clone(),
+                        remote_id: Some(entry.remote_id.clone()),
+                    });
+                }
+                _ => {
+                    conflicts.push(SyncConflict {
+                        remote_id: entry.remote_id.clone(),
+                        rel_path: entry.rel_path.clone(),
+                        reason: "本地文件已修改，将备份后删除".into(),
+                        policy: "backup_and_overwrite".into(),
+                    });
+                    local_early.push(SyncAction::DeleteLocal {
+                        rel_path: entry.rel_path.clone(),
+                        remote_id: Some(entry.remote_id.clone()),
+                    });
+                }
+            },
+            LocalFileState::Blocked(reason) => conflicts.push(SyncConflict {
+                remote_id: entry.remote_id.clone(),
+                rel_path: entry.rel_path.clone(),
+                reason,
+                policy: "blocked".into(),
+            }),
+        }
+    }
+
+    // 2. 远端目录（父目录优先）：跟随远端重命名/新建本地目录；本地目录缺失 → 删除远端目录（或冲突策略）。
+    for node in &active_dirs {
+        if rel_under_any(&node.rel_path, &skip_roots) {
+            continue;
+        }
+        if rel_under_any(&node.rel_path, &restore_roots) {
+            let need_create = match entries_by_id.get(&node.id) {
+                Some(entry) if entry.item_type == "D" => !matches!(
+                    local_dir_state(&root, &entry.rel_path),
+                    LocalDirState::Present
+                ),
+                _ => true,
+            };
+            if need_create {
+                local_dir_actions.push(SyncAction::CreateDir {
+                    rel_path: node.rel_path.clone(),
+                    remote_id: Some(node.id.clone()),
+                    parent_remote_id: node.parent_id.clone(),
+                });
+            }
+            continue;
+        }
+        match entries_by_id.get(&node.id) {
+            Some(entry) if entry.item_type == "D" => {
+                match local_dir_state(&root, &entry.rel_path) {
+                    LocalDirState::Missing => {
+                        remote_delete_dirs.push(SyncAction::DeleteRemoteDir {
+                            rel_path: node.rel_path.clone(),
+                            remote_id: node.id.clone(),
+                        });
+                        remote_delete_count += 1;
+                    }
+                    LocalDirState::Present => {
+                        let old_effective = effective_path(&entry.rel_path, &renames);
+                        if old_effective != node.rel_path {
+                            local_dir_actions.push(SyncAction::RenameLocal {
+                                from_rel: old_effective.clone(),
+                                to_rel: node.rel_path.clone(),
+                                remote_id: Some(node.id.clone()),
+                                parent_remote_id: node.parent_id.clone(),
+                            });
+                            renames.push((old_effective, node.rel_path.clone()));
+                        }
+                    }
+                    LocalDirState::Blocked(reason) => conflicts.push(SyncConflict {
+                        remote_id: node.id.clone(),
+                        rel_path: node.rel_path.clone(),
+                        reason,
+                        policy: "blocked".into(),
+                    }),
+                }
+            }
+            Some(entry) if entry.item_type == "F" => {
+                local_early.push(SyncAction::DeleteLocal {
+                    rel_path: entry.rel_path.clone(),
+                    remote_id: Some(node.id.clone()),
+                });
+                local_dir_actions.push(SyncAction::CreateDir {
+                    rel_path: node.rel_path.clone(),
+                    remote_id: Some(node.id.clone()),
+                    parent_remote_id: node.parent_id.clone(),
+                });
+            }
+            _ => {
+                if local.files.contains_key(&node.rel_path) {
+                    conflicts.push(SyncConflict {
+                        remote_id: node.id.clone(),
+                        rel_path: node.rel_path.clone(),
+                        reason: "本地文件与远端目录同名".into(),
+                        policy: "blocked".into(),
+                    });
+                } else {
+                    local_dir_actions.push(SyncAction::CreateDir {
+                        rel_path: node.rel_path.clone(),
+                        remote_id: Some(node.id.clone()),
+                        parent_remote_id: node.parent_id.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. 远端文件：新增/修改下载、重命名跟随、本地修改上传/冲突、本地删除传播到远端。
+    for node in &active_files {
+        if rel_under_any(&node.rel_path, &skip_roots) {
+            continue;
+        }
+        let restore = rel_under_any(&node.rel_path, &restore_roots);
+        match entries_by_id.get(&node.id) {
+            Some(entry) if entry.item_type == "D" => {
+                local_early.push(SyncAction::RemoveLocalDir {
+                    rel_path: entry.rel_path.clone(),
+                    remote_id: Some(node.id.clone()),
+                });
+                match local_file_state(&root, &node.rel_path, None) {
+                    LocalFileState::Missing | LocalFileState::Unchanged => {
+                        downloads.push(download_action(node, false));
+                        download_count += 1;
+                    }
+                    LocalFileState::Modified => match policy {
+                        "local_overwrite_cloud" => conflicts.push(SyncConflict {
+                            remote_id: node.id.clone(),
+                            rel_path: node.rel_path.clone(),
+                            reason: "本地路径已存在文件，本地优先策略不覆盖".into(),
+                            policy: "local_overwrite_cloud".into(),
+                        }),
+                        "skip" => conflicts.push(SyncConflict {
+                            remote_id: node.id.clone(),
+                            rel_path: node.rel_path.clone(),
+                            reason: "本地路径已存在文件，已按策略跳过".into(),
+                            policy: "skip".into(),
+                        }),
+                        _ => {
+                            conflicts.push(SyncConflict {
+                                remote_id: node.id.clone(),
+                                rel_path: node.rel_path.clone(),
+                                reason: "本地路径已存在文件，将备份后覆盖".into(),
+                                policy: "backup_and_overwrite".into(),
+                            });
+                            downloads.push(download_action(node, true));
+                            download_count += 1;
+                        }
+                    },
+                    LocalFileState::Blocked(reason) => conflicts.push(SyncConflict {
+                        remote_id: node.id.clone(),
+                        rel_path: node.rel_path.clone(),
+                        reason,
+                        policy: "blocked".into(),
+                    }),
+                }
+            }
+            Some(entry) if entry.item_type == "F" => {
+                let physical_rel = entry.rel_path.clone();
+                if local_file_filtered(&local, &physical_rel) {
+                    continue;
+                }
+                let old_effective = effective_path(&entry.rel_path, &renames);
+                let remote_renamed = old_effective != node.rel_path;
+                let changed = remote_changed(node, entry);
+                match local_file_state(&root, &physical_rel, Some(entry)) {
+                    LocalFileState::Missing => {
+                        if restore {
+                            downloads.push(download_action(node, false));
+                            download_count += 1;
+                            continue;
+                        }
+                        if changed || remote_renamed {
+                            match policy {
+                                "local_overwrite_cloud" => {
+                                    conflicts.push(SyncConflict {
+                                        remote_id: node.id.clone(),
+                                        rel_path: node.rel_path.clone(),
+                                        reason: "本地文件已删除但远端已变化，将删除远端文件"
+                                            .into(),
+                                        policy: "local_overwrite_cloud".into(),
+                                    });
+                                    remote_delete_files.push(SyncAction::DeleteRemote {
+                                        rel_path: node.rel_path.clone(),
+                                        remote_id: node.id.clone(),
+                                    });
+                                    remote_delete_count += 1;
+                                }
+                                "skip" => conflicts.push(SyncConflict {
+                                    remote_id: node.id.clone(),
+                                    rel_path: node.rel_path.clone(),
+                                    reason: "本地文件已删除但远端已变化，已按策略跳过".into(),
+                                    policy: "skip".into(),
+                                }),
+                                _ => {
+                                    conflicts.push(SyncConflict {
+                                        remote_id: node.id.clone(),
+                                        rel_path: node.rel_path.clone(),
+                                        reason: "本地文件已删除但远端已变化，将重新下载恢复".into(),
+                                        policy: "backup_and_overwrite".into(),
+                                    });
+                                    downloads.push(download_action(node, false));
+                                    download_count += 1;
+                                }
+                            }
+                        } else {
+                            remote_delete_files.push(SyncAction::DeleteRemote {
+                                rel_path: node.rel_path.clone(),
+                                remote_id: node.id.clone(),
+                            });
+                            remote_delete_count += 1;
+                        }
+                    }
+                    LocalFileState::Unchanged => {
+                        if remote_renamed {
+                            local_file_renames.push(SyncAction::RenameLocal {
+                                from_rel: old_effective,
+                                to_rel: node.rel_path.clone(),
+                                remote_id: Some(node.id.clone()),
+                                parent_remote_id: node.parent_id.clone(),
+                            });
+                        }
+                        let needs_download = changed || entry.state != "synced";
+                        if !needs_download {
+                            unchanged_count += 1;
+                            continue;
+                        }
+                        downloads.push(download_action(node, false));
+                        download_count += 1;
+                    }
+                    LocalFileState::Modified => {
+                        if restore {
+                            downloads.push(download_action(node, true));
+                            download_count += 1;
+                            continue;
+                        }
+                        if changed {
+                            match policy {
+                                "local_overwrite_cloud" => {
+                                    conflicts.push(SyncConflict {
+                                        remote_id: node.id.clone(),
+                                        rel_path: node.rel_path.clone(),
+                                        reason: "本地文件已修改且远端已变化，将用本地覆盖云端"
+                                            .into(),
+                                        policy: "local_overwrite_cloud".into(),
+                                    });
+                                    if remote_renamed {
+                                        local_file_renames.push(SyncAction::RenameLocal {
+                                            from_rel: old_effective,
+                                            to_rel: node.rel_path.clone(),
+                                            remote_id: Some(node.id.clone()),
+                                            parent_remote_id: node.parent_id.clone(),
+                                        });
+                                    }
+                                    let (size, local_mtime) =
+                                        local_size_mtime(&root, &physical_rel, &local);
+                                    uploads.push(SyncAction::UploadReplaceFile {
+                                        rel_path: node.rel_path.clone(),
+                                        remote_id: entry.remote_id.clone(),
+                                        size,
+                                        local_mtime,
+                                    });
+                                    upload_count += 1;
+                                }
+                                "skip" => conflicts.push(SyncConflict {
+                                    remote_id: node.id.clone(),
+                                    rel_path: node.rel_path.clone(),
+                                    reason: "本地文件已修改且远端已变化，已按策略跳过".into(),
+                                    policy: "skip".into(),
+                                }),
+                                _ => {
+                                    conflicts.push(SyncConflict {
+                                        remote_id: node.id.clone(),
+                                        rel_path: node.rel_path.clone(),
+                                        reason: "本地文件已修改，将备份后覆盖".into(),
+                                        policy: "backup_and_overwrite".into(),
+                                    });
+                                    if remote_renamed {
+                                        local_file_renames.push(SyncAction::RenameLocal {
+                                            from_rel: old_effective,
+                                            to_rel: node.rel_path.clone(),
+                                            remote_id: Some(node.id.clone()),
+                                            parent_remote_id: node.parent_id.clone(),
+                                        });
+                                    }
+                                    downloads.push(download_action(node, true));
+                                    download_count += 1;
+                                }
+                            }
+                        } else {
+                            if remote_renamed {
+                                local_file_renames.push(SyncAction::RenameLocal {
+                                    from_rel: old_effective,
+                                    to_rel: node.rel_path.clone(),
+                                    remote_id: Some(node.id.clone()),
+                                    parent_remote_id: node.parent_id.clone(),
+                                });
+                            }
+                            let (size, local_mtime) =
+                                local_size_mtime(&root, &physical_rel, &local);
+                            uploads.push(SyncAction::UploadReplaceFile {
+                                rel_path: node.rel_path.clone(),
+                                remote_id: entry.remote_id.clone(),
+                                size,
+                                local_mtime,
+                            });
+                            upload_count += 1;
+                        }
+                    }
+                    LocalFileState::Blocked(reason) => conflicts.push(SyncConflict {
+                        remote_id: node.id.clone(),
+                        rel_path: node.rel_path.clone(),
+                        reason,
+                        policy: "blocked".into(),
+                    }),
+                }
+            }
+            _ => match local_file_state(&root, &node.rel_path, None) {
+                LocalFileState::Missing | LocalFileState::Unchanged => {
+                    downloads.push(download_action(node, false));
+                    download_count += 1;
+                }
+                LocalFileState::Modified => {
+                    if local_file_filtered(&local, &node.rel_path)
+                        || filtered_rels.contains(&node.rel_path)
+                    {
+                        continue;
+                    }
+                    match policy {
+                        "local_overwrite_cloud" => {
+                            conflicts.push(SyncConflict {
+                                remote_id: node.id.clone(),
+                                rel_path: node.rel_path.clone(),
+                                reason: "本地新增文件与远端同名，将用本地覆盖云端".into(),
+                                policy: "local_overwrite_cloud".into(),
+                            });
+                            let (size, local_mtime) =
+                                local_size_mtime(&root, &node.rel_path, &local);
+                            uploads.push(SyncAction::UploadReplaceFile {
+                                rel_path: node.rel_path.clone(),
+                                remote_id: node.id.clone(),
+                                size,
+                                local_mtime,
+                            });
+                            upload_count += 1;
+                        }
+                        "skip" => conflicts.push(SyncConflict {
+                            remote_id: node.id.clone(),
+                            rel_path: node.rel_path.clone(),
+                            reason: "本地新增文件与远端同名，已按策略跳过".into(),
+                            policy: "skip".into(),
+                        }),
+                        _ => {
+                            conflicts.push(SyncConflict {
+                                remote_id: node.id.clone(),
+                                rel_path: node.rel_path.clone(),
+                                reason: "本地新增文件与远端同名，将备份后覆盖".into(),
+                                policy: "backup_and_overwrite".into(),
+                            });
+                            downloads.push(download_action(node, true));
+                            download_count += 1;
+                        }
+                    }
+                }
+                LocalFileState::Blocked(reason) => conflicts.push(SyncConflict {
+                    remote_id: node.id.clone(),
+                    rel_path: node.rel_path.clone(),
+                    reason,
+                    policy: "blocked".into(),
+                }),
+            },
+        }
+    }
+
+    // 4. 本地新增文件：无对应 entry、远端树也无同名条目 → 先补齐远端父目录链再上传。
+    let mut local_files_sorted: Vec<(&String, &LocalFileMeta)> = local.files.iter().collect();
+    local_files_sorted.sort_by(|a, b| a.0.cmp(b.0));
+    for (rel, meta) in local_files_sorted {
+        if meta.filtered.is_some()
+            || entries_by_rel.contains_key(rel)
+            || filtered_rels.contains(rel)
+            || rel_under_rel_set(rel, &tree.skipped_dir_rels)
+        {
+            continue;
+        }
+        if let Some(dir_node) = active_dir_by_rel.get(rel.as_str()) {
+            conflicts.push(SyncConflict {
+                remote_id: dir_node.id.clone(),
+                rel_path: rel.clone(),
+                reason: "本地文件与远端目录同名".into(),
+                policy: "blocked".into(),
+            });
+            continue;
+        }
+        if active_file_by_rel.contains_key(rel.as_str()) {
+            // 远端新增同名文件的冲突已在远端文件分支处理；远端已有 entry 时由 entry 分支处理。
+            continue;
+        }
+        let mut ancestor_conflict: Option<String> = None;
+        for prefix in ancestor_dirs_of(rel) {
+            if active_file_by_rel.contains_key(prefix.as_str())
+                || filtered_rels.contains(&prefix)
+            {
+                ancestor_conflict = Some(prefix);
+                break;
+            }
+        }
+        if let Some(prefix) = ancestor_conflict {
+            conflicts.push(SyncConflict {
+                remote_id: active_file_by_rel
+                    .get(prefix.as_str())
+                    .map(|node| node.id.clone())
+                    .unwrap_or_default(),
+                rel_path: rel.clone(),
+                reason: "本地文件的上级目录与远端文件同名".into(),
+                policy: "blocked".into(),
+            });
+            continue;
+        }
+        if !ensure_remote_dir_chain(
+            rel,
+            false,
+            &active_dir_by_rel,
+            &active_file_by_rel,
+            &filtered_rels,
+            &tree.skipped_dir_rels,
+            &mut created_remote_dirs,
+            &mut create_remote_dirs,
+        ) {
+            continue;
+        }
+        uploads.push(SyncAction::UploadNewFile {
+            rel_path: rel.clone(),
+            size: Some(meta.size),
+            local_mtime: meta.mtime,
+        });
+        upload_count += 1;
+    }
+
+    // 5. 本地新增目录（含空目录）：远端不存在时按父先子后创建。
+    let mut local_dirs_sorted: Vec<(&String, &usize)> = local.dirs.iter().collect();
+    local_dirs_sorted.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+    for (rel, _depth) in local_dirs_sorted {
+        if entries_by_rel.contains_key(rel)
+            || active_dir_by_rel.contains_key(rel.as_str())
+            || active_file_by_rel.contains_key(rel.as_str())
+            || filtered_rels.contains(rel)
+            || rel_under_rel_set(rel, &tree.skipped_dir_rels)
+        {
+            continue;
+        }
+        let mut ancestor_blocked = false;
+        for prefix in ancestor_dirs_of(rel) {
+            if active_file_by_rel.contains_key(prefix.as_str())
+                || filtered_rels.contains(&prefix)
+            {
+                ancestor_blocked = true;
+                break;
+            }
+        }
+        if ancestor_blocked {
+            continue;
+        }
+        ensure_remote_dir_chain(
+            rel,
+            true,
+            &active_dir_by_rel,
+            &active_file_by_rel,
+            &filtered_rels,
+            &tree.skipped_dir_rels,
+            &mut created_remote_dirs,
+            &mut create_remote_dirs,
+        );
+    }
+
+    // 动作顺序：本地结构（深路径优先）→ 本地重命名 → 创建远端目录（父先子后）
+    // → 上传（新增/替换）→ 删除远端文件 → 删除远端目录（深路径优先）→ 下载。
+    local_early.sort_by(|a, b| {
+        rel_depth(action_path(b))
+            .cmp(&rel_depth(action_path(a)))
+            .then_with(|| action_path(a).cmp(action_path(b)))
+    });
+    local_file_renames.sort_by(|a, b| action_path(a).cmp(action_path(b)));
+    create_remote_dirs.sort_by(|a, b| {
+        rel_depth(action_path(a))
+            .cmp(&rel_depth(action_path(b)))
+            .then_with(|| action_path(a).cmp(action_path(b)))
+    });
+    uploads.sort_by(|a, b| action_path(a).cmp(action_path(b)));
+    remote_delete_files.sort_by(|a, b| action_path(a).cmp(action_path(b)));
+    remote_delete_dirs.sort_by(|a, b| {
+        rel_depth(action_path(b))
+            .cmp(&rel_depth(action_path(a)))
+            .then_with(|| action_path(a).cmp(action_path(b)))
+    });
+    downloads.sort_by(|a, b| action_path(a).cmp(action_path(b)));
+
+    let mut actions = local_early;
+    actions.extend(local_dir_actions);
+    actions.extend(local_file_renames);
+    actions.extend(create_remote_dirs);
+    actions.extend(uploads);
+    actions.extend(remote_delete_files);
+    actions.extend(remote_delete_dirs);
+    actions.extend(downloads);
+    Ok(SyncPlan {
+        task_id: task.id.clone(),
+        actions,
+        conflicts,
+        download_count,
+        upload_count,
+        remote_delete_count,
+        unchanged_count,
+        filtered_count,
+        filtered,
+    })
+}
+
+fn download_only_policy_wins_local(policy: &str) -> bool {
+    // 单向下行模式只有 backup_and_overwrite 会覆盖本地；skip / local_overwrite_cloud 均保留本地。
+    policy == "backup_and_overwrite"
+}
+
 fn prepare_plan_core(
     db: &DiskSyncDb,
     task_id: &str,
@@ -2001,14 +3219,26 @@ fn prepare_plan_core(
     remote_items: Vec<SyncRemoteItem>,
 ) -> Result<SyncPlan, String> {
     let task = db.get_task(task_id, account_id)?;
-    let root = PathBuf::from(&task.local_path);
     let entries = db.list_entries(&task.id)?;
+    let tree = build_remote_tree(&task, remote_items)?;
+    if task.mode == "bidirectional" {
+        prepare_plan_bidirectional(&task, entries, tree)
+    } else {
+        prepare_plan_download_only(&task, entries, tree)
+    }
+}
+
+fn prepare_plan_download_only(
+    task: &SyncTask,
+    entries: Vec<SyncEntry>,
+    tree: RemoteTree,
+) -> Result<SyncPlan, String> {
+    let root = PathBuf::from(&task.local_path);
     let entries_by_id: HashMap<String, SyncEntry> = entries
         .iter()
         .cloned()
         .map(|entry| (entry.remote_id.clone(), entry))
         .collect();
-    let tree = build_remote_tree(&task, remote_items)?;
     let filtered = tree.filtered.clone();
     let filtered_count = filtered.len();
     let policy = task.conflict_policy.as_str();
@@ -2053,7 +3283,7 @@ fn prepare_plan_core(
                 });
             }
             LocalFileState::Modified => {
-                if policy == "skip" {
+                if !download_only_policy_wins_local(policy) {
                     conflicts.push(SyncConflict {
                         remote_id: entry.remote_id.clone(),
                         rel_path: entry.rel_path.clone(),
@@ -2151,7 +3381,7 @@ fn prepare_plan_core(
                         download_count += 1;
                     }
                     LocalFileState::Modified => {
-                        if policy == "skip" {
+                        if !download_only_policy_wins_local(policy) {
                             conflicts.push(SyncConflict {
                                 remote_id: node.id.clone(),
                                 rel_path: node.rel_path.clone(),
@@ -2202,7 +3432,7 @@ fn prepare_plan_core(
                         download_count += 1;
                     }
                     LocalFileState::Modified => {
-                        if policy == "skip" {
+                        if !download_only_policy_wins_local(policy) {
                             conflicts.push(SyncConflict {
                                 remote_id: node.id.clone(),
                                 rel_path: node.rel_path.clone(),
@@ -2234,7 +3464,7 @@ fn prepare_plan_core(
                     download_count += 1;
                 }
                 LocalFileState::Modified => {
-                    if policy == "skip" {
+                    if !download_only_policy_wins_local(policy) {
                         conflicts.push(SyncConflict {
                             remote_id: node.id.clone(),
                             rel_path: node.rel_path.clone(),
@@ -2271,10 +3501,12 @@ fn prepare_plan_core(
     actions.extend(dir_actions);
     actions.extend(file_actions);
     Ok(SyncPlan {
-        task_id: task.id,
+        task_id: task.id.clone(),
         actions,
         conflicts,
         download_count,
+        upload_count: 0,
+        remote_delete_count: 0,
         unchanged_count,
         filtered_count,
         filtered,
@@ -2289,6 +3521,72 @@ pub fn disk_sync_prepare_plan(
     remote_items: Vec<SyncRemoteItem>,
 ) -> Result<SyncPlan, String> {
     prepare_plan_core(db.inner(), &task_id, &account_id, remote_items)
+}
+
+fn reconcile_entries_core(
+    db: &DiskSyncDb,
+    task_id: &str,
+    account_id: &str,
+    remote_items: Vec<SyncRemoteItem>,
+) -> Result<ReconcileResult, String> {
+    let task = db.get_task(task_id, account_id)?;
+    let tree = build_remote_tree(&task, remote_items)?;
+    let root = PathBuf::from(&task.local_path);
+    let local = scan_local_tree(&task, &root)?;
+    let mut desired: Vec<ReconcileEntry> = Vec::new();
+    for node in &tree.active {
+        let parent = node
+            .parent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        if node.item_type == "F" {
+            let Some(meta) = local.files.get(&node.rel_path) else {
+                continue;
+            };
+            desired.push(ReconcileEntry {
+                remote_id: node.id.clone(),
+                parent_remote_id: parent,
+                rel_path: node.rel_path.clone(),
+                item_type: "F".into(),
+                size: node.size,
+                remote_updated_at: node.updated_at,
+                synced_updated_at: node.updated_at,
+                local_mtime: meta.mtime,
+                local_size: Some(meta.size),
+            });
+        } else if node.item_type == "D" && local.dirs.contains_key(&node.rel_path) {
+            desired.push(ReconcileEntry {
+                remote_id: node.id.clone(),
+                parent_remote_id: parent,
+                rel_path: node.rel_path.clone(),
+                item_type: "D".into(),
+                size: None,
+                remote_updated_at: None,
+                synced_updated_at: None,
+                local_mtime: None,
+                local_size: None,
+            });
+        }
+    }
+    let (entry_count, removed_count) =
+        db.apply_reconcile(&task.id, &desired, &tree.present_ids)?;
+    Ok(ReconcileResult {
+        task_id: task.id,
+        entry_count,
+        removed_count,
+    })
+}
+
+#[tauri::command]
+pub fn disk_sync_reconcile_entries(
+    db: State<'_, DiskSyncDb>,
+    task_id: String,
+    account_id: String,
+    remote_items: Vec<SyncRemoteItem>,
+) -> Result<ReconcileResult, String> {
+    reconcile_entries_core(db.inner(), &task_id, &account_id, remote_items)
 }
 
 fn apply_create_dir(
@@ -2369,11 +3667,11 @@ fn apply_delete_local(
                 _ => true,
             };
             if modified {
-                if task.conflict_policy != "skip" {
+                if task.conflict_policy == "backup_and_overwrite" {
                     backup_local_file(root, &task.id, rel_path, &path)?;
                     std::fs::remove_file(&path).map_err(|e| format!("删除本地文件失败：{e}"))?;
                 }
-                // skip 策略：保留本地已修改文件，仅移除同步条目。
+                // skip / local_overwrite_cloud 策略：保留本地已修改文件，仅移除同步条目。
             } else {
                 std::fs::remove_file(&path).map_err(|e| format!("删除本地文件失败：{e}"))?;
             }
@@ -2437,6 +3735,12 @@ fn apply_structural_core(
         let result = match action {
             // 下载动作由文件通道执行，结构阶段忽略。
             SyncAction::DownloadFile { .. } => Ok(()),
+            // 双向动作由前端上传/远端删除执行器处理，结构阶段忽略。
+            SyncAction::UploadNewFile { .. }
+            | SyncAction::UploadReplaceFile { .. }
+            | SyncAction::DeleteRemote { .. }
+            | SyncAction::DeleteRemoteDir { .. }
+            | SyncAction::CreateRemoteDir { .. } => Ok(()),
             SyncAction::CreateDir {
                 rel_path,
                 remote_id,
@@ -2652,6 +3956,9 @@ async fn begin_transfer(
             if modified {
                 if task.conflict_policy == "skip" {
                     return Err("本地文件已修改，已按策略跳过覆盖".into());
+                }
+                if task.conflict_policy == "local_overwrite_cloud" {
+                    return Err("本地文件已修改，本地优先策略不覆盖本地文件".into());
                 }
                 backup_local_file(&root, &task.id, rel_path, &destination)?;
             }
@@ -3334,6 +4641,7 @@ mod tests {
             SyncTaskPatch {
                 paused: None,
                 conflict_policy: Some("skip".into()),
+                mode: None,
                 local_name: None,
                 ignore_patterns: None,
                 max_file_size_mb: None,
@@ -3364,6 +4672,7 @@ mod tests {
             SyncTaskPatch {
                 paused: None,
                 conflict_policy: Some("backup_and_overwrite".into()),
+                mode: None,
                 local_name: None,
                 ignore_patterns: None,
                 max_file_size_mb: None,
@@ -3394,6 +4703,7 @@ mod tests {
             SyncTaskPatch {
                 paused: None,
                 conflict_policy: Some("skip".into()),
+                mode: None,
                 local_name: None,
                 ignore_patterns: None,
                 max_file_size_mb: None,
@@ -3571,6 +4881,7 @@ mod tests {
             SyncTaskPatch {
                 paused: Some(true),
                 conflict_policy: None,
+                mode: None,
                 local_name: None,
                 ignore_patterns: None,
                 max_file_size_mb: None,
@@ -3585,6 +4896,7 @@ mod tests {
             SyncTaskPatch {
                 paused: None,
                 conflict_policy: Some("bad".into()),
+                mode: None,
                 local_name: None,
                 ignore_patterns: None,
                 max_file_size_mb: None,
@@ -3598,6 +4910,7 @@ mod tests {
             SyncTaskPatch {
                 paused: None,
                 conflict_policy: None,
+                mode: None,
                 local_name: Some("../escape".into()),
                 ignore_patterns: None,
                 max_file_size_mb: None,
@@ -3611,6 +4924,7 @@ mod tests {
             SyncTaskPatch {
                 paused: Some(false),
                 conflict_policy: Some("skip".into()),
+                mode: None,
                 local_name: Some("新名字".into()),
                 ignore_patterns: None,
                 max_file_size_mb: None,
@@ -3735,6 +5049,7 @@ mod tests {
             SyncTaskPatch {
                 paused: None,
                 conflict_policy: None,
+                mode: None,
                 local_name: Some("改名后".into()),
                 ignore_patterns: None,
                 max_file_size_mb: None,
@@ -3810,6 +5125,8 @@ mod tests {
                 policy: "skip".into(),
             }],
             download_count: 1,
+            upload_count: 0,
+            remote_delete_count: 0,
             unchanged_count: 2,
             filtered_count: 1,
             filtered: vec![SyncFilteredItem {
@@ -4055,6 +5372,7 @@ mod tests {
             SyncTaskPatch {
                 paused: None,
                 conflict_policy: None,
+                mode: None,
                 local_name: None,
                 ignore_patterns: Some(".DS_Store;.tmp;~$;*.bak;keep.txt".into()),
                 max_file_size_mb: Some(Some(0.000001)),
@@ -4075,6 +5393,7 @@ mod tests {
             SyncTaskPatch {
                 paused: None,
                 conflict_policy: None,
+                mode: None,
                 local_name: None,
                 ignore_patterns: Some(".tmp;*.bak".into()),
                 max_file_size_mb: Some(None),
@@ -4090,6 +5409,7 @@ mod tests {
             SyncTaskPatch {
                 paused: None,
                 conflict_policy: None,
+                mode: None,
                 local_name: None,
                 ignore_patterns: None,
                 max_file_size_mb: Some(Some(0.0)),
@@ -4104,6 +5424,7 @@ mod tests {
             SyncTaskPatch {
                 paused: None,
                 conflict_policy: None,
+                mode: None,
                 local_name: None,
                 ignore_patterns: None,
                 max_file_size_mb: None,
@@ -4119,11 +5440,841 @@ mod tests {
             SyncTaskPatch {
                 paused: None,
                 conflict_policy: None,
+                mode: None,
                 local_name: None,
                 ignore_patterns: None,
                 max_file_size_mb: Some(Some(-1.0)),
             },
         )
         .is_err());
+    }
+
+    fn make_task_with_mode(
+        db: &DiskSyncDb,
+        account: &str,
+        base: &Path,
+        dir_id: &str,
+        dir_name: &str,
+        mode: &str,
+    ) -> SyncTask {
+        create_task_core_with_mode(
+            db,
+            account,
+            "private",
+            dir_id,
+            dir_name,
+            "个人盘/目录",
+            base,
+            None,
+            None,
+            Some(mode.to_string()),
+        )
+        .unwrap()
+    }
+
+    fn set_policy(db: &DiskSyncDb, task: &SyncTask, policy: &str) -> SyncTask {
+        update_task_core(
+            db,
+            &task.id,
+            &task.account_id,
+            SyncTaskPatch {
+                paused: None,
+                conflict_policy: Some(policy.to_string()),
+                mode: None,
+                local_name: None,
+                ignore_patterns: None,
+                max_file_size_mb: None,
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bidirectional_plan_uploads_new_files_and_empty_dirs() {
+        let temp = TempDir::new("bi-new");
+        let db = DiskSyncDb::open_memory().unwrap();
+        let task = make_task_with_mode(&db, "u1", temp.path(), "root-dir", "项目", "bidirectional");
+        assert_eq!(task.mode, "bidirectional");
+        let root = PathBuf::from(&task.local_path);
+
+        std::fs::create_dir_all(root.join("新建/子")).unwrap();
+        std::fs::create_dir_all(root.join("空目录")).unwrap();
+        std::fs::write(root.join("新建/子/报告.txt"), b"hello").unwrap();
+        std::fs::write(root.join("readme.md"), b"abc").unwrap();
+
+        let plan = prepare_plan_core(&db, &task.id, "u1", vec![]).unwrap();
+        assert_eq!(plan.upload_count, 2);
+        assert_eq!(plan.remote_delete_count, 0);
+        assert_eq!(plan.download_count, 0);
+        assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+
+        let kinds: Vec<(&str, String)> = plan
+            .actions
+            .iter()
+            .map(|action| {
+                let (kind, path) = action_kind_and_path(action);
+                (kind, path)
+            })
+            .collect();
+        assert!(kinds.contains(&("create_remote_dir", "新建".to_string())));
+        assert!(kinds.contains(&("create_remote_dir", "新建/子".to_string())));
+        assert!(kinds.contains(&("create_remote_dir", "空目录".to_string())));
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::UploadNewFile { rel_path, size, local_mtime }
+                if rel_path == "新建/子/报告.txt" && *size == Some(5) && local_mtime.is_some()
+        )));
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::UploadNewFile { rel_path, size, .. }
+                if rel_path == "readme.md" && *size == Some(3)
+        )));
+
+        // 顺序：先创建远端父目录（父先子后），再上传文件。
+        let index_of = |kind: &str, path: &str| {
+            plan.actions
+                .iter()
+                .position(|a| action_kind_and_path(a) == (kind, path.to_string()))
+                .unwrap()
+        };
+        assert!(index_of("create_remote_dir", "新建") < index_of("create_remote_dir", "新建/子"));
+        assert!(
+            index_of("create_remote_dir", "新建/子")
+                < index_of("upload_new_file", "新建/子/报告.txt")
+        );
+        // 只有一个 CreateRemoteDir 对应一个目录，不重复。
+        let keys: Vec<_> = kinds.iter().map(|(k, p)| (*k, p.clone())).collect();
+        let unique: HashSet<_> = keys.iter().cloned().collect();
+        assert_eq!(keys.len(), unique.len(), "{kinds:?}");
+
+        // 结构阶段忽略双向新动作，不报错。
+        let errors = apply_structural_core(&db, &task.id, "u1", &plan.actions).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(std::fs::read(root.join("新建/子/报告.txt")).unwrap(), b"hello");
+    }
+
+    #[tokio::test]
+    async fn bidirectional_local_modified_remote_unchanged_uploads_replace() {
+        let temp = TempDir::new("bi-replace");
+        let db = DiskSyncDb::open_memory().unwrap();
+        let transfers = SyncTransfers::default();
+        let task = make_task_with_mode(&db, "u1", temp.path(), "root-dir", "项目", "bidirectional");
+        let root = PathBuf::from(&task.local_path);
+        let items = vec![file_item("f1", Some("root-dir"), "a.txt", 2, 10)];
+        let plan = prepare_plan_core(&db, &task.id, "u1", items.clone()).unwrap();
+        assert_eq!(plan.download_count, 1);
+        apply_structural_core(&db, &task.id, "u1", &plan.actions).unwrap();
+        download(&db, &transfers, &task, "f1", "a.txt", b"v1", Some(10)).await;
+
+        // 未变化：无动作，计入 unchangedCount。
+        let plan = prepare_plan_core(&db, &task.id, "u1", items.clone()).unwrap();
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert_eq!(plan.unchanged_count, 1);
+
+        std::fs::write(root.join("a.txt"), b"local-v2").unwrap();
+        let plan = prepare_plan_core(&db, &task.id, "u1", items).unwrap();
+        assert_eq!(plan.upload_count, 1);
+        assert_eq!(plan.download_count, 0);
+        assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::UploadReplaceFile { rel_path, remote_id, size, local_mtime }
+                if rel_path == "a.txt"
+                    && remote_id == "f1"
+                    && *size == Some(8)
+                    && local_mtime.is_some()
+        )));
+        assert!(!plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, SyncAction::DownloadFile { .. })));
+    }
+
+    #[tokio::test]
+    async fn bidirectional_both_modified_policies() {
+        let temp = TempDir::new("bi-both");
+        let db = DiskSyncDb::open_memory().unwrap();
+        let transfers = SyncTransfers::default();
+        let task = make_task_with_mode(&db, "u1", temp.path(), "root-dir", "项目", "bidirectional");
+        let root = PathBuf::from(&task.local_path);
+        let initial = vec![file_item("f1", Some("root-dir"), "a.txt", 2, 10)];
+        let plan = prepare_plan_core(&db, &task.id, "u1", initial).unwrap();
+        apply_structural_core(&db, &task.id, "u1", &plan.actions).unwrap();
+        download(&db, &transfers, &task, "f1", "a.txt", b"v1", Some(10)).await;
+        std::fs::write(root.join("a.txt"), b"local-change").unwrap();
+        let changed = vec![file_item("f1", Some("root-dir"), "a.txt", 9, 20)];
+
+        // local_overwrite_cloud：本地覆盖云端。
+        set_policy(&db, &task, "local_overwrite_cloud");
+        let plan = prepare_plan_core(&db, &task.id, "u1", changed.clone()).unwrap();
+        assert_eq!(plan.upload_count, 1);
+        assert_eq!(plan.download_count, 0);
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::UploadReplaceFile { rel_path, remote_id, size, .. }
+                if rel_path == "a.txt" && remote_id == "f1" && *size == Some(12)
+        )));
+        assert!(plan
+            .conflicts
+            .iter()
+            .any(|c| c.policy == "local_overwrite_cloud"));
+        assert!(!plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, SyncAction::DownloadFile { .. })));
+
+        // backup_and_overwrite：备份本地后下载云端版本。
+        set_policy(&db, &task, "backup_and_overwrite");
+        let plan = prepare_plan_core(&db, &task.id, "u1", changed.clone()).unwrap();
+        assert_eq!(plan.download_count, 1);
+        assert_eq!(plan.upload_count, 0);
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::DownloadFile { remote_id, backup_existing, .. }
+                if remote_id == "f1" && *backup_existing
+        )));
+        assert!(plan
+            .conflicts
+            .iter()
+            .any(|c| c.policy == "backup_and_overwrite"));
+
+        // skip：不产生任何动作，只记冲突。
+        set_policy(&db, &task, "skip");
+        let plan = prepare_plan_core(&db, &task.id, "u1", changed).unwrap();
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert_eq!(plan.upload_count, 0);
+        assert_eq!(plan.download_count, 0);
+        assert!(plan.conflicts.iter().any(|c| c.policy == "skip"));
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"local-change");
+    }
+
+    #[tokio::test]
+    async fn bidirectional_local_deleted_remote_unchanged_deletes_remote() {
+        let temp = TempDir::new("bi-del");
+        let db = DiskSyncDb::open_memory().unwrap();
+        let transfers = SyncTransfers::default();
+        let task = make_task_with_mode(&db, "u1", temp.path(), "root-dir", "项目", "bidirectional");
+        let root = PathBuf::from(&task.local_path);
+        let items = vec![
+            dir_item("d1", Some("root-dir"), "资料"),
+            file_item("f1", Some("d1"), "a.txt", 5, 100),
+            file_item("f0", Some("root-dir"), "top.txt", 3, 100),
+        ];
+        let plan = prepare_plan_core(&db, &task.id, "u1", items.clone()).unwrap();
+        apply_structural_core(&db, &task.id, "u1", &plan.actions).unwrap();
+        download(&db, &transfers, &task, "f1", "资料/a.txt", b"hello", Some(100)).await;
+        download(&db, &transfers, &task, "f0", "top.txt", b"top", Some(100)).await;
+
+        std::fs::remove_file(root.join("top.txt")).unwrap();
+        std::fs::remove_dir_all(root.join("资料")).unwrap();
+
+        let plan = prepare_plan_core(&db, &task.id, "u1", items).unwrap();
+        assert_eq!(plan.remote_delete_count, 3);
+        assert!(!plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, SyncAction::DownloadFile { .. })));
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::DeleteRemote { rel_path, remote_id }
+                if rel_path == "top.txt" && remote_id == "f0"
+        )));
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::DeleteRemote { rel_path, remote_id }
+                if rel_path == "资料/a.txt" && remote_id == "f1"
+        )));
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::DeleteRemoteDir { rel_path, remote_id }
+                if rel_path == "资料" && remote_id == "d1"
+        )));
+        let file_index = plan
+            .actions
+            .iter()
+            .position(|a| matches!(a, SyncAction::DeleteRemote { rel_path, .. } if rel_path == "资料/a.txt"))
+            .unwrap();
+        let dir_index = plan
+            .actions
+            .iter()
+            .position(|a| matches!(a, SyncAction::DeleteRemoteDir { rel_path, .. } if rel_path == "资料"))
+            .unwrap();
+        assert!(file_index < dir_index, "文件应先于空目录删除: {:?}", plan.actions);
+    }
+
+    #[tokio::test]
+    async fn bidirectional_local_deleted_remote_changed_conflicts() {
+        let temp = TempDir::new("bi-del-conflict");
+        let db = DiskSyncDb::open_memory().unwrap();
+        let transfers = SyncTransfers::default();
+        let task = make_task_with_mode(&db, "u1", temp.path(), "root-dir", "项目", "bidirectional");
+        let root = PathBuf::from(&task.local_path);
+        let initial = vec![file_item("f1", Some("root-dir"), "a.txt", 2, 10)];
+        let plan = prepare_plan_core(&db, &task.id, "u1", initial).unwrap();
+        apply_structural_core(&db, &task.id, "u1", &plan.actions).unwrap();
+        download(&db, &transfers, &task, "f1", "a.txt", b"v1", Some(10)).await;
+        std::fs::remove_file(root.join("a.txt")).unwrap();
+        let changed = vec![file_item("f1", Some("root-dir"), "a.txt", 9, 20)];
+
+        set_policy(&db, &task, "local_overwrite_cloud");
+        let plan = prepare_plan_core(&db, &task.id, "u1", changed.clone()).unwrap();
+        assert_eq!(plan.remote_delete_count, 1);
+        assert_eq!(plan.download_count, 0);
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::DeleteRemote { rel_path, remote_id }
+                if rel_path == "a.txt" && remote_id == "f1"
+        )));
+        assert!(plan
+            .conflicts
+            .iter()
+            .any(|c| c.policy == "local_overwrite_cloud"));
+
+        set_policy(&db, &task, "skip");
+        let plan = prepare_plan_core(&db, &task.id, "u1", changed.clone()).unwrap();
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert_eq!(plan.remote_delete_count, 0);
+        assert!(plan.conflicts.iter().any(|c| c.policy == "skip"));
+
+        set_policy(&db, &task, "backup_and_overwrite");
+        let plan = prepare_plan_core(&db, &task.id, "u1", changed).unwrap();
+        assert_eq!(plan.remote_delete_count, 0);
+        assert_eq!(plan.download_count, 1);
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::DownloadFile { remote_id, .. } if remote_id == "f1"
+        )));
+        assert!(plan
+            .conflicts
+            .iter()
+            .any(|c| c.policy == "backup_and_overwrite"));
+    }
+
+    #[tokio::test]
+    async fn bidirectional_local_deleted_dir_remote_changed_conflicts() {
+        let temp = TempDir::new("bi-del-dir-conflict");
+        let db = DiskSyncDb::open_memory().unwrap();
+        let transfers = SyncTransfers::default();
+        let task = make_task_with_mode(&db, "u1", temp.path(), "root-dir", "项目", "bidirectional");
+        let root = PathBuf::from(&task.local_path);
+        let items = vec![
+            dir_item("d1", Some("root-dir"), "资料"),
+            file_item("f1", Some("d1"), "a.txt", 2, 10),
+        ];
+        let plan = prepare_plan_core(&db, &task.id, "u1", items).unwrap();
+        apply_structural_core(&db, &task.id, "u1", &plan.actions).unwrap();
+        download(&db, &transfers, &task, "f1", "资料/a.txt", b"v1", Some(10)).await;
+        std::fs::remove_dir_all(root.join("资料")).unwrap();
+        let changed = vec![
+            dir_item("d1", Some("root-dir"), "资料"),
+            file_item("f1", Some("d1"), "a.txt", 9, 20),
+        ];
+
+        set_policy(&db, &task, "local_overwrite_cloud");
+        let plan = prepare_plan_core(&db, &task.id, "u1", changed.clone()).unwrap();
+        assert_eq!(plan.remote_delete_count, 2);
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::DeleteRemoteDir { rel_path, remote_id }
+                if rel_path == "资料" && remote_id == "d1"
+        )));
+        assert!(plan
+            .conflicts
+            .iter()
+            .any(|c| c.policy == "local_overwrite_cloud"));
+
+        set_policy(&db, &task, "skip");
+        let plan = prepare_plan_core(&db, &task.id, "u1", changed.clone()).unwrap();
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert_eq!(plan.remote_delete_count, 0);
+        assert!(plan.conflicts.iter().any(|c| c.policy == "skip"));
+
+        set_policy(&db, &task, "backup_and_overwrite");
+        let plan = prepare_plan_core(&db, &task.id, "u1", changed).unwrap();
+        assert_eq!(plan.remote_delete_count, 0);
+        assert_eq!(plan.download_count, 1);
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::DownloadFile { remote_id, .. } if remote_id == "f1"
+        )));
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::CreateDir { rel_path, .. } if rel_path == "资料"
+        )));
+        assert!(plan
+            .conflicts
+            .iter()
+            .any(|c| c.policy == "backup_and_overwrite"));
+    }
+
+    #[tokio::test]
+    async fn bidirectional_new_local_same_name_as_new_remote_policies() {
+        let temp = TempDir::new("bi-same-name");
+        let db = DiskSyncDb::open_memory().unwrap();
+        let transfers = SyncTransfers::default();
+        let task = make_task_with_mode(&db, "u1", temp.path(), "root-dir", "项目", "bidirectional");
+        let root = PathBuf::from(&task.local_path);
+        std::fs::write(root.join("same.txt"), b"local-new").unwrap();
+        let remote = vec![file_item("r1", Some("root-dir"), "same.txt", 8, 100)];
+
+        set_policy(&db, &task, "local_overwrite_cloud");
+        let plan = prepare_plan_core(&db, &task.id, "u1", remote.clone()).unwrap();
+        assert_eq!(plan.upload_count, 1);
+        assert_eq!(plan.download_count, 0);
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::UploadReplaceFile { rel_path, remote_id, size, .. }
+                if rel_path == "same.txt" && remote_id == "r1" && *size == Some(9)
+        )));
+        assert!(plan
+            .conflicts
+            .iter()
+            .any(|c| c.policy == "local_overwrite_cloud"));
+
+        set_policy(&db, &task, "skip");
+        let plan = prepare_plan_core(&db, &task.id, "u1", remote.clone()).unwrap();
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert!(plan.conflicts.iter().any(|c| c.policy == "skip"));
+
+        set_policy(&db, &task, "backup_and_overwrite");
+        let plan = prepare_plan_core(&db, &task.id, "u1", remote).unwrap();
+        assert_eq!(plan.download_count, 1);
+        assert_eq!(plan.upload_count, 0);
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::DownloadFile { remote_id, backup_existing, .. }
+                if remote_id == "r1" && *backup_existing
+        )));
+        assert!(plan
+            .conflicts
+            .iter()
+            .any(|c| c.policy == "backup_and_overwrite"));
+        // 无 entry 时下载也会先备份本地同名新文件。
+        download(&db, &transfers, &task, "r1", "same.txt", b"remote1", Some(100)).await;
+        assert_eq!(std::fs::read(root.join("same.txt")).unwrap(), b"remote1");
+        let mut backups = Vec::new();
+        collect_files(&root.join(CONFLICT_DIR), &mut backups);
+        assert!(backups
+            .iter()
+            .any(|path| std::fs::read(path).unwrap() == b"local-new"));
+    }
+
+    #[tokio::test]
+    async fn bidirectional_filters_local_new_and_keeps_existing() {
+        let temp = TempDir::new("bi-filter");
+        let db = DiskSyncDb::open_memory().unwrap();
+        let transfers = SyncTransfers::default();
+        let task = create_task_core_with_mode(
+            &db,
+            "u1",
+            "private",
+            "root-dir",
+            "项目",
+            "个人盘/项目",
+            temp.path(),
+            Some(".tmp".into()),
+            Some(1.0),
+            Some("bidirectional".into()),
+        )
+        .unwrap();
+        let root = PathBuf::from(&task.local_path);
+        std::fs::write(root.join("temp.tmp"), b"ignored").unwrap();
+        std::fs::write(root.join("big.bin"), vec![0u8; 1_200_000]).unwrap();
+        std::fs::write(root.join("small.md"), b"ok").unwrap();
+
+        let plan = prepare_plan_core(&db, &task.id, "u1", vec![]).unwrap();
+        assert_eq!(plan.upload_count, 1);
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::UploadNewFile { rel_path, .. } if rel_path == "small.md"
+        )));
+        assert!(!plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::UploadNewFile { rel_path, .. }
+                if rel_path == "temp.tmp" || rel_path == "big.bin"
+        )));
+        assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+
+        // 已同步文件后来被忽略规则/大小上限覆盖：保留本地，不删除、不上传、不冲突。
+        let task2 = make_task_with_mode(&db, "u2", temp.path(), "root-dir", "项目2", "bidirectional");
+        let root2 = PathBuf::from(&task2.local_path);
+        let item = vec![file_item("f1", Some("root-dir"), "keep.txt", 2, 10)];
+        let plan = prepare_plan_core(&db, &task2.id, "u2", item.clone()).unwrap();
+        apply_structural_core(&db, &task2.id, "u2", &plan.actions).unwrap();
+        download(&db, &transfers, &task2, "f1", "keep.txt", b"v1", Some(10)).await;
+        let updated = update_task_core(
+            &db,
+            &task2.id,
+            "u2",
+            SyncTaskPatch {
+                paused: None,
+                conflict_policy: None,
+                mode: None,
+                local_name: None,
+                ignore_patterns: Some(".txt".into()),
+                max_file_size_mb: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(updated.ignore_patterns, ".txt");
+        let plan = prepare_plan_core(&db, &task2.id, "u2", item).unwrap();
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert_eq!(plan.filtered_count, 1);
+        assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+        assert_eq!(std::fs::read(root2.join("keep.txt")).unwrap(), b"v1");
+    }
+
+    #[tokio::test]
+    async fn bidirectional_remote_deleted_local_modified_policies() {
+        let temp = TempDir::new("bi-remote-deleted");
+        let db = DiskSyncDb::open_memory().unwrap();
+        let transfers = SyncTransfers::default();
+        let task = make_task_with_mode(&db, "u1", temp.path(), "root-dir", "项目", "bidirectional");
+        let root = PathBuf::from(&task.local_path);
+        let initial = vec![file_item("f1", Some("root-dir"), "a.txt", 2, 10)];
+        let plan = prepare_plan_core(&db, &task.id, "u1", initial).unwrap();
+        apply_structural_core(&db, &task.id, "u1", &plan.actions).unwrap();
+        download(&db, &transfers, &task, "f1", "a.txt", b"v1", Some(10)).await;
+        std::fs::write(root.join("a.txt"), b"local-mod").unwrap();
+
+        set_policy(&db, &task, "local_overwrite_cloud");
+        let plan = prepare_plan_core(&db, &task.id, "u1", vec![]).unwrap();
+        assert_eq!(plan.upload_count, 1);
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::UploadNewFile { rel_path, size, .. }
+                if rel_path == "a.txt" && *size == Some(9)
+        )));
+        assert!(!plan
+            .actions
+            .iter()
+            .any(|a| matches!(a, SyncAction::DeleteLocal { .. })));
+        assert!(plan
+            .conflicts
+            .iter()
+            .any(|c| c.policy == "local_overwrite_cloud"));
+
+        set_policy(&db, &task, "skip");
+        let plan = prepare_plan_core(&db, &task.id, "u1", vec![]).unwrap();
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::DeleteLocal { rel_path, .. } if rel_path == "a.txt"
+        )));
+        assert!(plan.conflicts.iter().any(|c| c.policy == "skip"));
+        assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"local-mod");
+
+        set_policy(&db, &task, "backup_and_overwrite");
+        let plan = prepare_plan_core(&db, &task.id, "u1", vec![]).unwrap();
+        assert!(plan.actions.iter().any(|a| matches!(
+            a,
+            SyncAction::DeleteLocal { rel_path, .. } if rel_path == "a.txt"
+        )));
+        assert!(plan
+            .conflicts
+            .iter()
+            .any(|c| c.policy == "backup_and_overwrite"));
+    }
+
+    #[test]
+    fn reconcile_entries_updates_cleans_and_preserves_skipped() {
+        let temp = TempDir::new("reconcile");
+        let db = DiskSyncDb::open_memory().unwrap();
+        let task = make_task_with_mode(&db, "u1", temp.path(), "root-dir", "项目", "bidirectional");
+        let root = PathBuf::from(&task.local_path);
+        std::fs::create_dir_all(root.join("资料")).unwrap();
+        std::fs::write(root.join("资料/a.txt"), b"a-v1").unwrap();
+        std::fs::write(root.join("old.txt"), b"old").unwrap();
+        std::fs::write(root.join("secret.txt"), b"secret").unwrap();
+
+        let initial_remote = vec![
+            dir_item("d1", Some("root-dir"), "资料"),
+            file_item("f1", Some("d1"), "a.txt", 4, 100),
+            file_item("f0", Some("root-dir"), "old.txt", 3, 100),
+            file_item("s1", Some("root-dir"), "secret.txt", 6, 100),
+            file_item("missing", Some("root-dir"), "不存在.txt", 1, 100),
+        ];
+        let result = reconcile_entries_core(&db, &task.id, "u1", initial_remote).unwrap();
+        assert_eq!(result.task_id, task.id);
+        assert_eq!(result.entry_count, 4);
+        assert_eq!(result.removed_count, 0);
+        let f1 = db.get_entry(&task.id, "f1").unwrap().unwrap();
+        assert_eq!(f1.item_type, "F");
+        assert_eq!(f1.rel_path, "资料/a.txt");
+        assert_eq!(f1.parent_remote_id.as_deref(), Some("d1"));
+        assert_eq!(f1.size, Some(4));
+        assert_eq!(f1.remote_updated_at, Some(100));
+        assert_eq!(f1.synced_updated_at, Some(100));
+        assert_eq!(f1.local_size, Some(4));
+        assert!(f1.local_mtime.is_some());
+        assert_eq!(f1.state, "synced");
+        let d1 = db.get_entry(&task.id, "d1").unwrap().unwrap();
+        assert_eq!(d1.item_type, "D");
+        assert_eq!(d1.rel_path, "资料");
+        assert!(d1.size.is_none());
+        assert!(d1.local_size.is_none());
+        // 本地缺失不记录。
+        assert!(db.get_entry(&task.id, "missing").unwrap().is_none());
+
+        // 替换上传产生新 remote id：旧条目移除，新条目写入，旧远端 id 也清理。
+        std::fs::write(root.join("资料/a.txt"), b"a-v2-longer").unwrap();
+        let replaced_remote = vec![
+            dir_item("d1", Some("root-dir"), "资料"),
+            file_item("f1b", Some("d1"), "a.txt", 11, 200),
+            file_item("s1", Some("root-dir"), "secret.txt", 6, 100),
+            file_item("new", Some("root-dir"), "new.txt", 2, 300),
+        ];
+        std::fs::write(root.join("new.txt"), b"nn").unwrap();
+        let result = reconcile_entries_core(&db, &task.id, "u1", replaced_remote).unwrap();
+        // f1 被同路径替换删除、f0 远端已不存在被清理。
+        assert_eq!(result.removed_count, 2);
+        assert_eq!(result.entry_count, 4); // d1, f1b, s1, new
+        assert!(db.get_entry(&task.id, "f1").unwrap().is_none());
+        assert!(db.get_entry(&task.id, "f0").unwrap().is_none());
+        let f1b = db.get_entry(&task.id, "f1b").unwrap().unwrap();
+        assert_eq!(f1b.rel_path, "资料/a.txt");
+        assert_eq!(f1b.size, Some(11));
+        assert_eq!(f1b.synced_updated_at, Some(200));
+        assert_eq!(f1b.local_size, Some(11));
+        let new_entry = db.get_entry(&task.id, "new").unwrap().unwrap();
+        assert_eq!(new_entry.rel_path, "new.txt");
+        // reconcile 不删除本地文件。
+        assert_eq!(std::fs::read(root.join("old.txt")).unwrap(), b"old");
+
+        // skipped 节点的已有 entry 保留（不受本地/远端过滤影响）。
+        let mut skipped_secret = file_item("s1", Some("root-dir"), "secret.txt", 6, 100);
+        skipped_secret.permissions = Some(serde_json::json!({ "downloadable": false }));
+        let skipped_remote = vec![
+            dir_item("d1", Some("root-dir"), "资料"),
+            file_item("f1b", Some("d1"), "a.txt", 11, 200),
+            skipped_secret,
+            file_item("new", Some("root-dir"), "new.txt", 2, 300),
+        ];
+        let result = reconcile_entries_core(&db, &task.id, "u1", skipped_remote).unwrap();
+        assert_eq!(result.removed_count, 0);
+        assert_eq!(result.entry_count, 4);
+        assert!(db.get_entry(&task.id, "s1").unwrap().is_some());
+
+        // 任务归属校验。
+        assert!(reconcile_entries_core(&db, &task.id, "u2", vec![]).is_err());
+    }
+
+    #[test]
+    fn task_mode_patch_and_new_action_json_contract() {
+        // SyncTaskPatch: mode 缺省/为 null 保持原值，显式值更新。
+        let absent: SyncTaskPatch = serde_json::from_value(serde_json::json!({
+            "paused": true
+        }))
+        .unwrap();
+        assert!(absent.mode.is_none());
+        let null_mode: SyncTaskPatch = serde_json::from_value(serde_json::json!({
+            "mode": null
+        }))
+        .unwrap();
+        assert!(null_mode.mode.is_none());
+        let set_mode: SyncTaskPatch = serde_json::from_value(serde_json::json!({
+            "mode": "bidirectional",
+            "conflictPolicy": "local_overwrite_cloud"
+        }))
+        .unwrap();
+        assert_eq!(set_mode.mode.as_deref(), Some("bidirectional"));
+        assert_eq!(
+            set_mode.conflict_policy.as_deref(),
+            Some("local_overwrite_cloud")
+        );
+
+        // 任务创建/更新：mode 与冲突策略持久化，非法值拒绝。
+        let temp = TempDir::new("mode");
+        let db = DiskSyncDb::open_memory().unwrap();
+        let default_task = make_task(&db, "u1", temp.path(), "dir-default", "默认");
+        assert_eq!(default_task.mode, "download_only");
+        assert_eq!(default_task.conflict_policy, "backup_and_overwrite");
+
+        let bi = make_task_with_mode(&db, "u1", temp.path(), "dir-bi", "双向", "bidirectional");
+        assert_eq!(bi.mode, "bidirectional");
+        assert!(create_task_core_with_mode(
+            &db,
+            "u1",
+            "private",
+            "dir-bad",
+            "坏模式",
+            "x",
+            temp.path(),
+            None,
+            None,
+            Some("upload_only".into()),
+        )
+        .is_err());
+
+        let patched = update_task_core(
+            &db,
+            &default_task.id,
+            "u1",
+            SyncTaskPatch {
+                paused: None,
+                conflict_policy: Some("local_overwrite_cloud".into()),
+                mode: Some("bidirectional".into()),
+                local_name: None,
+                ignore_patterns: None,
+                max_file_size_mb: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(patched.mode, "bidirectional");
+        assert_eq!(patched.conflict_policy, "local_overwrite_cloud");
+        assert!(update_task_core(
+            &db,
+            &default_task.id,
+            "u1",
+            SyncTaskPatch {
+                paused: None,
+                conflict_policy: None,
+                mode: Some("bad".into()),
+                local_name: None,
+                ignore_patterns: None,
+                max_file_size_mb: None,
+            },
+        )
+        .is_err());
+        assert!(update_task_core(
+            &db,
+            &default_task.id,
+            "u1",
+            SyncTaskPatch {
+                paused: None,
+                conflict_policy: Some("bad".into()),
+                mode: None,
+                local_name: None,
+                ignore_patterns: None,
+                max_file_size_mb: None,
+            },
+        )
+        .is_err());
+
+        // 旧任务迁移后 mode 默认 download_only，现有 policy 不变。
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sync_tasks (
+               id TEXT PRIMARY KEY,
+               account_id TEXT NOT NULL,
+               drive_kind TEXT NOT NULL,
+               dir_id TEXT NOT NULL,
+               dir_name TEXT NOT NULL,
+               server_label TEXT NOT NULL,
+               local_path TEXT NOT NULL,
+               mode TEXT NOT NULL DEFAULT 'download_only',
+               conflict_policy TEXT NOT NULL DEFAULT 'backup_and_overwrite',
+               status TEXT NOT NULL DEFAULT 'idle',
+               last_sync_at INTEGER,
+               last_error TEXT,
+               created_at INTEGER NOT NULL,
+               UNIQUE(account_id, dir_id)
+             );
+             INSERT INTO sync_tasks
+               (id, account_id, drive_kind, dir_id, dir_name, server_label, local_path,
+                mode, conflict_policy, status, last_sync_at, last_error, created_at)
+             VALUES
+               ('legacy', 'u1', 'private', 'dir-1', '旧任务', '个人盘/旧任务',
+                '/tmp/legacy', 'download_only', 'skip', 'idle', NULL, NULL, 1);
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        migrate(&conn).unwrap();
+        let (mode, policy): (String, String) = conn
+            .query_row(
+                "SELECT mode, conflict_policy FROM sync_tasks WHERE id = 'legacy'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(mode, "download_only");
+        assert_eq!(policy, "skip");
+
+        // 新 SyncAction / SyncPlan / ReconcileResult JSON 字段（camelCase，kind snake_case）。
+        let new_file = SyncAction::UploadNewFile {
+            rel_path: "目录/new.txt".into(),
+            size: Some(5),
+            local_mtime: Some(123),
+        };
+        let json = serde_json::to_value(&new_file).unwrap();
+        assert_eq!(json["kind"], "upload_new_file");
+        assert_eq!(json["relPath"], "目录/new.txt");
+        assert_eq!(json["size"], 5);
+        assert_eq!(json["localMtime"], 123);
+        let back: SyncAction = serde_json::from_value(serde_json::json!({
+            "kind": "upload_new_file",
+            "rel_path": "目录/new.txt",
+            "size": 5,
+            "local_mtime": 123
+        }))
+        .unwrap();
+        assert!(matches!(back, SyncAction::UploadNewFile { ref rel_path, .. } if rel_path == "目录/new.txt"));
+
+        let replace = SyncAction::UploadReplaceFile {
+            rel_path: "目录/a.txt".into(),
+            remote_id: "r1".into(),
+            size: Some(9),
+            local_mtime: Some(456),
+        };
+        let json = serde_json::to_value(&replace).unwrap();
+        assert_eq!(json["kind"], "upload_replace_file");
+        assert_eq!(json["relPath"], "目录/a.txt");
+        assert_eq!(json["remoteId"], "r1");
+        assert_eq!(json["localMtime"], 456);
+
+        for (action, kind) in [
+            (
+                SyncAction::DeleteRemote {
+                    rel_path: "目录/a.txt".into(),
+                    remote_id: "r1".into(),
+                },
+                "delete_remote",
+            ),
+            (
+                SyncAction::DeleteRemoteDir {
+                    rel_path: "目录".into(),
+                    remote_id: "d1".into(),
+                },
+                "delete_remote_dir",
+            ),
+            (
+                SyncAction::CreateRemoteDir {
+                    rel_path: "目录/新".into(),
+                },
+                "create_remote_dir",
+            ),
+        ] {
+            let json = serde_json::to_value(&action).unwrap();
+            assert_eq!(json["kind"], kind);
+            assert_eq!(json["relPath"], action_path(&action));
+            if !matches!(action, SyncAction::CreateRemoteDir { .. }) {
+                assert!(json.get("remoteId").is_some());
+            }
+        }
+
+        let plan = SyncPlan {
+            task_id: "ds-1".into(),
+            actions: vec![],
+            conflicts: vec![],
+            download_count: 0,
+            upload_count: 2,
+            remote_delete_count: 1,
+            unchanged_count: 0,
+            filtered_count: 0,
+            filtered: vec![],
+        };
+        let plan_json = serde_json::to_value(&plan).unwrap();
+        assert_eq!(plan_json["uploadCount"], 2);
+        assert_eq!(plan_json["remoteDeleteCount"], 1);
+
+        let result = ReconcileResult {
+            task_id: "ds-1".into(),
+            entry_count: 3,
+            removed_count: 1,
+        };
+        let result_json = serde_json::to_value(&result).unwrap();
+        assert_eq!(result_json["taskId"], "ds-1");
+        assert_eq!(result_json["entryCount"], 3);
+        assert_eq!(result_json["removedCount"], 1);
     }
 }

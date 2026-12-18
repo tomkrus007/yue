@@ -480,6 +480,7 @@ pub fn run() {
             disk_sync::disk_sync_open_folder,
             disk_sync::disk_sync_reveal_file,
             disk_sync::disk_sync_prepare_plan,
+            disk_sync::disk_sync_reconcile_entries,
             disk_sync::disk_sync_apply_structural,
             disk_sync::disk_sync_scan_local,
             disk_sync::disk_sync_file_begin,
