@@ -21,8 +21,8 @@
 
     <main
       class="disk-main"
-      @dragenter.prevent="dragging = true"
-      @dragover.prevent="dragging = true"
+      @dragenter.prevent="onMainDragEnter"
+      @dragover.prevent="onMainDragOver"
       @dragleave="onDragLeave"
       @drop.prevent="onDrop"
     >
@@ -112,6 +112,21 @@
               @click="trashOpen = true"
             >
               回收站
+            </button>
+            <button
+              v-if="isolationConfigured"
+              class="action-btn"
+              title="查看保密文件隔离区"
+              @click="isolationOpen = true"
+            >
+              隔离区
+            </button>
+            <button
+              class="action-btn"
+              title="团队空间列表 / 新建团队 / 成员与权限管理"
+              @click="openTeamManage()"
+            >
+              团队管理
             </button>
             <button class="action-btn" @click="onRefresh">刷新</button>
             <template v-if="canWrite">
@@ -300,6 +315,25 @@
         <button class="link-btn" @click="notice = ''">知道了</button>
       </div>
 
+      <!-- 内部剪贴板：剪切/复制后粘贴到当前目录 -->
+      <div v-if="clipboard" class="clipboard-bar">
+        <span class="clipboard-info">
+          内部剪贴板：{{ clipboard.op === 'cut' ? '剪切' : '复制' }} {{ clipboard.files.length }} 项
+          <template v-if="clipboard.files.length">（{{ clipboard.files.slice(0, 3).map((f) => f.name).join('、') }}<template v-if="clipboard.files.length > 3"> 等</template>）</template>
+        </span>
+        <button
+          class="small"
+          :disabled="!canPasteClipboard || internalBusy"
+          :title="pasteDisabledReason"
+          @click="onPasteClipboard"
+        >
+          {{ internalBusy ? '处理中…' : `粘贴到当前目录（${clipboard.files.length} 项）` }}
+        </button>
+        <button class="secondary small" :disabled="internalBusy" @click="clearClipboard">
+          取消剪贴板
+        </button>
+      </div>
+
       <div v-if="!disk.loading" class="list-meta">
         <span class="count-text">{{ countText }}</span>
         <button v-if="hasFilter" class="link-btn" @click="keyword = ''">清除筛选</button>
@@ -412,6 +446,31 @@
             >
               批量分享
             </button>
+            <button
+              class="secondary small"
+              :disabled="batchMoveCopyDisabled || batchBusy"
+              :title="batchMoveCopyDisabled ? '所选条目中包含不可剪切的内容' : '剪切所选条目到内部剪贴板'"
+              @click="onBatchClipboard('cut')"
+            >
+              剪切
+            </button>
+            <button
+              class="secondary small"
+              :disabled="batchMoveCopyDisabled || batchBusy"
+              :title="batchMoveCopyDisabled ? '所选条目中包含不可复制的内容' : '复制所选条目到内部剪贴板（区别于复制到目标目录）'"
+              @click="onBatchClipboard('copy')"
+            >
+              复制到剪贴板
+            </button>
+            <button
+              v-if="knowledgeConfigured"
+              class="secondary small"
+              :disabled="batchVectorizeDisabled || batchBusy"
+              :title="batchVectorizeDisabled ? '所选条目中包含不可知识化的内容' : '将所选条目提交到 AI 知识库'"
+              @click="onBatchVectorize"
+            >
+              {{ batchVectorizing ? '知识化中…' : '批量知识化' }}
+            </button>
           </template>
         </div>
       </div>
@@ -428,7 +487,17 @@
                 <span class="f-icon">👥</span>{{ t.name }}
               </td>
               <td>{{ subEntryLabel() }}</td>
-              <td class="ops"><button class="small" @click.stop="onEnterTeam(t)">进入</button></td>
+              <td class="ops">
+                <button class="small" @click.stop="onEnterTeam(t)">进入</button>
+                <button
+                  v-if="disk.currentDrive?.kind === 'team'"
+                  class="secondary small"
+                  :title="`管理团队「${t.name}」`"
+                  @click.stop="openTeamManage(t)"
+                >
+                  管理
+                </button>
+              </td>
             </tr>
             <tr v-if="visibleSubEntries.length === 0">
               <td colspan="3" class="empty">{{ emptyHint }}</td>
@@ -453,6 +522,14 @@
               <td class="ops">
                 <template v-if="isShareValid(s)">
                   <button v-if="s.shareType !== 'S'" class="small" @click.stop="onCopyShareLink(s)">复制链接</button>
+                  <button
+                    class="secondary small"
+                    :disabled="isEmailBusy(s.id)"
+                    title="打开写信窗口并预填分享链接与提取码"
+                    @click.stop="onEmailShare(s)"
+                  >
+                    {{ isEmailBusy(s.id) ? '打开中…' : '发邮件' }}
+                  </button>
                   <button class="secondary small" @click.stop="onEditShare(s)">编辑</button>
                   <button class="secondary small" @click.stop="onViewShareItems(s)">查看内容</button>
                   <button class="secondary small" @click.stop="onOpenSharePage(s)">分享页</button>
@@ -495,6 +572,23 @@
                 </template>
                 <template v-else-if="isShareValid(s)">
                   <button v-if="canPreviewShare(s)" class="small" @click.stop="onPreviewShare(s)">预览</button>
+                  <button
+                    v-if="canLocalOpenShare(s)"
+                    class="secondary small"
+                    :disabled="isLocalOpening(shareFileKey(s))"
+                    @click.stop="onLocalOpenShare(s)"
+                  >
+                    {{ isLocalOpening(shareFileKey(s)) ? '打开中…' : '本地打开' }}
+                  </button>
+                  <button
+                    v-if="canVideoPreviewShare(s)"
+                    class="secondary small"
+                    :disabled="isVideoBusy(shareFileKey(s))"
+                    title="在应用内播放视频（需服务端转码就绪）"
+                    @click.stop="onVideoPreviewShare(s)"
+                  >
+                    {{ isVideoBusy(shareFileKey(s)) ? '查询中…' : '视频预览' }}
+                  </button>
                   <button v-if="s.permissions?.downloadable !== false" class="secondary small" @click.stop="onDownloadShare(s)">下载</button>
                   <button v-if="s.permissions?.downloadable !== false" class="secondary small" @click.stop="askTransfer(s)">转存</button>
                 </template>
@@ -542,7 +636,16 @@
               <tr
                 v-for="f in visibleFiles"
                 :key="f.id"
-                :class="{ selected: selectedSet.has(f.id) }"
+                :class="{
+                  selected: selectedSet.has(f.id),
+                  'drop-target': dropTargetId === f.id && f.type === 'D',
+                }"
+                :draggable="canDragItem(f)"
+                @dragstart="onRowDragStart($event, f)"
+                @dragend="onRowDragEnd"
+                @dragover="onRowDragOver($event, f)"
+                @dragleave="onRowDragLeave($event, f)"
+                @drop="onRowDrop($event, f)"
                 @dblclick="onDblClick(f)"
               >
                 <td class="check-col" @click.stop @dblclick.stop>
@@ -575,6 +678,7 @@
                     :key="a.key"
                     :class="a.class || 'small'"
                     :title="a.title"
+                    :disabled="a.disabled"
                     @click.stop="onFileAction(a.key, f)"
                   >
                     {{ a.label }}
@@ -603,24 +707,35 @@
               {{ emptyHint }}
             </div>
             <div v-else :class="viewMode === 'grid' ? 'files-grid' : 'files-columns'">
-              <DiskFileCard
+              <div
                 v-for="f in visibleFiles"
                 :key="f.id"
-                :file="f"
-                :selected="selectedSet.has(f.id)"
-                :actions="fileActions(f)"
-                :icon="fileIcon(f)"
-                :type-label="fileTypeLabel(f)"
-                :size-label="fileSizeLabel(f)"
-                :time-label="fmtTime(f.updateTime)"
-                :snippet="fileSnippet(f)"
-                :path-label="f.path || '-'"
-                :show-path="!!disk.searchKeyword"
-                :variant="viewMode === 'grid' ? 'grid' : 'columns'"
-                @toggle="toggleSelect(f)"
-                @open="onDblClick(f)"
-                @action="onFileAction($event, f)"
-              />
+                class="card-drag-wrap"
+                :class="{ 'drop-target': dropTargetId === f.id && f.type === 'D' }"
+                :draggable="canDragItem(f)"
+                @dragstart="onRowDragStart($event, f)"
+                @dragend="onRowDragEnd"
+                @dragover="onRowDragOver($event, f)"
+                @dragleave="onRowDragLeave($event, f)"
+                @drop="onRowDrop($event, f)"
+              >
+                <DiskFileCard
+                  :file="f"
+                  :selected="selectedSet.has(f.id)"
+                  :actions="fileActions(f)"
+                  :icon="fileIcon(f)"
+                  :type-label="fileTypeLabel(f)"
+                  :size-label="fileSizeLabel(f)"
+                  :time-label="fmtTime(f.updateTime)"
+                  :snippet="fileSnippet(f)"
+                  :path-label="f.path || '-'"
+                  :show-path="!!disk.searchKeyword"
+                  :variant="viewMode === 'grid' ? 'grid' : 'columns'"
+                  @toggle="toggleSelect(f)"
+                  @open="onDblClick(f)"
+                  @action="onFileAction($event, f)"
+                />
+              </div>
             </div>
           </template>
         </template>
@@ -828,6 +943,27 @@
       :items="batchShareItems"
       @saved="onBatchShareSaved"
     />
+
+    <!-- 隔离区 -->
+    <DiskIsolationDialog
+      v-model:open="isolationOpen"
+      @changed="onIsolationChanged"
+    />
+
+    <!-- 团队管理 -->
+    <DiskTeamManageDialog
+      v-model:open="teamManageOpen"
+      :team="teamManageTarget"
+      @changed="onTeamChanged"
+    />
+
+    <!-- 视频预览（应用内播放） -->
+    <DiskVideoPreviewDialog
+      v-model:open="videoPreviewOpen"
+      :name="videoPreviewInfo?.name || ''"
+      :url="videoPreviewInfo?.url || ''"
+      :headers="videoPreviewInfo?.headers || {}"
+    />
   </div>
 </template>
 
@@ -852,6 +988,9 @@ import DiskTransferDialog from '../components/DiskTransferDialog.vue'
 import DiskShareItemsDialog from '../components/DiskShareItemsDialog.vue'
 import DiskSharePageDialog from '../components/DiskSharePageDialog.vue'
 import DiskBatchShareDialog from '../components/DiskBatchShareDialog.vue'
+import DiskIsolationDialog from '../components/DiskIsolationDialog.vue'
+import DiskTeamManageDialog from '../components/DiskTeamManageDialog.vue'
+import DiskVideoPreviewDialog from '../components/DiskVideoPreviewDialog.vue'
 import DiskFileCard from '../components/DiskFileCard.vue'
 import { useAuthStore } from '../stores/auth'
 import { useDiskStore, type DiskDrive, type DiskNavSnapshot } from '../stores/disk'
@@ -884,6 +1023,20 @@ import {
   type CollectResourceItem,
   type RecentUseItem,
 } from '../services/disk-space'
+import {
+  getSpaceMenu,
+  getVideoStatus,
+  isIsolateConfigured,
+  isKnowledgeBaseConfigured,
+  isVideoConvertConfigured,
+  openFileForLocalEdit,
+  openFileLocally,
+  openShareLinkCompose,
+  resolveVideoPreview,
+  vectorizeFiles,
+  type DiskSpaceMenuItem,
+} from '../services/disk-advanced'
+import { buildSharePageUrl } from '../services/disk-share-extra'
 
 const auth = useAuthStore()
 const disk = useDiskStore()
@@ -916,6 +1069,18 @@ const dirDownloadFailures = computed(() =>
 const canServerSearch = computed(
   () => disk.currentDrive?.kind !== 'shared' && disk.currentDrive?.kind !== 'myshare',
 )
+
+/* ============ P2 能力配置开关 ============ */
+// 服务地址来自配置中心，登录后已写入 localStorage；这里在挂载时读取一次。
+const knowledgeConfigured = ref(isKnowledgeBaseConfigured())
+const isolationConfigured = ref(isIsolateConfigured())
+const videoConfigured = ref(isVideoConvertConfigured())
+
+function refreshFeatureFlags() {
+  knowledgeConfigured.value = isKnowledgeBaseConfigured()
+  isolationConfigured.value = isIsolateConfigured()
+  videoConfigured.value = isVideoConvertConfigured()
+}
 
 /* ============ 本地同步入口 ============ */
 
@@ -1044,6 +1209,50 @@ const trashButtonTitle = computed(() => {
 
 async function onTrashChanged() {
   await disk.refresh()
+}
+
+/* ============ 隔离区入口 ============ */
+
+const isolationOpen = ref(false)
+
+async function onIsolationChanged() {
+  try {
+    await disk.refresh()
+  } catch {
+    /* 刷新失败不阻断隔离区操作 */
+  }
+}
+
+/* ============ 团队管理入口 ============ */
+
+interface TeamManageTarget {
+  id: string
+  groupId: string
+  name: string
+}
+
+const teamManageOpen = ref(false)
+const teamManageTarget = ref<TeamManageTarget | null>(null)
+
+function openTeamManage(entry?: DiskFile) {
+  if (entry) {
+    teamManageTarget.value = {
+      id: entry.id,
+      groupId: entry.id,
+      name: entry.name,
+    }
+  } else {
+    teamManageTarget.value = null
+  }
+  teamManageOpen.value = true
+}
+
+async function onTeamChanged() {
+  try {
+    await disk.refresh()
+  } catch {
+    /* 刷新失败不阻断团队管理操作 */
+  }
 }
 
 /* ============ 重命名 / 移动 / 复制 ============ */
@@ -1544,10 +1753,374 @@ const isNormalFilesContext = computed(
 const showBatchBar = computed(
   () => isFilesContext.value && selectedFiles.value.length > 0,
 )
+
+/* ============ 内部剪贴板（C6）与内部拖拽（B10） ============ */
+
+const INTERNAL_DRAG_TYPE = 'application/x-yx-disk-item'
+
+interface DiskClipboardState {
+  op: 'cut' | 'copy'
+  files: DiskFile[]
+  sourceDirId: string
+}
+
+const clipboard = ref<DiskClipboardState | null>(null)
+const internalBusy = ref(false)
+const internalDrag = ref<{ files: DiskFile[]; sourceDirId: string } | null>(null)
+const dropTargetId = ref('')
+
+const canPasteClipboard = computed(
+  () =>
+    !!clipboard.value &&
+    isNormalFilesContext.value &&
+    !!disk.currentDirId,
+)
+
+const pasteDisabledReason = computed(() => {
+  if (!clipboard.value) return ''
+  if (!isNormalFilesContext.value) return '共享、我的共享或搜索状态下不能粘贴'
+  if (!disk.currentDirId) return '请先进入目标目录'
+  if (internalBusy.value) return '正在处理上一次操作'
+  return ''
+})
+
+function clearClipboard() {
+  if (internalBusy.value) return
+  clipboard.value = null
+}
+
+function setClipboard(op: 'cut' | 'copy', files: DiskFile[]) {
+  const valid = (files || []).filter(
+    (f) => f && f.id && f.permissions?.editable !== false,
+  )
+  if (!valid.length) {
+    disk.error = '所选条目不可移动或复制'
+    return
+  }
+  disk.error = ''
+  notice.value = ''
+  clipboard.value = {
+    op,
+    files: valid.map((f) => ({ ...f })),
+    sourceDirId: disk.currentDirId,
+  }
+  notice.value =
+    op === 'cut'
+      ? `已剪切 ${valid.length} 项，请到目标目录粘贴`
+      : `已复制 ${valid.length} 项到内部剪贴板`
+}
+
+function onBatchClipboard(op: 'cut' | 'copy') {
+  if (!isNormalFilesContext.value || batchMoveCopyDisabled.value || batchBusy.value) {
+    return
+  }
+  if (!selectedFiles.value.length) return
+  setClipboard(op, [...selectedFiles.value])
+  selectedIds.value = []
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function performInternalTransfer(
+  files: DiskFile[],
+  targetDirId: string,
+  targetName: string,
+  op: 'move' | 'copy',
+): Promise<boolean> {
+  if (!isNormalFilesContext.value) {
+    disk.error = '共享、我的共享或搜索状态下不能移动/复制'
+    return false
+  }
+  if (!targetDirId) {
+    disk.error = '缺少目标目录'
+    return false
+  }
+  const valid = (files || []).filter(
+    (f) => f && f.id && f.permissions?.editable !== false,
+  )
+  if (!valid.length) {
+    disk.error = '没有可移动或复制的条目'
+    return false
+  }
+  if (valid.some((f) => f.type === 'D' && f.id === targetDirId)) {
+    disk.error = '不能移动到自身目录'
+    return false
+  }
+  disk.error = ''
+  notice.value = ''
+  internalBusy.value = true
+  try {
+    if (op === 'move') {
+      await disk.move(valid, targetDirId)
+      notice.value = `已移动 ${valid.length} 项到「${targetName}」`
+    } else {
+      const result = await disk.copy(valid, targetDirId)
+      if (result.done) {
+        notice.value = `已复制 ${valid.length} 项到「${targetName}」`
+      } else {
+        notice.value = `正在复制 ${valid.length} 项到「${targetName}」…`
+        let finished = false
+        for (let attempt = 0; attempt < 300; attempt += 1) {
+          await sleep(600)
+          const progress = await disk.copyProgress(result.taskId)
+          if (progress.failed) {
+            throw new Error(
+              '复制失败：' + (progress.message || '服务端返回失败状态'),
+            )
+          }
+          if (progress.cancelled) {
+            notice.value = '复制已取消'
+            finished = true
+            break
+          }
+          if (progress.done) {
+            await disk.refresh()
+            notice.value = `已复制 ${valid.length} 项到「${targetName}」`
+            finished = true
+            break
+          }
+        }
+        if (!finished) {
+          throw new Error('复制任务仍在进行，请稍后刷新查看结果')
+        }
+      }
+    }
+    return true
+  } catch (e: any) {
+    disk.error = disk.error || errorText(e, '操作失败')
+    return false
+  } finally {
+    internalBusy.value = false
+  }
+}
+
+async function onPasteClipboard() {
+  const clip = clipboard.value
+  if (!clip || internalBusy.value) return
+  if (!isNormalFilesContext.value) {
+    disk.error = '共享、我的共享或搜索状态下不能粘贴'
+    return
+  }
+  const targetId = disk.currentDirId
+  if (!targetId) {
+    disk.error = '请先进入目标目录'
+    return
+  }
+  if (clip.sourceDirId && clip.sourceDirId === targetId) {
+    disk.error = '当前目录与剪贴板来源目录相同，无需粘贴'
+    return
+  }
+  const valid = clip.files.filter(
+    (f) => f && f.id && f.permissions?.editable !== false,
+  )
+  const filtered = valid.filter(
+    (f) => !(f.type === 'D' && f.id === targetId),
+  )
+  if (!filtered.length) {
+    disk.error = '没有可粘贴的条目（不能粘贴到自身目录）'
+    return
+  }
+  const skippedSelf = filtered.length !== clip.files.length
+  const targetName = disk.trail[disk.trail.length - 1]?.name || '当前目录'
+  const ok = await performInternalTransfer(
+    filtered,
+    targetId,
+    targetName,
+    clip.op === 'cut' ? 'move' : 'copy',
+  )
+  if (ok) {
+    if (skippedSelf) {
+      notice.value += '（已忽略不能粘贴到自身的目录）'
+    }
+    if (clip.op === 'cut') clipboard.value = null
+  }
+}
+
+function hasInternalDragData(event: DragEvent): boolean {
+  const types = event.dataTransfer?.types
+  if (types) {
+    for (let i = 0; i < types.length; i += 1) {
+      if (types[i] === INTERNAL_DRAG_TYPE) return true
+    }
+  }
+  return !!internalDrag.value
+}
+
+function onMainDragEnter(event: DragEvent) {
+  if (hasInternalDragData(event)) return
+  dragging.value = true
+}
+
+function onMainDragOver(event: DragEvent) {
+  if (hasInternalDragData(event)) return
+  dragging.value = true
+}
+
+function resolveInternalDrag(
+  event: DragEvent,
+): { files: DiskFile[]; sourceDirId: string } | null {
+  if (internalDrag.value) return internalDrag.value
+  try {
+    const raw = event.dataTransfer?.getData(INTERNAL_DRAG_TYPE)
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as { ids?: unknown; sourceDirId?: unknown }
+    const ids = Array.isArray(parsed.ids) ? parsed.ids.map(String) : []
+    if (!ids.length) return null
+    const pool = new Map<string, DiskFile>()
+    for (const f of disk.files) pool.set(f.id, f)
+    const files = ids
+      .map((id) => pool.get(id))
+      .filter((f): f is DiskFile => !!f)
+    if (!files.length) return null
+    return { files, sourceDirId: String(parsed.sourceDirId || '') }
+  } catch {
+    return null
+  }
+}
+
+function canDragItem(f: DiskFile): boolean {
+  return (
+    isNormalFilesContext.value &&
+    !!f.id &&
+    f.permissions?.editable !== false &&
+    !internalBusy.value
+  )
+}
+
+function isCopyModifier(event: DragEvent): boolean {
+  return event.shiftKey || event.altKey || event.ctrlKey || event.metaKey
+}
+
+function onRowDragStart(event: DragEvent, f: DiskFile) {
+  if (!canDragItem(f)) {
+    event.preventDefault()
+    return
+  }
+  const items =
+    selectedSet.value.has(f.id) && selectedFiles.value.length > 1
+      ? selectedFiles.value
+      : [f]
+  const valid = items.filter(
+    (x) => x && x.id && x.permissions?.editable !== false,
+  )
+  if (!valid.length) {
+    event.preventDefault()
+    return
+  }
+  internalDrag.value = {
+    files: valid.map((x) => ({ ...x })),
+    sourceDirId: disk.currentDirId,
+  }
+  dropTargetId.value = ''
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'copyMove'
+    try {
+      event.dataTransfer.setData(
+        INTERNAL_DRAG_TYPE,
+        JSON.stringify({
+          ids: valid.map((x) => x.id),
+          sourceDirId: disk.currentDirId,
+        }),
+      )
+      event.dataTransfer.setData(
+        'text/plain',
+        valid.map((x) => x.name).join('\n'),
+      )
+    } catch {
+      /* 忽略 setData 失败 */
+    }
+  }
+}
+
+function onRowDragEnd() {
+  internalDrag.value = null
+  dropTargetId.value = ''
+  dragging.value = false
+}
+
+function canDropOnDir(
+  target: DiskFile,
+  drag: { files: DiskFile[] },
+): boolean {
+  if (target.type !== 'D' || !target.id) return false
+  if (!isNormalFilesContext.value) return false
+  if (disk.currentDirId && target.id === disk.currentDirId) return false
+  if (drag.files.some((f) => f.type === 'D' && f.id === target.id)) {
+    return false
+  }
+  return true
+}
+
+function onRowDragOver(event: DragEvent, target: DiskFile) {
+  if (!internalDrag.value || target.type !== 'D') return
+  event.preventDefault()
+  event.stopPropagation()
+  const valid = canDropOnDir(target, internalDrag.value)
+  if (valid) {
+    dropTargetId.value = target.id
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = isCopyModifier(event) ? 'copy' : 'move'
+    }
+  } else {
+    if (dropTargetId.value === target.id) dropTargetId.value = ''
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'none'
+  }
+}
+
+function onRowDragLeave(event: DragEvent, target: DiskFile) {
+  const current = event.currentTarget as HTMLElement | null
+  const related = event.relatedTarget as Node | null
+  if (current && related && current.contains(related)) return
+  if (dropTargetId.value === target.id) dropTargetId.value = ''
+}
+
+async function onRowDrop(event: DragEvent, target: DiskFile) {
+  const drag = resolveInternalDrag(event)
+  if (!drag) return
+  event.preventDefault()
+  event.stopPropagation()
+  dropTargetId.value = ''
+  internalDrag.value = null
+  if (!isNormalFilesContext.value) {
+    disk.error = '当前状态不能移动或复制'
+    return
+  }
+  if (target.type !== 'D') {
+    disk.error = '只能拖放到目录上'
+    return
+  }
+  if (!canDropOnDir(target, drag)) {
+    disk.error = '不能拖放到自身或当前目录'
+    return
+  }
+  const op: 'move' | 'copy' = isCopyModifier(event) ? 'copy' : 'move'
+  await performInternalTransfer(drag.files, target.id, target.name, op)
+}
+
+watch(
+  () => disk.currentDrive?.id || '',
+  () => {
+    clipboard.value = null
+    internalDrag.value = null
+    dropTargetId.value = ''
+  },
+)
+
+watch(
+  () =>
+    [auth.isLoggedIn, auth.user?.id || authService.getCurrentUserId()] as const,
+  () => {
+    clipboard.value = null
+    internalDrag.value = null
+    dropTargetId.value = ''
+  },
+)
 const showBatchCollect = computed(
   () => isFilesContext.value && !inSharedDir.value,
 )
-const batchBusy = computed(() => batchCollecting.value || batchDeleting.value)
+const batchBusy = computed(() => batchCollecting.value || batchDeleting.value || batchVectorizing.value)
 const batchDownloadDisabled = computed(
   () => selectedFiles.value.some((f) => f.permissions?.downloadable === false),
 )
@@ -1562,6 +2135,9 @@ const batchMoveCopyDisabled = computed(
 )
 const batchShareDisabled = computed(
   () => selectedFiles.value.some((f) => f.permissions?.shareable === false),
+)
+const batchVectorizeDisabled = computed(
+  () => !selectedFiles.value.length || selectedFiles.value.some((f) => !canVectorizeItem(f)),
 )
 
 async function onBatchDownload() {
@@ -1862,6 +2438,530 @@ const currentShareRef = computed<PanShareItem | null>(() => {
   }
 })
 
+/* ============ 本地打开 / 本地编辑（D7 / D6 降级） ============ */
+
+const localOpeningKeys = ref<string[]>([])
+const localEditingKeys = ref<string[]>([])
+
+function pushBusy(list: string[], key: string) {
+  if (key && !list.includes(key)) list.push(key)
+}
+
+function removeBusy(list: string[], key: string) {
+  const idx = list.indexOf(key)
+  if (idx >= 0) list.splice(idx, 1)
+}
+
+function errorText(error: unknown, fallback: string): string {
+  const raw =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : ''
+  const text = String(raw || '').trim()
+  if (!text) return fallback
+  return /[\u4e00-\u9fa5]/.test(text) ? text : `${fallback}：${text}`
+}
+
+function localOpenKey(f: DiskFile): string {
+  return `${disk.currentShareId || ''}:${f.id}`
+}
+
+function shareFileKey(s: PanShareItem): string {
+  return `share:${s.id}:${s.resourceId || s.id}`
+}
+
+function localOpenInput(f: DiskFile, shareId?: string) {
+  const input: { id: string; name: string; type: 'F'; shareId?: string } = {
+    id: f.id,
+    name: f.name,
+    type: 'F',
+  }
+  const sid = shareId || disk.currentShareId
+  if (sid) input.shareId = sid
+  return input
+}
+
+function canLocalOpen(f: DiskFile): boolean {
+  if (f.type !== 'F' || !f.id) return false
+  const perms = f.permissions || {}
+  const topLocalPreviewable = (
+    f as DiskFile & { localPreviewable?: boolean }
+  ).localPreviewable
+  const localPreviewable = topLocalPreviewable ?? perms.localPreviewable
+  return perms.downloadable !== false || localPreviewable !== false
+}
+
+function canLocalOpenShare(s: PanShareItem): boolean {
+  if (s.resourceType !== 'F' || !(s.resourceId || s.id)) return false
+  const perms = s.permissions || {}
+  return perms.downloadable !== false || perms.localPreviewable !== false
+}
+
+function canLocalEdit(f: DiskFile): boolean {
+  if (f.type !== 'F' || !f.id) return false
+  const kind = disk.currentDrive?.kind
+  return (
+    !disk.currentShareId &&
+    !disk.searchKeyword &&
+    kind !== 'shared' &&
+    kind !== 'myshare' &&
+    f.permissions?.editable !== false
+  )
+}
+
+function isLocalOpening(key: string): boolean {
+  return localOpeningKeys.value.includes(key)
+}
+
+function isLocalEditing(key: string): boolean {
+  return localEditingKeys.value.includes(key)
+}
+
+async function onLocalOpen(f: DiskFile) {
+  if (!canLocalOpen(f)) return
+  const key = localOpenKey(f)
+  if (localOpeningKeys.value.includes(key)) return
+  disk.error = ''
+  notice.value = ''
+  pushBusy(localOpeningKeys.value, key)
+  try {
+    await openFileLocally(localOpenInput(f))
+    notice.value = `已在本地打开「${f.name}」`
+  } catch (e) {
+    disk.error = errorText(e, '本地打开失败')
+  } finally {
+    removeBusy(localOpeningKeys.value, key)
+  }
+}
+
+async function onLocalOpenShare(s: PanShareItem) {
+  if (!canLocalOpenShare(s)) return
+  const id = String(s.resourceId || s.id || '')
+  const key = shareFileKey(s)
+  if (!id || localOpeningKeys.value.includes(key)) return
+  disk.error = ''
+  notice.value = ''
+  pushBusy(localOpeningKeys.value, key)
+  try {
+    await openFileLocally({ id, name: s.title, type: 'F', shareId: s.id })
+    notice.value = `已在本地打开「${s.title}」`
+  } catch (e) {
+    disk.error = errorText(e, '本地打开失败')
+  } finally {
+    removeBusy(localOpeningKeys.value, key)
+  }
+}
+
+async function onLocalEdit(f: DiskFile) {
+  if (!canLocalEdit(f)) return
+  const key = localOpenKey(f)
+  if (localEditingKeys.value.includes(key)) return
+  disk.error = ''
+  notice.value = ''
+  pushBusy(localEditingKeys.value, key)
+  try {
+    const result = await openFileForLocalEdit(localOpenInput(f))
+    if (result.canUploadBack === false) {
+      notice.value = `已下载并打开「${f.name}」；当前版本暂不支持自动回传，请修改后手动上传`
+    } else {
+      notice.value = `已在本地打开「${f.name}」`
+    }
+  } catch (e) {
+    disk.error = errorText(e, '本地编辑失败')
+  } finally {
+    removeBusy(localEditingKeys.value, key)
+  }
+}
+
+/* ============ 知识化（F4） ============ */
+
+const vectorizingKeys = ref<string[]>([])
+const batchVectorizing = ref(false)
+
+function canVectorizeItem(f: DiskFile): boolean {
+  const kind = disk.currentDrive?.kind
+  return (
+    knowledgeConfigured.value &&
+    !!f.id &&
+    !disk.currentShareId &&
+    !disk.searchKeyword &&
+    !isShareRoot.value &&
+    !isMyShareRoot.value &&
+    !!kind &&
+    SYNCABLE_KINDS.has(kind) &&
+    f.permissions?.readable !== false
+  )
+}
+
+function isVectorizing(f: DiskFile): boolean {
+  return vectorizingKeys.value.includes(`${f.type}:${f.id}`)
+}
+
+async function submitVectorize(items: DiskFile[]): Promise<boolean> {
+  if (!items.length) {
+    disk.error = '请选择要知识化的文件或目录'
+    return false
+  }
+  const ownerId = authService.getCurrentUserId()
+  disk.error = ''
+  notice.value = ''
+  try {
+    await vectorizeFiles(
+      items.map((f) => ({ id: f.id, type: f.type })),
+      ownerId,
+      { traverseSubfolder: true, type: 1 },
+    )
+    notice.value = '已提交知识化，请在知识库中查看进度'
+    return true
+  } catch (e) {
+    disk.error = errorText(e, '知识化失败')
+    return false
+  }
+}
+
+async function onVectorize(f: DiskFile) {
+  if (!canVectorizeItem(f)) return
+  const key = `${f.type}:${f.id}`
+  if (vectorizingKeys.value.includes(key)) return
+  pushBusy(vectorizingKeys.value, key)
+  try {
+    await submitVectorize([f])
+  } finally {
+    removeBusy(vectorizingKeys.value, key)
+  }
+}
+
+async function onBatchVectorize() {
+  if (batchVectorizing.value || batchVectorizeDisabled.value) return
+  const items = selectedFiles.value.filter(canVectorizeItem)
+  if (!items.length) {
+    disk.error = '所选条目不可知识化'
+    return
+  }
+  batchVectorizing.value = true
+  try {
+    if (await submitVectorize(items)) selectedIds.value = []
+  } finally {
+    batchVectorizing.value = false
+  }
+}
+
+/* ============ 视频预览（F8） ============ */
+
+const VIDEO_EXT = new Set([
+  'mp4',
+  'mov',
+  'avi',
+  'mkv',
+  'flv',
+  'wmv',
+  'webm',
+  'rmvb',
+  'rm',
+  'm4v',
+  'mpg',
+  'mpeg',
+  '3gp',
+  'ts',
+  'm2ts',
+])
+
+const videoBusyKeys = ref<string[]>([])
+const videoPreviewOpen = ref(false)
+const videoPreviewInfo = ref<{
+  name: string
+  url: string
+  headers: Record<string, string>
+} | null>(null)
+
+function videoBusyKey(fileId: string, shareId?: string): string {
+  return shareId
+    ? `share:${shareId}:${fileId}`
+    : `${disk.currentShareId || ''}:${fileId}`
+}
+
+function isVideoBusy(key: string): boolean {
+  return videoBusyKeys.value.includes(key)
+}
+
+function isVideoExtName(name: string): boolean {
+  const ext = extOf(name)
+  return !!ext && VIDEO_EXT.has(ext)
+}
+
+function isVideoFile(f: DiskFile): boolean {
+  if (f.type !== 'F' || !f.id) return false
+  const ext = (f.ext || extOf(f.name) || '').toLowerCase()
+  return VIDEO_EXT.has(ext)
+}
+
+function canVideoPreview(f: DiskFile): boolean {
+  return (
+    videoConfigured.value &&
+    isVideoFile(f) &&
+    f.permissions?.previewable !== false
+  )
+}
+
+function canVideoPreviewShare(s: PanShareItem): boolean {
+  return (
+    videoConfigured.value &&
+    s.resourceType === 'F' &&
+    isVideoExtName(s.title) &&
+    s.permissions?.previewable !== false
+  )
+}
+
+async function openVideoPreview(
+  file: { id: string; name: string },
+  shareId?: string,
+) {
+  const key = videoBusyKey(file.id, shareId)
+  if (!file.id || videoBusyKeys.value.includes(key)) return
+  disk.error = ''
+  notice.value = ''
+  pushBusy(videoBusyKeys.value, key)
+  try {
+    const status = await getVideoStatus(file.id, shareId || undefined)
+    if (!status.ready) {
+      if (status.converting) {
+        notice.value = '视频正在转换，请稍后再试'
+      } else {
+        notice.value = status.message
+          ? `视频暂未就绪：${status.message}`
+          : '视频暂未就绪，请稍后再试'
+      }
+      return
+    }
+    const info = resolveVideoPreview(
+      file.id,
+      shareId ? { shareId } : {},
+    )
+    videoPreviewInfo.value = {
+      name: file.name,
+      url: info.url,
+      headers: { ...info.headers },
+    }
+    videoPreviewOpen.value = true
+  } catch (e) {
+    disk.error = errorText(e, '视频预览失败')
+  } finally {
+    removeBusy(videoBusyKeys.value, key)
+  }
+}
+
+async function onVideoPreview(f: DiskFile) {
+  if (!canVideoPreview(f)) return
+  await openVideoPreview({ id: f.id, name: f.name })
+}
+
+async function onVideoPreviewShare(s: PanShareItem) {
+  if (!canVideoPreviewShare(s)) return
+  const id = String(s.resourceId || s.id || '')
+  if (!id) return
+  await openVideoPreview({ id, name: s.title }, s.id)
+}
+
+/* ============ 邮件发送分享链接（E7 客户端替代） ============ */
+
+const emailBusyIds = ref<string[]>([])
+
+function isEmailBusy(id: string): boolean {
+  return emailBusyIds.value.includes(id)
+}
+
+async function onEmailShare(s: PanShareItem) {
+  if (!s.id || emailBusyIds.value.includes(s.id)) return
+  disk.error = ''
+  notice.value = ''
+  pushBusy(emailBusyIds.value, s.id)
+  try {
+    const shareUrl = String(s.href || '').trim() || buildSharePageUrl(s.id)
+    await openShareLinkCompose({
+      shareUrl,
+      password: s.password,
+      subject: `文件分享：${s.title || '共享文件'}`,
+    })
+    notice.value = '已打开写信窗口'
+  } catch (e) {
+    disk.error = errorText(e, '打开写信窗口失败')
+  } finally {
+    removeBusy(emailBusyIds.value, s.id)
+  }
+}
+
+/* ============ 空间菜单（A6 best-effort） ============ */
+
+function normalizeSpaceKey(raw: unknown): string {
+  return String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\/+/, '')
+    .replace(/[\s_-]+/g, '')
+}
+
+function flattenSpaceMenu(items: DiskSpaceMenuItem[]): DiskSpaceMenuItem[] {
+  const out: DiskSpaceMenuItem[] = []
+  const walk = (list: DiskSpaceMenuItem[]) => {
+    for (const item of list) {
+      if (!item) continue
+      out.push(item)
+      if (item.children?.length) walk(item.children)
+    }
+  }
+  walk(items)
+  return out
+}
+
+const SPACE_KIND_ALIASES: Record<string, string[]> = {
+  private: ['private', 'user', 'personal', '个人盘', '个人', '个人云盘'],
+  team: ['team', 'group', '团队盘', '团队', '团队空间'],
+  org: ['org', 'organization', 'department', 'dept', '公司盘', '部门', '部门盘'],
+  public: ['public', '公开文档', '公共文档', '公开'],
+  shared: ['shared', 'shareto', 'sharein', '共享给我', '收到共享'],
+  myshare: ['myshare', 'myshares', 'shareout', 'myShare', '我的共享', '我共享的', '发出的共享'],
+}
+
+function matchSpaceMenuItem(
+  drive: DiskDrive,
+  menu: DiskSpaceMenuItem[],
+): { item: DiskSpaceMenuItem; index: number } | null {
+  const candidates = new Set<string>()
+  const add = (value: unknown) => {
+    const key = normalizeSpaceKey(value)
+    if (key) candidates.add(key)
+  }
+  add(drive.id)
+  if (drive.id.startsWith('/Public/')) add('/Public')
+  add(drive.kind)
+  add(drive.name)
+  if (drive.classId) add(drive.classId)
+  for (const alias of SPACE_KIND_ALIASES[drive.kind] || []) add(alias)
+
+  let bestIndex = -1
+  let bestItem: DiskSpaceMenuItem | null = null
+  let bestScore = 0
+  menu.forEach((item, index) => {
+    const keys = [item.code, item.id, item.name]
+      .map(normalizeSpaceKey)
+      .filter(Boolean)
+    if (!keys.length) return
+    let score = 0
+    for (const key of keys) {
+      if (candidates.has(key)) {
+        score = Math.max(score, 100)
+        continue
+      }
+      for (const candidate of candidates) {
+        // 仅中文名称允许包含匹配，避免 share / myshare 这类英文标识互相误配。
+        const bothCjk = /[\u4e00-\u9fa5]/.test(key) && /[\u4e00-\u9fa5]/.test(candidate)
+        if (
+          bothCjk &&
+          candidate.length >= 2 &&
+          (key.includes(candidate) || candidate.includes(key))
+        ) {
+          score = Math.max(score, 50)
+        }
+      }
+    }
+    if (
+      drive.kind === 'public' &&
+      drive.classId &&
+      keys.some((k) => k === normalizeSpaceKey(drive.classId))
+    ) {
+      score += 100
+    }
+    if (score > bestScore) {
+      bestScore = score
+      bestIndex = index
+      bestItem = item
+    }
+  })
+  if (bestIndex < 0 || !bestItem) return null
+  return { item: bestItem, index: bestIndex }
+}
+
+function applySpaceMenuOrder(
+  drives: DiskDrive[],
+  menu: DiskSpaceMenuItem[],
+): DiskDrive[] | null {
+  const flatMenu = flattenSpaceMenu(menu)
+  if (!drives.length || !flatMenu.length) return null
+  const currentId = disk.currentDrive?.id || ''
+  const decorated = drives.map((drive, index) => ({
+    drive,
+    index,
+    match: matchSpaceMenuItem(drive, flatMenu),
+  }))
+  if (!decorated.some((entry) => entry.match)) return null
+
+  const filtered = decorated.filter((entry) => {
+    if (!entry.match) return true
+    if (entry.match.item.canShow === false && entry.drive.id !== currentId) {
+      return false
+    }
+    return true
+  })
+  const kept = filtered.length ? filtered : decorated
+  kept.sort((a, b) => {
+    const ai = a.match ? a.match.index : Number.MAX_SAFE_INTEGER
+    const bi = b.match ? b.match.index : Number.MAX_SAFE_INTEGER
+    if (ai !== bi) return ai - bi
+    return a.index - b.index
+  })
+
+  let changed = kept.length !== drives.length
+  const next = kept.map((entry) => {
+    const { drive, match } = entry
+    if (!match) return { ...drive }
+    const menuName = String(match.item.name || '').trim()
+    let name = drive.name
+    if (menuName) {
+      if (drive.kind === 'public') {
+        // 公开文档按分类拆分，只有精确匹配分类 id/名称时才重命名，避免把多个分类改成同一个名字。
+        const exactClass =
+          !!drive.classId &&
+          [match.item.id, match.item.code, match.item.name].some(
+            (v) => normalizeSpaceKey(v) === normalizeSpaceKey(drive.classId),
+          )
+        if (exactClass) name = menuName
+      } else {
+        name = menuName
+      }
+    }
+    if (name !== drive.name) changed = true
+    return { ...drive, name }
+  })
+  if (!changed) {
+    const orderChanged = next.some(
+      (d, i) => d.id !== drives[i]?.id || d.name !== drives[i]?.name,
+    )
+    if (!orderChanged) return null
+  }
+  return next
+}
+
+async function loadAndApplySpaceMenu() {
+  try {
+    const menu = await getSpaceMenu()
+    if (!menu.length) return
+    const next = applySpaceMenuOrder(disk.drives, menu)
+    if (!next) return
+    disk.drives = next
+    const cur = disk.currentDrive
+    if (cur) {
+      const updated = next.find((d) => d.id === cur.id)
+      if (updated && updated.name !== cur.name) {
+        disk.currentDrive = { ...cur, name: updated.name }
+      }
+    }
+  } catch {
+    /* 空间菜单只是 best-effort：失败保持现有盘列表，不阻断主流程 */
+  }
+}
+
 /* ============ 工具函数：文件展示与操作 ============ */
 
 interface FileAction {
@@ -1869,6 +2969,7 @@ interface FileAction {
   label: string
   class?: string
   title?: string
+  disabled?: boolean
 }
 
 function fileIcon(f: DiskFile): string {
@@ -1911,6 +3012,36 @@ function fileActions(f: DiskFile): FileAction[] {
     actions.push({ key: 'locate', label: '定位', class: 'secondary small' })
   }
   if (canPreviewFile(f)) actions.push({ key: 'preview', label: '预览', class: 'small' })
+  if (canVideoPreview(f)) {
+    const busy = isVideoBusy(videoBusyKey(f.id))
+    actions.push({
+      key: 'videoPreview',
+      label: busy ? '查询中…' : '视频预览',
+      class: 'secondary small',
+      title: '在应用内播放视频（需服务端转码就绪）',
+      disabled: busy,
+    })
+  }
+  if (canLocalOpen(f)) {
+    const busy = isLocalOpening(localOpenKey(f))
+    actions.push({
+      key: 'localOpen',
+      label: busy ? '打开中…' : '本地打开',
+      class: 'secondary small',
+      title: '下载到本地并用系统默认应用打开',
+      disabled: busy,
+    })
+  }
+  if (canLocalEdit(f)) {
+    const busy = isLocalEditing(localOpenKey(f))
+    actions.push({
+      key: 'localEdit',
+      label: busy ? '打开中…' : '本地编辑',
+      class: 'secondary small',
+      title: '下载并打开编辑（当前版本不会自动回传，需手动上传）',
+      disabled: busy,
+    })
+  }
   if (!disk.currentShareId && canOnlineEdit(f) && f.permissions?.onlineEditable !== false) {
     actions.push({ key: 'onlineEdit', label: '在线编辑', class: 'small' })
   }
@@ -1918,6 +3049,30 @@ function fileActions(f: DiskFile): FileAction[] {
     actions.push({ key: 'rename', label: '重命名', class: 'secondary small' })
     actions.push({ key: 'move', label: '移动', class: 'secondary small' })
     actions.push({ key: 'copy', label: '复制', class: 'secondary small' })
+  }
+  if (isNormalFilesContext.value && canEditItem(f)) {
+    actions.push({
+      key: 'clipCut',
+      label: '剪切',
+      class: 'secondary small',
+      title: '剪切到内部剪贴板，随后到目标目录粘贴',
+    })
+    actions.push({
+      key: 'clipCopy',
+      label: '复制到剪贴板',
+      class: 'secondary small',
+      title: '复制到内部剪贴板（区别于复制到指定目录）',
+    })
+  }
+  if (canVectorizeItem(f)) {
+    const busy = isVectorizing(f)
+    actions.push({
+      key: 'vectorize',
+      label: busy ? '知识化中…' : '知识化',
+      class: 'secondary small',
+      title: '提交到 AI 知识库',
+      disabled: busy,
+    })
   }
   if (canSyncDir(f)) {
     const task = syncTaskFor(f)
@@ -1957,10 +3112,16 @@ function onFileAction(key: string, f: DiskFile) {
     case 'openSearchDir': void onOpenSearchDir(f); break
     case 'locate': void onLocate(f); break
     case 'preview': void onPreview(f); break
+    case 'videoPreview': void onVideoPreview(f); break
+    case 'localOpen': void onLocalOpen(f); break
+    case 'localEdit': void onLocalEdit(f); break
     case 'onlineEdit': void onOnlineEdit(f); break
     case 'rename': onRename(f); break
     case 'move': onMoveCopy(f, 'move'); break
     case 'copy': onMoveCopy(f, 'copy'); break
+    case 'clipCut': setClipboard('cut', [f]); break
+    case 'clipCopy': setClipboard('copy', [f]); break
+    case 'vectorize': void onVectorize(f); break
     case 'sync': onSyncDir(f); break
     case 'share': onShare(f); break
     case 'versions': onVersions(f); break
@@ -2020,7 +3181,9 @@ onMounted(async () => {
     router.replace('/login')
     return
   }
+  refreshFeatureFlags()
   await disk.loadDrives()
+  void loadAndApplySpaceMenu()
   if (route.query.share) await handleShareDeepLink()
   else await handleSearchDeepLink()
 })
@@ -2704,6 +3867,11 @@ function onDragLeave(event: DragEvent) {
 
 function onDrop(event: DragEvent) {
   dragging.value = false
+  if (hasInternalDragData(event) || internalDrag.value) {
+    internalDrag.value = null
+    dropTargetId.value = ''
+    return
+  }
   const transfer = event.dataTransfer
   // webkitGetAsEntry 只能在 drop 事件同步阶段读取，必须先把条目抓出来再异步遍历。
   const entries: FileSystemEntry[] = []
@@ -2986,6 +4154,25 @@ tbody tr:hover { background: var(--hover); }
 .ops { display: flex; gap: 5px; flex-wrap: wrap; }
 .ops .small { padding: 4px 9px; }
 .ops .synced-btn { color: var(--primary); border-color: var(--primary); }
+tbody tr[draggable='true'] { cursor: grab; }
+tbody tr.drop-target {
+  background: var(--selected);
+  outline: 2px dashed var(--primary);
+  outline-offset: -2px;
+}
+.card-drag-wrap { min-width: 0; display: flex; }
+.card-drag-wrap > * { flex: 1; min-width: 0; }
+.card-drag-wrap.drop-target {
+  border-radius: 10px;
+  outline: 2px dashed var(--primary);
+  outline-offset: 2px;
+}
+.clipboard-bar {
+  padding: 8px 20px; background: var(--bg-subtle); border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px;
+  font-size: 12px; color: var(--text-muted);
+}
+.clipboard-info { flex: 1; min-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* 共享列表：名称列可换行，其余列不挤压 */
 .share-table th { white-space: nowrap; }
 .share-table td.nowrap { white-space: nowrap; }
