@@ -155,14 +155,104 @@ async function request<T>(
 }
 
 const LIST_PAGE_SIZE = 100
+/** 默认排序字段（与原版 `link-module-document` 的 `name asc` 一致） */
 const LIST_SORT_FIELD = 'name asc'
+
+/** 目录排序键：名称 / 修改时间 / 大小 */
+export type PanDirSortKey = 'name' | 'updatedAt' | 'size'
+/** 排序方向 */
+export type PanDirSortDir = 'asc' | 'desc'
+
+/**
+ * 组装 `/items` 的 `sortField`。
+ * 原版新文档模块实测支持：`name asc|desc`、`size asc|desc`、`updatedAt asc|desc`
+ * （`creatorBy` 列在原版会被映射为 `updatedAt`，这里不暴露）。
+ */
+export function buildDirSortField(
+  key: PanDirSortKey,
+  dir: PanDirSortDir = 'asc',
+): string {
+  const k: PanDirSortKey =
+    key === 'updatedAt' || key === 'size' ? key : 'name'
+  const d: PanDirSortDir = dir === 'desc' ? 'desc' : 'asc'
+  return `${k} ${d}`
+}
+
+export interface PanDirPageOptions {
+  /** 绝对偏移，默认 0 */
+  offset?: number
+  /** 每页条数，默认 100 */
+  limit?: number
+  /** 服务端排序字段，如 `name asc` / `size desc`；默认 `name asc` */
+  sortField?: string
+  /** 浏览别人分享给我的目录时传分享 id，会带 xShareId / x-share-id 头 */
+  shareId?: string
+}
+
+export interface PanDirPage {
+  items: PanDiskItem[]
+  /** 服务端返回的总数；服务端未返回时为 0 */
+  total: number
+  hasMore: boolean
+  offset: number
+  limit: number
+}
+
+async function fetchDirPage(
+  dirId: string,
+  offset: number,
+  limit: number,
+  sortField: string,
+  headers?: Record<string, string>,
+): Promise<PanDirPage> {
+  const safeOffset = Math.max(0, Math.floor(offset || 0))
+  const safeLimit = Math.max(1, Math.floor(limit || LIST_PAGE_SIZE))
+  const q = new URLSearchParams({
+    offset: String(safeOffset),
+    limit: String(safeLimit),
+    sortField: sortField || LIST_SORT_FIELD,
+  })
+  const json = await requestRaw(
+    'GET',
+    `/v1/directories/${encodeURIComponent(dirId)}/items?` + q.toString(),
+    undefined,
+    headers,
+  )
+  const items: PanDiskItem[] = Array.isArray(json.data) ? json.data : []
+  const total = Number(json.total) || 0
+  // 有 total 用 total 收敛；没有 total 时短页即末页。
+  const hasMore =
+    total > 0
+      ? safeOffset + items.length < total
+      : items.length >= safeLimit && items.length > 0
+  return { items, total, hasMore, offset: safeOffset, limit: safeLimit }
+}
+
+/**
+ * 拉取目录的一页（服务端分页 + 排序）。
+ * 走 `GET /v1/directories/{dirId}/items?offset=&limit=&sortField=`，
+ * 响应 `data` 为条目数组、`total` 为总数。
+ */
+export async function listDirPage(
+  dirId: string,
+  options: PanDirPageOptions = {},
+): Promise<PanDirPage> {
+  const headers = options.shareId ? shareHeaders(options.shareId) : undefined
+  return fetchDirPage(
+    dirId,
+    options.offset ?? 0,
+    options.limit ?? LIST_PAGE_SIZE,
+    options.sortField || LIST_SORT_FIELD,
+    headers,
+  )
+}
 
 /**
  * 逐页拉完目录。
  *
  * `/items` 不带 `offset/limit` 时服务端只回 20 条（原版按 `offset`/`limit`
  * 翻页，并用响应里的 `total` 判断是否取完），不翻页会丢条目。这里取到
- * `total` 或遇到空页/重复页为止。
+ * `total` 或遇到空页/重复页为止。同步/下载等需要完整目录的调用方依赖此语义。
  */
 async function listDirPaged(
   dirId: string,
@@ -173,14 +263,14 @@ async function listDirPaged(
   let offset = 0
   // 上限只是防服务端忽略 offset 时死循环；正常目录远小于此。
   for (let page = 0; page < 500; page += 1) {
-    const json = await requestRaw(
-      'GET',
-      `/v1/directories/${encodeURIComponent(dirId)}/items?offset=${offset}` +
-        `&limit=${LIST_PAGE_SIZE}&sortField=${encodeURIComponent(LIST_SORT_FIELD)}`,
-      undefined,
+    const res = await fetchDirPage(
+      dirId,
+      offset,
+      LIST_PAGE_SIZE,
+      LIST_SORT_FIELD,
       headers,
     )
-    const items: PanDiskItem[] = Array.isArray(json.data) ? json.data : []
+    const items = res.items
     let added = 0
     for (const it of items) {
       const id = String(it && it.id)
@@ -190,16 +280,37 @@ async function listDirPaged(
       added += 1
     }
     if (!items.length || added === 0) break
-    const total = Number(json.total) || 0
-    if (total > 0 && out.length >= total) break
+    if (res.total > 0 && out.length >= res.total) break
     offset += items.length
   }
   return out
 }
 
-/** 列出目录内容 */
+/** 列出目录内容（自动翻页拉全，供同步/下载等依赖完整列表的调用方使用） */
 export async function listDir(dirId: string): Promise<PanDiskItem[]> {
   return listDirPaged(dirId)
+}
+
+/**
+ * 云盘全盘搜索高级筛选（pan-index `/v2/search` 的 `filters`）。
+ * 字段与原版搜索面板一致：
+ * - extension: 扩展名数组（如 `['doc','pdf']`，也兼容单个字符串）
+ * - startDate / endDate: 时间范围（原版传字符串，如 `yyyy-MM-dd`）
+ * - greaterThan / lessThan: 文件大小范围（原版传字符串，如 `'25'`，单位 MB）
+ * - createUsers / updateUsers: 创建人 / 更新人 id 或姓名列表
+ * 服务端未联调前按宽松透传处理，额外字段也原样带上。
+ */
+export interface PanSearchFilters {
+  extension?: string | string[]
+  startDate?: string | number
+  endDate?: string | number
+  greaterThan?: number | string
+  lessThan?: number | string
+  createUsers?: string[]
+  updateUsers?: string[]
+  /** 限定目录 id（由 searchDiskIndex 的 dirPath 合并写入） */
+  dirPath?: string
+  [key: string]: unknown
 }
 
 export interface PanSearchOptions {
@@ -209,6 +320,27 @@ export interface PanSearchOptions {
   type?: 1 | 2
   /** 传目录 id 时只搜该目录；不传表示整个云盘 */
   dirPath?: string
+  /** 高级筛选（扩展名/时间/大小/创建人/更新人） */
+  filters?: PanSearchFilters
+}
+
+function buildSearchFilters(options: PanSearchOptions): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  if (options.dirPath) out.dirPath = options.dirPath
+  const raw = options.filters
+  if (raw && typeof raw === 'object') {
+    for (const [key, value] of Object.entries(raw)) {
+      if (value === undefined || value === null || value === '') continue
+      if (Array.isArray(value) && value.length === 0) continue
+      if (key === 'extension' && typeof value === 'string') {
+        // 原版 extension 固定为数组，单个字符串包一层
+        out[key] = [value]
+      } else {
+        out[key] = value
+      }
+    }
+  }
+  return out
 }
 
 export interface PanSearchResult {
@@ -242,7 +374,7 @@ export async function searchDiskIndex(
     page,
     limit,
     type: options.type || 1,
-    filters: options.dirPath ? { dirPath: options.dirPath } : {},
+    filters: buildSearchFilters(options),
   }
 
   const doFetch = (token: string) =>
@@ -610,14 +742,96 @@ function shareHeaders(shareId: string): Record<string, string> {
   return { 'x-share-id': shareId, xShareId: shareId }
 }
 
+/** 分享内的资源条目（`/v1/share/resources` 返回，用于部分转存勾选） */
+export interface PanShareResourceItem {
+  id: string
+  resourceId: string
+  name: string
+  title?: string
+  type: 'D' | 'F'
+  resourceType: 'D' | 'F'
+  size?: number | null
+  updatedAt?: number | null
+  parentId?: string
+  permissions?: Record<string, boolean>
+  operationPerm?: Record<string, boolean>
+  /** 资源所属分享 id（原版前端会给每行补 xShareId） */
+  shareId?: string
+  /** 1 = 我发出的，2 = 别人发给我的 */
+  shareWay?: number
+  [key: string]: unknown
+}
+
+function normalizeShareResourceType(row: any): 'D' | 'F' {
+  const t = row?.resourceType ?? row?.type
+  return t === 'D' || t === 'DIRECTORY' ? 'D' : 'F'
+}
+
 /**
- * 转存共享到自己的目录。
- * whole=true 表示整条共享；targetDirId 通常是个人盘根目录（CurrentUserId）。
+ * 列出分享内的资源（原版 `shareResourcesList`）：
+ *   GET /v1/share/resources?shareId=<id>
+ *   头：xShareId（同时带 x-share-id 兼容下载接口）
+ * 返回 `data` 为资源数组；用于转存时勾选部分资源（配合 whole=false）。
+ */
+export async function listShareResources(
+  shareId: string,
+): Promise<PanShareResourceItem[]> {
+  const id = String(shareId || '').trim()
+  if (!id) return []
+  const q = new URLSearchParams({ shareId: id })
+  const json = await requestRaw(
+    'GET',
+    '/v1/share/resources?' + q.toString(),
+    undefined,
+    shareHeaders(id),
+  )
+  const raw: any[] = Array.isArray(json.data)
+    ? json.data
+    : Array.isArray(json.data?.list)
+      ? json.data.list
+      : []
+  const out: PanShareResourceItem[] = []
+  for (const row of raw) {
+    if (!row || typeof row !== 'object') continue
+    const type = normalizeShareResourceType(row)
+    const resourceId = String(row.resourceId ?? row.id ?? '')
+    const rowId = String(row.id ?? row.resourceId ?? '')
+    if (!resourceId && !rowId) continue
+    out.push({
+      ...row,
+      id: rowId,
+      resourceId: resourceId || rowId,
+      name: String(row.name ?? row.title ?? ''),
+      title: row.title !== undefined ? String(row.title) : undefined,
+      type,
+      resourceType: type,
+      size: typeof row.size === 'number' ? row.size : null,
+      updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : null,
+      parentId: row.parentId !== undefined ? String(row.parentId) : undefined,
+      permissions: row.permissions,
+      operationPerm: row.operationPerm || row.permissions,
+      shareId: row.shareId !== undefined ? String(row.shareId) : undefined,
+      shareWay: typeof row.shareWay === 'number' ? row.shareWay : undefined,
+    })
+  }
+  return out
+}
+
+/**
+ * 转存共享到指定目录（原版 `copyShareResources` → `/v1/share/transfer`）。
+ *
+ * - 不传 resources（或空数组）时 `whole=true`，整条共享转存，兼容旧调用
+ *   `transferShare(shareId, targetDirId)`。
+ * - 传 resources 时 `whole=false`，只转存勾选的资源；`resources` 每项为
+ *   `{ resourceId, resourceType: 'D' | 'F' }`。
+ * - targetDirId 可为目标盘任意目录（个人盘根目录 = CurrentUserId）。
+ * - 请求头带 xShareId / x-share-id。
  */
 export function transferShare(
   shareId: string,
   targetDirId: string,
   resources: PanShareResource[] = [],
+  whole: boolean = resources.length === 0,
 ): Promise<unknown> {
   return request(
     'POST',
@@ -625,7 +839,7 @@ export function transferShare(
     {
       shareLinkId: shareId,
       shareResources: resources,
-      whole: true,
+      whole,
       targetDirId,
     },
     shareHeaders(shareId),
@@ -728,6 +942,15 @@ export async function listSharedDir(
   return listDirPaged(dirId, shareHeaders(shareId))
 }
 
+/** 分页浏览分享目录内容（支持排序与加载更多） */
+export function listSharedDirPage(
+  dirId: string,
+  shareId: string,
+  options: Omit<PanDirPageOptions, 'shareId'> = {},
+): Promise<PanDirPage> {
+  return listDirPage(dirId, { ...options, shareId })
+}
+
 /** 下载分享里的文件（下载地址同样要带 x-share-id） */
 export function sharedDownloadUrl(fileId: string, shareId: string): Promise<string> {
   return request<string>(
@@ -817,6 +1040,13 @@ export function deleteItem(item: PanDiskItem): Promise<unknown> {
   return item.type === 'D'
     ? request('POST', '/v1/directories/delete?dirId=' + encodeURIComponent(item.id))
     : request('POST', '/v1/files/delete', { ids: [item.id] })
+}
+
+/** 批量删除文件（`/v1/files/delete { ids }`；目录仍需逐条走 deleteItem） */
+export function deleteFiles(ids: string[]): Promise<unknown> {
+  const list = (ids || []).map((id) => String(id || '')).filter(Boolean)
+  if (!list.length) return Promise.resolve()
+  return request('POST', '/v1/files/delete', { ids: list })
 }
 
 /** 校验并规范化文件/目录名称（重命名弹窗与 store 共用） */
