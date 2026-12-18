@@ -65,6 +65,13 @@ export interface DiskDrive {
   classId?: string
 }
 
+/** 导航历史快照：恢复盘、面包屑与共享上下文（不保存搜索态，恢复即退出搜索） */
+export interface DiskNavSnapshot {
+  drive: DiskDrive
+  trail: Array<{ id: string; name: string }>
+  shareId: string
+}
+
 /** 目录下载（整棵树保存到本机）的状态 */
 export interface DirDownloadState {
   name: string
@@ -554,6 +561,39 @@ export const useDiskStore = defineStore('disk', () => {
     }
     if (currentDirId.value) await list(currentDirId.value)
     else if (currentDrive.value) await openDrive(currentDrive.value)
+  }
+
+  /** 前进/后退：按快照恢复盘、面包屑与共享上下文并重新加载（退出搜索态） */
+  async function restoreNav(snapshot: DiskNavSnapshot) {
+    const drive: DiskDrive = { ...snapshot.drive }
+    currentDrive.value = drive
+    currentShareId.value = snapshot.shareId || ''
+    trail.value = (snapshot.trail || []).map((t) => ({ id: t.id, name: t.name }))
+    subEntries.value = []
+    shares.value = []
+    myShares.value = []
+    error.value = ''
+    resetListPaging()
+    clearSearch()
+    if (snapshot.shareId) {
+      if (trail.value.length > 1) await listShared(currentDirId.value)
+      else await loadShares()
+      return
+    }
+    if (drive.kind === 'shared') {
+      await loadShares()
+      return
+    }
+    if (drive.kind === 'myshare') {
+      await loadMyShares()
+      return
+    }
+    if (trail.value.length <= 1 && (drive.kind === 'team' || drive.kind === 'org')) {
+      await loadSub(drive.kind === 'team' ? '/Team' : '/Org')
+      return
+    }
+    if (currentDirId.value) await list(currentDirId.value)
+    else await openDrive(drive)
   }
 
   async function mkdir(name: string) {
@@ -1210,6 +1250,7 @@ export const useDiskStore = defineStore('disk', () => {
     enterTeam,
     jumpTo,
     refresh,
+    restoreNav,
     mkdir,
     rename,
     move,
