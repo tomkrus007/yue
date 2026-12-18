@@ -1,5 +1,5 @@
 //! 下载只接收前端 plugin-http 响应流的原始字节，不从 Rust 发外部 HTTP。
-use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex}};
+use std::{collections::HashMap, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::UNIX_EPOCH};
 use serde::Serialize;
 use tauri::{ipc::{InvokeBody, Request}, Manager, State};
 use tokio::io::AsyncWriteExt;
@@ -26,6 +26,29 @@ impl Downloads {
 }
 #[derive(Serialize)]
 pub struct SavedDownload { pub id: String, pub path: String }
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFileStat { pub size: u64, pub mtime: u64 }
+/// 本地编辑监听使用的文件状态：不存在/不是普通文件返回 None；
+/// 空路径与符号链接直接拒绝，避免监听指向意外目标。
+fn local_file_stat_impl(path: &str) -> Result<Option<LocalFileStat>, String> {
+    if path.trim().is_empty() { return Err("本地文件路径不能为空".into()); }
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("无法读取本地文件状态".into()),
+    };
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() { return Err("不支持监听符号链接文件".into()); }
+    if !file_type.is_file() { return Ok(None); }
+    let modified = metadata.modified().map_err(|_| "无法读取本地文件修改时间".to_string())?;
+    let mtime = modified.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    Ok(Some(LocalFileStat { size: metadata.len(), mtime }))
+}
+#[tauri::command]
+pub fn local_file_stat(path: String) -> Result<Option<LocalFileStat>, String> {
+    local_file_stat_impl(&path)
+}
 
 fn safe_id(id: &str) -> Result<&str, String> {
     if id.is_empty() || id.len() > 100 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return Err("下载标识无效".into()); }
@@ -240,6 +263,36 @@ mod tests {
         let second = reserve_path(&dir, "a.txt").unwrap();
         assert_ne!(first, second);
         assert_eq!(std::fs::read(first).unwrap(), b"existing");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn local_file_stat_tracks_size_mtime_and_missing() {
+        let dir = std::env::temp_dir().join(format!("yx-local-stat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(local_file_stat_impl("").is_err());
+        assert!(local_file_stat_impl("   ").is_err());
+        let missing = dir.join("missing.txt");
+        assert!(local_file_stat_impl(&missing.to_string_lossy()).unwrap().is_none());
+        let file = dir.join("edit.txt");
+        std::fs::write(&file, b"abc").unwrap();
+        let first = local_file_stat_impl(&file.to_string_lossy()).unwrap().unwrap();
+        assert_eq!(first.size, 3);
+        assert!(first.mtime > 0);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&file, b"abcdef").unwrap();
+        let second = local_file_stat_impl(&file.to_string_lossy()).unwrap().unwrap();
+        assert_eq!(second.size, 6);
+        assert!(second.mtime >= first.mtime);
+        // 目录不是普通文件，返回 None，不当作可监听文件
+        assert!(local_file_stat_impl(&dir.to_string_lossy()).unwrap().is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let link = dir.join("link.txt");
+            symlink(&file, &link).unwrap();
+            assert!(local_file_stat_impl(&link.to_string_lossy()).is_err());
+            std::fs::remove_file(link).unwrap();
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[tokio::test]

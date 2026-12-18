@@ -5,7 +5,8 @@
  *      GET  {panServerUri}/v1/space/menu
  *      GET  {panServerUri}/v1/space/{spaceId}/info
  *   D7 本地打开（下载到「下载目录/YX/本地打开」后交给系统默认应用）
- *      D6 本地编辑仅提供下载+打开，`canUploadBack: false`（见 openFileForLocalEdit 说明）
+ *   D6 本地编辑（下载打开 + 轮询本地修改稳定后自动回传：上传临时名→删除旧文件→重命名回原名；
+ *      旧云端文件进入回收站，回传后文件 id 会变化）
  *   F4 知识化（加入 AI 知识库）
  *      POST {ragExtendUri}/pan/vectorized/vectorized
  *      JSON { traverseSubfolder, itemList: [{ id, type }], ownerId, type }
@@ -32,6 +33,21 @@ import { downloadUrl, sharedDownloadUrl } from './disk-pan'
 import { readResponse, type SavedDownload } from './im/transfers'
 import { openComposeWindow, type ComposeSeed } from './composeWindow'
 import { loadAccount, loadSignatureHtml } from './mail'
+import {
+  startLocalEditWatch,
+  type LocalEditWatchCallbacks,
+} from './disk-local-edit'
+
+export {
+  listLocalEditWatches,
+  stopAllLocalEditWatches,
+  stopLocalEditWatch,
+} from './disk-local-edit'
+export type {
+  LocalEditWatchCallbacks,
+  LocalEditWatchStatus,
+  LocalEditWatchTarget,
+} from './disk-local-edit'
 
 /* ------------------------------------------------------------------ */
 /* 通用请求、错误脱敏与配置检查                                         */
@@ -536,7 +552,7 @@ export async function getSpaceInfo(spaceId: string): Promise<DiskSpaceInfo> {
 }
 
 /* ------------------------------------------------------------------ */
-/* D7 本地打开 / D6 本地编辑（仅打开，不回传）                          */
+/* D7 本地打开 / D6 本地编辑（下载打开 + 自动回传监听）                  */
 /* ------------------------------------------------------------------ */
 
 export interface LocalOpenFileInput {
@@ -546,6 +562,10 @@ export interface LocalOpenFileInput {
   type?: 'F' | 'D'
   /** 浏览「共享给我」等分享目录时传入，取下载地址要带分享头 */
   shareId?: string
+  /** 文件所属云端目录 id（普通盘目录），本地编辑回传时作为目标目录 */
+  dirId?: string
+  /** 云端修改时间（可选，便于调用方传上下文） */
+  updatedAt?: number
 }
 
 export interface LocalOpenProgress {
@@ -559,6 +579,12 @@ export interface LocalOpenOptions {
   /** 自定义单文件下载地址解析（团队文档等只认特定入口时使用） */
   resolveUrl?: (fileId: string) => Promise<string> | string
   onProgress?: (progress: LocalOpenProgress) => void
+  /** 本地编辑自动回传成功回调 */
+  onLocalEditSaved?: LocalEditWatchCallbacks['onSaved']
+  /** 本地编辑自动回传失败回调（错误已脱敏） */
+  onLocalEditError?: LocalEditWatchCallbacks['onError']
+  /** 本地编辑监听状态变化回调 */
+  onLocalEditStatus?: LocalEditWatchCallbacks['onStatus']
 }
 
 export interface LocalOpenResult {
@@ -569,17 +595,20 @@ export interface LocalOpenResult {
 }
 
 export interface LocalEditOpenResult extends LocalOpenResult {
-  /**
-   * 当前是否支持编辑后自动回传。结论：false（未找到可靠覆盖现有文件的接口）。
-   */
-  canUploadBack: false
-  /** 不能自动回传的原因说明 */
-  reason: string
+  /** 是否已开启本地编辑自动回传监听（有 dirId 且非共享文件时为 true） */
+  canUploadBack: boolean
+  /** 已开启的监听 id（canUploadBack 为 true 时存在） */
+  watchId?: string
+  /** 不能自动回传的原因说明（canUploadBack 为 false 时存在） */
+  reason?: string
 }
 
-/** D6 结论：原版本地编辑回传依赖本机 Go 服务，YX 现有上传链路只能新建文件 */
+/**
+ * 缺少云端目录上下文（或共享文件）时的降级说明。
+ * 正常情况下本地编辑会自动监听并回传；只有共享文件/未带 dirId 等缺少上下文时才降级为只下载打开。
+ */
 export const LOCAL_EDIT_NO_UPLOAD_REASON =
-  '原版本地编辑依赖本机 Go 服务（CloudDiskServiceYXCloud）的 WebSocket /v1/editor 监听本地修改并通过 /v2/pan/upload 回传；YX 未内置该服务，现有 store/putFile + share/document 上传链路只能新建文件，未发现可靠的覆盖现有文件接口，因此仅下载并打开，不会自动回传。'
+  '缺少文件所属云端目录信息，无法开启本地编辑自动回传；请在云盘目录中打开该文件后再编辑。'
 
 function ensureActiveAccount(accountId: string, signal?: AbortSignal): void {
   if (signal?.aborted) throw new Error('操作已取消')
@@ -793,18 +822,60 @@ export async function openFileLocally(
 }
 
 /**
- * 本地编辑（D6）降级实现：只下载并打开，返回 `canUploadBack: false` 与原因说明。
- * 不监听本地修改，也不伪造覆盖上传；调用方应明确提示用户「不会自动回传」。
+ * 本地编辑（D6）：先下载并在本地打开，再启动监听自动回传。
+ * - 普通盘目录（file.dirId 非空且非共享文件）：启动 startLocalEditWatch，返回
+ *   `{ canUploadBack: true, watchId }`；本地保存后通过「上传临时名→删除旧文件→重命名回原名」
+ *   回传，旧云端文件进入回收站（新文件 id 会变化）。
+ * - 共享文件或缺少 dirId：仍下载并打开，返回 `canUploadBack: false` 与明确原因。
  */
 export async function openFileForLocalEdit(
   file: LocalOpenFileInput,
   options: LocalOpenOptions = {},
 ): Promise<LocalEditOpenResult> {
   const opened = await openFileLocally(file, options)
-  return {
-    ...opened,
-    canUploadBack: false,
-    reason: LOCAL_EDIT_NO_UPLOAD_REASON,
+  const name = String(file?.name ?? '').trim() || '文件'
+  if (file?.shareId) {
+    return {
+      ...opened,
+      canUploadBack: false,
+      reason: '共享文件不支持本地编辑自动回传；请先转存到自己的云盘目录后再编辑。',
+    }
+  }
+  const dirId = String(file?.dirId ?? '').trim()
+  if (!dirId) {
+    return { ...opened, canUploadBack: false, reason: LOCAL_EDIT_NO_UPLOAD_REASON }
+  }
+  const accountId = authService.getCurrentUserId()
+  if (!accountId || !authService.getAccessToken()) {
+    return {
+      ...opened,
+      canUploadBack: false,
+      reason: '未登录或登录已过期，无法开启本地编辑自动回传。',
+    }
+  }
+  try {
+    const watch = startLocalEditWatch(
+      {
+        fileId: String(file.id).trim(),
+        name,
+        dirId,
+        path: opened.path,
+        updatedAt: file.updatedAt,
+        accountId,
+      },
+      {
+        onSaved: options.onLocalEditSaved,
+        onError: options.onLocalEditError,
+        onStatus: options.onLocalEditStatus,
+      },
+    )
+    return { ...opened, canUploadBack: true, watchId: watch.watchId }
+  } catch (error) {
+    return {
+      ...opened,
+      canUploadBack: false,
+      reason: `开启本地编辑监听失败：${localErrorText(error, '未知错误')}`,
+    }
   }
 }
 
