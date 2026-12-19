@@ -6,35 +6,55 @@ import { authService } from '../services/auth'
 import { getServerPaths } from '../services/config'
 import { downloadDiskTree } from '../services/disk-download'
 import {
+  buildDirSortField,
+  cancelCopy as cancelCopyTask,
   clearInvalidShares,
+  copyProgress as fetchCopyProgress,
+  copyResources,
   createFolder,
   createShare,
+  deleteFiles,
   deleteItem,
   deleteShare,
+  listChildDirs,
   listDepartmentSpaces,
-  listDir,
+  listDirPage,
   listMyShares,
   listReceivedShares,
-  listSharedDir,
+  listSharedDirPage,
+  listShareResources as fetchShareResources,
   listTeamSpaces,
   modifyShare,
+  moveItem,
+  normalizeDiskName,
   panItemToDiskFile,
   previewUrl,
+  renameItem,
   resourceChain,
   searchDiskIndex,
   sharedDownloadUrl,
   sharedPreviewUrl,
   transferShare,
+  type PanCopyProgress,
+  type PanCopyResult,
+  type PanDirSortDir,
+  type PanDirSortKey,
   type PanResourceChain,
+  type PanSearchFilters,
   type PanShareInput,
   type PanShareItem,
   type PanShareLinkInfo,
+  type PanShareResource,
+  type PanShareResourceItem,
 } from '../services/disk-pan'
 import {
   diskClient,
   type DiskFile,
 } from '../services/disk-client'
 import { editUrl } from '../services/pan-client'
+
+/** 重命名/移动/复制只需要条目的基础字段，兼容 DiskFile 与搜索/共享等精简条目 */
+export type DiskFileRef = Pick<DiskFile, 'id' | 'name' | 'type'>
 
 export interface DiskDrive {
   /** 盘标识：/Private /Team /Org /Public/<classId> /Shared */
@@ -43,6 +63,13 @@ export interface DiskDrive {
   /** private | team | org | public | shared | myshare */
   kind: 'private' | 'team' | 'org' | 'public' | 'shared' | 'myshare'
   classId?: string
+}
+
+/** 导航历史快照：恢复盘、面包屑与共享上下文（不保存搜索态，恢复即退出搜索） */
+export interface DiskNavSnapshot {
+  drive: DiskDrive
+  trail: Array<{ id: string; name: string }>
+  shareId: string
 }
 
 /** 目录下载（整棵树保存到本机）的状态 */
@@ -60,12 +87,56 @@ export interface DirDownloadState {
   error: string
 }
 
+const SORT_STORAGE_KEY = 'yx.disk.sort'
+const LIST_PAGE_SIZE = 100
+
+function readSortPref(): { key: PanDirSortKey; dir: PanDirSortDir } {
+  const fallback = { key: 'name' as PanDirSortKey, dir: 'asc' as PanDirSortDir }
+  try {
+    const raw = localStorage.getItem(SORT_STORAGE_KEY)
+    if (!raw) return fallback
+    let key = ''
+    let dir = ''
+    try {
+      const parsed = JSON.parse(raw)
+      if (typeof parsed === 'string') {
+        const parts = parsed.trim().split(/\s+/)
+        key = parts[0] || ''
+        dir = parts[1] || ''
+      } else if (parsed && typeof parsed === 'object') {
+        key = String(parsed.key ?? parsed.sortKey ?? '')
+        dir = String(parsed.dir ?? parsed.sortDir ?? '')
+      }
+    } catch {
+      const parts = raw.trim().split(/\s+/)
+      key = parts[0] || ''
+      dir = parts[1] || ''
+    }
+    const validKey: PanDirSortKey =
+      key === 'updatedAt' || key === 'size' || key === 'name' ? key : 'name'
+    const validDir: PanDirSortDir = dir === 'desc' ? 'desc' : 'asc'
+    return { key: validKey, dir: validDir }
+  } catch {
+    return fallback
+  }
+}
+
 export const useDiskStore = defineStore('disk', () => {
   const drives = ref<DiskDrive[]>([])
   const currentDrive = ref<DiskDrive | null>(null)
   const files = ref<DiskFile[]>([])
   const loading = ref(false)
   const error = ref('')
+  /** 目录列表排序（服务端排序 + 本地目录优先） */
+  const initialSort = readSortPref()
+  const sortKey = ref<PanDirSortKey>(initialSort.key)
+  const sortDir = ref<PanDirSortDir>(initialSort.dir)
+  /** 目录列表分页状态（仅普通目录/共享目录，搜索使用 search* 状态） */
+  const listTotal = ref(0)
+  const hasMore = ref(false)
+  const loadingMore = ref(false)
+  /** 全盘搜索高级筛选（空对象表示不筛选） */
+  const searchFilters = ref<PanSearchFilters>({})
   /** 当前浏览路径：{id: 目录 id, name: 显示名}，根目录为第一条 */
   const trail = ref<Array<{ id: string; name: string }>>([])
   /** 团队盘和部门盘的入口列表 */
@@ -102,14 +173,58 @@ export const useDiskStore = defineStore('disk', () => {
     trail.value.length ? trail.value[trail.value.length - 1]!.id : '',
   )
 
+  /**
+   * 本地排序：保留原版「目录优先」展示习惯，目录/文件各自按当前
+   * sortKey+sortDir 排序（与传给服务端的 sortField 语义一致），
+   * 避免服务端不支持目录优先时目录与文件混杂；搜索相关度排序不走这里。
+   */
   function sortFiles(list: DiskFile[]): DiskFile[] {
-    return [...list].sort((a, b) =>
-      a.type === b.type
-        ? a.name.localeCompare(b.name, 'zh')
-        : a.type === 'D'
-          ? -1
-          : 1,
-    )
+    const key = sortKey.value
+    const direction = sortDir.value === 'desc' ? -1 : 1
+    return [...list].sort((a, b) => {
+      if (a.type !== b.type) return a.type === 'D' ? -1 : 1
+      let cmp = 0
+      if (key === 'updatedAt') {
+        cmp = (a.updateTime || 0) - (b.updateTime || 0)
+      } else if (key === 'size') {
+        cmp = (a.size || 0) - (b.size || 0)
+      } else {
+        cmp = a.name.localeCompare(b.name, 'zh')
+      }
+      if (cmp !== 0) return cmp * direction
+      return a.name.localeCompare(b.name, 'zh')
+    })
+  }
+
+  /** 设置目录排序并持久化到 localStorage；调用方随后 list/refresh 重新拉第一页 */
+  function setSort(key: PanDirSortKey, dir: PanDirSortDir = 'asc') {
+    sortKey.value =
+      key === 'updatedAt' || key === 'size' || key === 'name' ? key : 'name'
+    sortDir.value = dir === 'desc' ? 'desc' : 'asc'
+    try {
+      localStorage.setItem(
+        SORT_STORAGE_KEY,
+        JSON.stringify({ key: sortKey.value, dir: sortDir.value }),
+      )
+    } catch {
+      /* localStorage 不可用时仅内存生效 */
+    }
+  }
+
+  /** 目录分页游标与请求序号（作废在途旧请求） */
+  let listSeq = 0
+  let pageOffset = 0
+
+  function resetListPaging() {
+    listSeq++
+    pageOffset = 0
+    listTotal.value = 0
+    hasMore.value = false
+    loadingMore.value = false
+  }
+
+  function currentSortField(): string {
+    return buildDirSortField(sortKey.value, sortDir.value)
   }
 
   /** 加载各盘（system/info + public 分类） */
@@ -162,6 +277,17 @@ export const useDiskStore = defineStore('disk', () => {
     searchTotal.value = 0
     searchPage.value = 0
     searchLoadingMore.value = false
+    searchFilters.value = {}
+  }
+
+  /** 设置全盘搜索高级筛选；传 null/空对象清空 */
+  function setSearchFilters(filters?: PanSearchFilters | null) {
+    searchFilters.value = filters ? { ...filters } : {}
+  }
+
+  /** 清空全盘搜索高级筛选 */
+  function resetSearchFilters() {
+    searchFilters.value = {}
   }
 
   /** 切换盘 */
@@ -171,6 +297,7 @@ export const useDiskStore = defineStore('disk', () => {
     shares.value = []
     myShares.value = []
     currentShareId.value = ''
+    resetListPaging()
     clearSearch()
     error.value = ''
     if (drive.kind === 'shared') {
@@ -205,6 +332,7 @@ export const useDiskStore = defineStore('disk', () => {
   async function loadSub(path: string) {
     loading.value = true
     error.value = ''
+    resetListPaging()
     clearSearch()
     try {
       if (path === '/Org') {
@@ -221,21 +349,82 @@ export const useDiskStore = defineStore('disk', () => {
     }
   }
 
-  /** 列出目录 */
+  /** 列出目录（加载第一页；加载更多走 loadMore） */
   async function list(dirId: string) {
+    const seq = ++listSeq
+    pageOffset = 0
+    loadingMore.value = false
+    listTotal.value = 0
+    hasMore.value = false
     loading.value = true
     error.value = ''
     clearSearch()
     try {
-      const items = (await listDir(dirId)).map(panItemToDiskFile)
+      const page = await listDirPage(dirId, {
+        offset: 0,
+        limit: LIST_PAGE_SIZE,
+        sortField: currentSortField(),
+      })
+      if (seq !== listSeq) return
+      const items = page.items.map(panItemToDiskFile)
       // 列表与写操作统一使用文档服务，旧 openapi 会返回已删除的历史条目。
       files.value = sortFiles(items)
+      listTotal.value = page.total > 0 ? page.total : items.length
+      hasMore.value = page.hasMore
+      pageOffset = page.offset + page.items.length
       subEntries.value = []
     } catch (e: any) {
+      if (seq !== listSeq) return
       error.value = e.message
       files.value = []
+      listTotal.value = 0
+      hasMore.value = false
+      pageOffset = 0
     } finally {
-      loading.value = false
+      if (seq === listSeq) loading.value = false
+    }
+  }
+
+  /** 加载目录下一页并追加（去重；搜索态下不走此方法） */
+  async function loadMore() {
+    if (loading.value || loadingMore.value || !hasMore.value) return
+    if (searchKeyword.value) return
+    const dirId = currentDirId.value
+    if (!dirId) return
+    const seq = listSeq
+    loadingMore.value = true
+    error.value = ''
+    try {
+      const sortField = currentSortField()
+      const page = currentShareId.value
+        ? await listSharedDirPage(dirId, currentShareId.value, {
+            offset: pageOffset,
+            limit: LIST_PAGE_SIZE,
+            sortField,
+          })
+        : await listDirPage(dirId, {
+            offset: pageOffset,
+            limit: LIST_PAGE_SIZE,
+            sortField,
+          })
+      if (seq !== listSeq) return
+      if (page.items.length) pageOffset = page.offset + page.items.length
+      const seen = new Set(files.value.map((f) => f.id))
+      const more = page.items
+        .map(panItemToDiskFile)
+        .filter((f) => f.id && !seen.has(f.id))
+      if (more.length) files.value = sortFiles([...files.value, ...more])
+      listTotal.value =
+        page.total > 0
+          ? page.total
+          : Math.max(listTotal.value, files.value.length)
+      hasMore.value =
+        page.hasMore && page.items.length > 0 && more.length > 0
+    } catch (e: any) {
+      if (seq !== listSeq) return
+      error.value = e?.message || String(e)
+    } finally {
+      if (seq === listSeq) loadingMore.value = false
     }
   }
 
@@ -244,6 +433,7 @@ export const useDiskStore = defineStore('disk', () => {
     loading.value = true
     error.value = ''
     currentShareId.value = ''
+    resetListPaging()
     clearSearch()
     try {
       shares.value = await listReceivedShares()
@@ -263,6 +453,7 @@ export const useDiskStore = defineStore('disk', () => {
     loading.value = true
     error.value = ''
     currentShareId.value = ''
+    resetListPaging()
     clearSearch()
     try {
       myShares.value = await listMyShares()
@@ -277,21 +468,39 @@ export const useDiskStore = defineStore('disk', () => {
     }
   }
 
-  /** 共享给我：列出分享目录内容（需带 x-share-id） */
+  /** 共享给我：列出分享目录内容（需带 x-share-id；加载第一页，加载更多走 loadMore） */
   async function listShared(dirId: string) {
+    const seq = ++listSeq
+    pageOffset = 0
+    loadingMore.value = false
+    listTotal.value = 0
+    hasMore.value = false
     loading.value = true
     error.value = ''
     clearSearch()
     try {
-      const items = (await listSharedDir(dirId, currentShareId.value)).map(panItemToDiskFile)
+      const page = await listSharedDirPage(dirId, currentShareId.value, {
+        offset: 0,
+        limit: LIST_PAGE_SIZE,
+        sortField: currentSortField(),
+      })
+      if (seq !== listSeq) return
+      const items = page.items.map(panItemToDiskFile)
       files.value = sortFiles(items)
+      listTotal.value = page.total > 0 ? page.total : items.length
+      hasMore.value = page.hasMore
+      pageOffset = page.offset + page.items.length
       shares.value = []
       subEntries.value = []
     } catch (e: any) {
+      if (seq !== listSeq) return
       error.value = e.message
       files.value = []
+      listTotal.value = 0
+      hasMore.value = false
+      pageOffset = 0
     } finally {
-      loading.value = false
+      if (seq === listSeq) loading.value = false
     }
   }
 
@@ -354,10 +563,135 @@ export const useDiskStore = defineStore('disk', () => {
     else if (currentDrive.value) await openDrive(currentDrive.value)
   }
 
+  /** 前进/后退：按快照恢复盘、面包屑与共享上下文并重新加载（退出搜索态） */
+  async function restoreNav(snapshot: DiskNavSnapshot) {
+    const drive: DiskDrive = { ...snapshot.drive }
+    currentDrive.value = drive
+    currentShareId.value = snapshot.shareId || ''
+    trail.value = (snapshot.trail || []).map((t) => ({ id: t.id, name: t.name }))
+    subEntries.value = []
+    shares.value = []
+    myShares.value = []
+    error.value = ''
+    resetListPaging()
+    clearSearch()
+    if (snapshot.shareId) {
+      if (trail.value.length > 1) await listShared(currentDirId.value)
+      else await loadShares()
+      return
+    }
+    if (drive.kind === 'shared') {
+      await loadShares()
+      return
+    }
+    if (drive.kind === 'myshare') {
+      await loadMyShares()
+      return
+    }
+    if (trail.value.length <= 1 && (drive.kind === 'team' || drive.kind === 'org')) {
+      await loadSub(drive.kind === 'team' ? '/Team' : '/Org')
+      return
+    }
+    if (currentDirId.value) await list(currentDirId.value)
+    else await openDrive(drive)
+  }
+
   async function mkdir(name: string) {
     if (!currentDirId.value) throw new Error('请先进入一个目录')
     await createFolder(currentDirId.value, name)
     await refresh()
+  }
+
+  /** 重命名文件/目录；成功后刷新当前目录，失败时保留可读错误并抛出给弹窗 */
+  async function rename(file: DiskFileRef, name: string) {
+    error.value = ''
+    const nextName = normalizeDiskName(name)
+    try {
+      await renameItem(
+        { id: file.id, name: file.name, type: file.type },
+        nextName,
+      )
+    } catch (e: any) {
+      error.value = '重命名失败：' + (e?.message || String(e))
+      throw e
+    }
+    await refresh()
+  }
+
+  /** 移动一批文件/目录到目标目录；目录逐个调用目录移动接口，文件逐个调用文件移动接口 */
+  async function move(files: DiskFileRef[], targetDirId: string) {
+    error.value = ''
+    if (!files.length) throw new Error('请选择要移动的文件或目录')
+    if (!targetDirId) throw new Error('请选择目标目录')
+    if (files.some((f) => f.type === 'D' && f.id === targetDirId)) {
+      throw new Error('不能移动到自身目录')
+    }
+    const dirs = files.filter((f) => f.type === 'D')
+    const plainFiles = files.filter((f) => f.type !== 'D')
+    try {
+      for (const dir of dirs) {
+        await moveItem({ id: dir.id, name: dir.name, type: 'D' }, targetDirId)
+      }
+      for (const file of plainFiles) {
+        await moveItem({ id: file.id, name: file.name, type: 'F' }, targetDirId)
+      }
+    } catch (e: any) {
+      error.value = '移动失败：' + (e?.message || String(e))
+      throw e
+    }
+    await refresh()
+  }
+
+  /**
+   * 复制一批文件/目录到目标目录。
+   * 按类型分组一次提交；status===9 为立即完成并刷新，异步任务由调用方轮询进度。
+   */
+  async function copy(
+    files: DiskFileRef[],
+    targetDirId: string,
+  ): Promise<PanCopyResult> {
+    error.value = ''
+    if (!files.length) throw new Error('请选择要复制的文件或目录')
+    if (!targetDirId) throw new Error('请选择目标目录')
+    if (files.some((f) => f.type === 'D' && f.id === targetDirId)) {
+      throw new Error('不能复制到自身目录')
+    }
+    const fileIds = files
+      .filter((f) => f.type !== 'D')
+      .map((f) => f.id)
+      .filter(Boolean)
+    const dirIds = files
+      .filter((f) => f.type === 'D')
+      .map((f) => f.id)
+      .filter(Boolean)
+    let result: PanCopyResult
+    try {
+      result = await copyResources({
+        fileIds,
+        dirIds,
+        targetParentId: targetDirId,
+      })
+    } catch (e: any) {
+      error.value = '复制失败：' + (e?.message || String(e))
+      throw e
+    }
+    if (result.done) await refresh()
+    return result
+  }
+
+  /** 查询异步复制任务进度 */
+  function copyProgress(taskId: string): Promise<PanCopyProgress> {
+    return fetchCopyProgress(taskId)
+  }
+
+  /** 取消异步复制任务 */
+  function cancelCopy(taskId: string): Promise<unknown> {
+    return cancelCopyTask(taskId)
+  }
+
+  /** 懒加载某目录下的子目录（移动/复制目标树） */
+  function listDirs(dirId: string): Promise<DiskFile[]> {
+    return listChildDirs(dirId)
   }
 
   async function remove(file: DiskFile) {
@@ -375,8 +709,48 @@ export const useDiskStore = defineStore('disk', () => {
     await refresh()
   }
 
+  /**
+   * 批量删除（B9）：文件一次调用 `/v1/files/delete { ids }`，目录逐条删除；
+   * 完成后刷新当前列表，失败写入 error 并抛出。
+   */
+  async function removeMany(items: DiskFileRef[]) {
+    error.value = ''
+    const seen = new Set<string>()
+    const list = (items || []).filter((f) => {
+      if (!f || !f.id) return false
+      const key = f.type + ':' + f.id
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+    if (!list.length) return
+    const dirs = list.filter((f) => f.type === 'D')
+    const plainFiles = list.filter((f) => f.type !== 'D')
+    try {
+      if (plainFiles.length) await deleteFiles(plainFiles.map((f) => f.id))
+      for (const dir of dirs) {
+        await deleteItem({ id: dir.id, name: dir.name, type: 'D' })
+      }
+    } catch (e: any) {
+      error.value = '删除失败：' + (e?.message || String(e))
+      throw e
+    }
+    await refresh()
+  }
+
+  /** 批量下载辅助：返回可逐个调用 download() 的文件列表（目录需走 downloadDir） */
+  function downloadMany(items: DiskFile[]): DiskFile[] {
+    return (items || []).filter((f) => f && f.type !== 'D')
+  }
+
   async function search(keyword: string) {
     const seq = ++searchSeq
+    // 搜索接管列表：作废在途目录分页请求并重置目录分页状态
+    listSeq++
+    pageOffset = 0
+    listTotal.value = 0
+    hasMore.value = false
+    loadingMore.value = false
     searchLoadingMore.value = false
     loading.value = true
     error.value = ''
@@ -393,6 +767,7 @@ export const useDiskStore = defineStore('disk', () => {
         limit: 50,
         type: searchType.value,
         dirPath,
+        filters: searchFilters.value,
       })
       if (seq !== searchSeq) return
       files.value = result.items.map(panItemToDiskFile)
@@ -436,6 +811,7 @@ export const useDiskStore = defineStore('disk', () => {
           searchScope.value === 'current' && currentDirId.value
             ? currentDirId.value
             : undefined,
+        filters: searchFilters.value,
       })
       if (seq !== searchSeq) return
       const seen = new Set(files.value.map((f) => f.id))
@@ -817,9 +1193,22 @@ export const useDiskStore = defineStore('disk', () => {
     else await loadShares()
   }
 
-  /** 转存收到的共享到自己的目录（默认个人盘根目录） */
-  async function transfer(share: PanShareItem, targetDirId: string) {
-    await transferShare(share.id, targetDirId)
+  /**
+   * 转存收到的共享到指定目录（默认个人盘根目录）。
+   * 传 resources 时仅转存勾选的资源（whole=false），不传为整条共享转存。
+   */
+  async function transfer(
+    share: PanShareItem,
+    targetDirId: string,
+    resources: PanShareResource[] = [],
+    whole: boolean = resources.length === 0,
+  ) {
+    await transferShare(share.id, targetDirId, resources, whole)
+  }
+
+  /** 列出分享内资源（转存勾选部分资源用） */
+  function shareResources(shareId: string): Promise<PanShareResourceItem[]> {
+    return fetchShareResources(shareId)
   }
 
   return {
@@ -835,6 +1224,12 @@ export const useDiskStore = defineStore('disk', () => {
     searchHasMore,
     searchType,
     searchScope,
+    searchFilters,
+    sortKey,
+    sortDir,
+    listTotal,
+    hasMore,
+    loadingMore,
     files,
     shares,
     myShares,
@@ -848,14 +1243,27 @@ export const useDiskStore = defineStore('disk', () => {
     loadShares,
     loadMyShares,
     list,
+    loadMore,
     listShared,
     enter,
     enterShare,
     enterTeam,
     jumpTo,
     refresh,
+    restoreNav,
     mkdir,
+    rename,
+    move,
+    copy,
+    copyProgress,
+    cancelCopy,
+    listDirs,
     remove,
+    removeMany,
+    downloadMany,
+    setSort,
+    setSearchFilters,
+    resetSearchFilters,
     search,
     loadMoreSearch,
     exitSearch,
@@ -875,5 +1283,6 @@ export const useDiskStore = defineStore('disk', () => {
     revokeShare,
     clearInvalid,
     transfer,
+    shareResources,
   }
 })

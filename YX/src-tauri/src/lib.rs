@@ -26,6 +26,7 @@ mod contacts_store;
 mod oab;
 mod ai;
 mod ai_store;
+mod disk_sync;
 use tauri::{menu::{Menu, MenuItem}, Manager, tray::{TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState}};
 
 #[tauri::command]
@@ -274,7 +275,11 @@ pub fn run() {
             store_upload::cleanup_stale(app.handle(), &db);
             let download_dir = store_download::download_dir(app.handle(), &db);
             store_download::cleanup_stale(&download_dir);
+            let disk_sync_db = disk_sync::DiskSyncDb::open(app.handle())?;
+            disk_sync::cleanup_stale(&disk_sync_db);
             app.manage(db);
+            app.manage(disk_sync_db);
+            app.manage(disk_sync::SyncTransfers::default());
             app.manage(mail_store::MailDb::open(app.handle())?);
             app.manage(mail_transport::ImapPool::new());
             app.manage(calendar_store::CalendarDb::open(app.handle())?);
@@ -456,14 +461,34 @@ pub fn run() {
             store_upload::store_upload_path,
             store_upload::store_upload_scan,
             store_upload::store_upload_cancel,
+            store_upload::store_upload_pause,
+            store_upload::store_upload_resume,
+            store_upload::store_upload_set_rate_limit,
             store_download::attachment_download_begin,
             store_download::attachment_download_chunk,
             store_download::attachment_download_commit,
             store_download::attachment_download_cancel,
             store_download::attachment_download_open,
             store_download::download_open_folder,
+            store_download::local_file_stat,
             store_download::attachment_transcode,
             store_download::media_codec_support,
+            disk_sync::disk_sync_list_tasks,
+            disk_sync::disk_sync_add_task,
+            disk_sync::disk_sync_update_task,
+            disk_sync::disk_sync_remove_task,
+            disk_sync::disk_sync_open_folder,
+            disk_sync::disk_sync_reveal_file,
+            disk_sync::disk_sync_prepare_plan,
+            disk_sync::disk_sync_reconcile_entries,
+            disk_sync::disk_sync_apply_structural,
+            disk_sync::disk_sync_scan_local,
+            disk_sync::disk_sync_file_begin,
+            disk_sync::disk_sync_file_chunk,
+            disk_sync::disk_sync_file_commit,
+            disk_sync::disk_sync_file_cancel,
+            disk_sync::disk_sync_set_status,
+            disk_sync::disk_sync_mark_abandoned,
             media_stream::media_stream_open,
             media_stream::media_local_open,
             media_stream::media_stream_close,

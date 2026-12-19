@@ -36,6 +36,48 @@ pub struct CalendarAttendee {
     pub role: String,
 }
 
+/// 规范化参会人角色：缺省/未知一律按「必需参会人」，保留可选与主席。
+pub fn normalize_role(role: &str) -> &'static str {
+    let role = role.trim();
+    if role.eq_ignore_ascii_case("OPT-PARTICIPANT") {
+        "OPT-PARTICIPANT"
+    } else if role.eq_ignore_ascii_case("CHAIR") {
+        "CHAIR"
+    } else if role.eq_ignore_ascii_case("NON-PARTICIPANT") {
+        "NON-PARTICIPANT"
+    } else {
+        "REQ-PARTICIPANT"
+    }
+}
+
+/// 参会人入参：旧调用只传邮箱字符串（默认必需），新调用可带 `role`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CalendarAttendeeInput {
+    Email(String),
+    Detail {
+        email: String,
+        #[serde(default)]
+        role: String,
+    },
+}
+
+impl CalendarAttendeeInput {
+    pub fn email(&self) -> &str {
+        match self {
+            Self::Email(email) => email.trim(),
+            Self::Detail { email, .. } => email.trim(),
+        }
+    }
+
+    pub fn role(&self) -> &str {
+        match self {
+            Self::Email(_) => "REQ-PARTICIPANT",
+            Self::Detail { role, .. } => normalize_role(role),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarEvent {
@@ -60,6 +102,9 @@ pub struct CalendarEvent {
     /// 原始 ICS，发邀请/更新时复用。
     #[serde(default)]
     pub raw_ics: String,
+    /// 会议邀请正文 HTML（与 ICS 的 `X-YX-INVITE-HTML` 同步）。
+    #[serde(default)]
+    pub invite_html: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,11 +120,15 @@ pub struct CalendarDraft {
     pub end_at: Option<i64>,
     #[serde(default)]
     pub all_day: bool,
+    /// 旧调用传邮箱字符串数组；新调用可传 `{ email, role }`。
     #[serde(default)]
-    pub attendees: Vec<String>,
+    pub attendees: Vec<CalendarAttendeeInput>,
     /// 更新时沿用原 UID / 原始 ICS 的序列号。
     #[serde(default)]
     pub uid: Option<String>,
+    /// 会议邀请正文 HTML；更新时缺省（`None`）保留原值。
+    #[serde(default)]
+    pub invite_html: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,7 +190,7 @@ impl CalendarDb {
         let mut stmt = conn
             .prepare(
                 "SELECT href, collection, etag, uid, summary, location, description,
-                        start_at, end_at, all_day, organizer, status, rrule, attendees, raw_ics
+                        start_at, end_at, all_day, organizer, status, rrule, attendees, raw_ics, invite_html
                    FROM calendar_events
                   WHERE account_id = ?1
                     AND start_at < ?3
@@ -161,7 +210,7 @@ impl CalendarDb {
         let conn = self.conn.lock().map_err(|_| "日程库被锁住".to_string())?;
         conn.query_row(
             "SELECT href, collection, etag, uid, summary, location, description,
-                    start_at, end_at, all_day, organizer, status, rrule, attendees, raw_ics
+                    start_at, end_at, all_day, organizer, status, rrule, attendees, raw_ics, invite_html
                FROM calendar_events WHERE account_id = ?1 AND href = ?2",
             params![account, href],
             row_to_event,
@@ -175,7 +224,7 @@ impl CalendarDb {
         let conn = self.conn.lock().map_err(|_| "日程库被锁住".to_string())?;
         conn.query_row(
             "SELECT href, collection, etag, uid, summary, location, description,
-                    start_at, end_at, all_day, organizer, status, rrule, attendees, raw_ics
+                    start_at, end_at, all_day, organizer, status, rrule, attendees, raw_ics, invite_html
                FROM calendar_events
               WHERE account_id = ?1 AND uid = ?2
               ORDER BY href LIKE 'imip:%', href
@@ -235,7 +284,7 @@ impl CalendarDb {
         let mut stmt = conn
             .prepare(
                 "SELECT href, collection, etag, uid, summary, location, description,
-                        start_at, end_at, all_day, organizer, status, rrule, attendees, raw_ics
+                        start_at, end_at, all_day, organizer, status, rrule, attendees, raw_ics, invite_html
                    FROM calendar_events
                   WHERE account_id = ?1
                     AND (instr(lower(summary), lower(?2)) > 0
@@ -272,8 +321,8 @@ impl CalendarDb {
         conn.execute(
             "INSERT INTO calendar_events
                (account_id, collection, href, etag, uid, summary, location, description,
-                start_at, end_at, all_day, organizer, status, rrule, attendees, raw_ics, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                start_at, end_at, all_day, organizer, status, rrule, attendees, raw_ics, invite_html, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(account_id, href) DO UPDATE SET
                collection = excluded.collection,
                etag = excluded.etag,
@@ -289,6 +338,7 @@ impl CalendarDb {
                rrule = excluded.rrule,
                attendees = excluded.attendees,
                raw_ics = excluded.raw_ics,
+               invite_html = excluded.invite_html,
                updated_at = excluded.updated_at",
             params![
                 account,
@@ -307,6 +357,7 @@ impl CalendarDb {
                 event.rrule,
                 attendees,
                 event.raw_ics,
+                event.invite_html,
                 now_seconds(),
             ],
         )
@@ -468,6 +519,7 @@ fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<CalendarEvent> {
         rrule: row.get(12)?,
         attendees: serde_json::from_str(&attendees).unwrap_or_default(),
         raw_ics: row.get(14)?,
+        invite_html: row.get(15)?,
     })
 }
 
@@ -553,6 +605,34 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("清理日程重复数据失败：{e}"))?;
     }
+    if version < 3 {
+        // 会议邀请富文本正文：和 ICS 的 `X-YX-INVITE-HTML` 对应，旧事件默认空。
+        let has_column = {
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(calendar_events)")
+                .map_err(|e| format!("读取日程表结构失败：{e}"))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| format!("读取日程表结构失败：{e}"))?;
+            let mut found = false;
+            for row in rows {
+                if row.map_err(|e| format!("读取日程表结构失败：{e}"))? == "invite_html" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_column {
+            conn.execute(
+                "ALTER TABLE calendar_events ADD COLUMN invite_html TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| format!("添加邀请正文列失败：{e}"))?;
+        }
+        conn.pragma_update(None, "user_version", 3)
+            .map_err(|e| format!("写日程库版本失败：{e}"))?;
+    }
     Ok(())
 }
 
@@ -598,6 +678,7 @@ mod tests {
                 role: "REQ-PARTICIPANT".into(),
             }],
             raw_ics: "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into(),
+            invite_html: String::new(),
         }
     }
 
@@ -720,7 +801,34 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
+    }
+
+    #[test]
+    fn migration_v3_adds_invite_html_without_losing_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute_batch(
+            "DELETE FROM calendar_events;
+             ALTER TABLE calendar_events DROP COLUMN invite_html;
+             PRAGMA user_version = 2;
+             INSERT INTO calendar_events
+               (account_id, collection, href, etag, uid, summary, location, description,
+                start_at, end_at, all_day, organizer, status, rrule, attendees, raw_ics, updated_at)
+             VALUES
+               ('me@example.com', 'https://e/cas/default/', 'https://e/cas/default/a.ics',
+                '', 'a', '旧会议', '', '', 1000, 2000, 0, '', 'CONFIRMED', '', '[]', '', 10);",
+        )
+        .unwrap();
+        migrate(&conn).unwrap();
+        let event = CalendarDb {
+            conn: Arc::new(Mutex::new(conn)),
+        }
+        .event_by_href("me@example.com", "https://e/cas/default/a.ics")
+        .unwrap()
+        .unwrap();
+        assert_eq!(event.summary, "旧会议");
+        assert_eq!(event.invite_html, "");
     }
 
     #[test]
@@ -786,6 +894,6 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
     }
 }
