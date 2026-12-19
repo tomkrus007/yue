@@ -201,7 +201,11 @@
           <p v-if="selected.organizer" class="line"><span class="line-label">组织者</span>{{ selected.organizer }}</p>
           <p v-if="selected.rrule" class="line warn">循环日程 · 编辑会应用到整个系列</p>
           <p v-if="selected.status === 'CANCELLED'" class="line warn">该日程已被组织者取消</p>
-          <section v-if="selected.description" class="detail-section">
+          <section v-if="selectedInviteHtml" class="detail-section invite-section">
+            <h5>邀请正文</h5>
+            <div class="invite-rich" v-html="selectedInviteHtml"></div>
+          </section>
+          <section v-else-if="selected.description" class="detail-section">
             <h5>说明</h5>
             <p class="desc"><template v-for="(segment, index) in descriptionSegments" :key="index"><a
               v-if="segment.href"
@@ -209,10 +213,6 @@
               :href="segment.href"
               @click.prevent="openDescriptionLink(segment.href)"
             >{{ segment.text }}</a><template v-else>{{ segment.text }}</template></template></p>
-          </section>
-          <section v-if="selectedInviteHtml" class="detail-section invite-section">
-            <h5>邀请正文</h5>
-            <div class="invite-rich" v-html="selectedInviteHtml"></div>
           </section>
           <section v-if="selected.attendees.length" class="detail-section attendees">
             <h5>参会人（{{ selected.attendees.length }}）</h5>
@@ -303,15 +303,11 @@
         <p v-if="duplicateAttendees.length" class="field-hint warn">
           以下邮箱同时出现在必需与可选名单，保存时将按「必需」处理并从可选移除：{{ duplicateAttendees.join('、') }}
         </p>
-        <template v-if="form.canInvite">
-          <label>邀请正文</label>
-          <InviteBodyEditor v-model="form.inviteHtml" />
-          <p class="field-hint">
-            邀请正文会随日程保存；发送邀请时以富文本发出并自动附带纯文本回退。
-          </p>
-        </template>
-        <label>说明</label>
-        <textarea v-model="form.description" rows="3" placeholder="补充日程说明"></textarea>
+        <label>邀请正文</label>
+        <InviteBodyEditor v-model="form.inviteHtml" />
+        <p class="field-hint">
+          邀请正文是主字段：保存时会自动生成纯文本日程说明（DESCRIPTION）供其他日历客户端显示，发送邀请时以富文本发出并附带纯文本回退。
+        </p>
         <p v-if="form.error" class="banner error">{{ form.error }}</p>
         <div class="dialog-actions">
           <button type="button" class="ghost" :disabled="form.saving" @click="closeForm">取消</button>
@@ -392,7 +388,7 @@ import MiniCalendar from '../components/calendar/MiniCalendar.vue'
 import WeekGrid from '../components/calendar/WeekGrid.vue'
 import InviteBodyEditor from '../components/calendar/InviteBodyEditor.vue'
 import { loadAccount, type MailAccount } from '../services/mail'
-import { sanitizeMailHtml } from '../services/mailHtml'
+import { htmlToText, sanitizeMailHtml, textToHtml } from '../services/mailHtml'
 import { splitTextLinks } from '../services/im/autolink'
 import {
   calendarCancel,
@@ -468,7 +464,6 @@ const form = reactive({
   endTime: '10:00',
   allDay: false,
   location: '',
-  description: '',
   requiredAttendees: '',
   optionalAttendees: '',
   inviteHtml: '',
@@ -975,7 +970,6 @@ function openCreateAt(date: Date, minutes: number, allDay: boolean): void {
   }
   form.allDay = allDay
   form.location = ''
-  form.description = ''
   form.requiredAttendees = ''
   form.optionalAttendees = ''
   form.inviteHtml = ''
@@ -994,7 +988,8 @@ function openEdit(event: CalendarEvent): void {
   if (event.allDay && event.endAt) form.endDate = dateValue(event.endAt - DAY_MS)
   else form.endDate = event.endAt ? dateValue(event.endAt) : formatDay(new Date(event.startAt))
   form.location = event.location
-  form.description = event.description
+  // 邀请正文为主字段；没有富文本正文的历史事件用纯文本说明转换后回填。
+  form.inviteHtml = event.inviteHtml || (event.description ? textToHtml(event.description) : '')
   form.requiredAttendees = event.attendees
     .filter((person) => !isOptionalRole(person.role))
     .map((person) => person.email)
@@ -1003,7 +998,6 @@ function openEdit(event: CalendarEvent): void {
     .filter((person) => isOptionalRole(person.role))
     .map((person) => person.email)
     .join(', ')
-  form.inviteHtml = event.inviteHtml || ''
   // 与 `isOrganizer` 一致：老数据没有 ORGANIZER 时按自己组织处理。
   const organizer = organizerEmail(event)
   const self = account.value?.email.trim().toLowerCase() || ''
@@ -1075,11 +1069,12 @@ async function save(): Promise<void> {
       return
     }
   }
-  const inviteHtmlValue = form.canInvite ? sanitizeMailHtml(form.inviteHtml) : undefined
+  const inviteHtmlValue = sanitizeMailHtml(form.inviteHtml)
   const draft: CalendarDraft = {
     summary: form.summary.trim(),
     location: form.location.trim(),
-    description: form.description.trim(),
+    // 说明由邀请正文生成（去标签纯文本），供标准日历客户端读取 DESCRIPTION。
+    description: htmlToText(inviteHtmlValue),
     startAt,
     endAt,
     allDay: form.allDay,

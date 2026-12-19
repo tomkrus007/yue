@@ -729,6 +729,10 @@ pub async fn calendar_create(
     // 拼 href，同步时同一事件就会以两个 href 各存一条。这里先把路径段规范化，
     // 与 PROPFIND/MULTIGET 返回的形式保持一致。
     let href = format!("{collection}{}.ics", encode_path_segment(&uid));
+    let invite_html = clean_invite_html(draft.invite_html.as_deref().unwrap_or(""));
+    // 邀请正文是主字段：标准 VEVENT 的 DESCRIPTION 只能放纯文本，由正文去掉
+    // HTML 标签生成；旧调用只传 description 时仍原样保留。
+    let description = plain_description_for(&invite_html, &draft.description);
     let mut event = CalendarEvent {
         href: href.clone(),
         collection: collection.clone(),
@@ -736,7 +740,7 @@ pub async fn calendar_create(
         uid: uid.clone(),
         summary: draft.summary.trim().to_string(),
         location: draft.location.clone(),
-        description: draft.description.clone(),
+        description,
         start_at: draft.start_at,
         end_at: draft.end_at,
         all_day: draft.all_day,
@@ -745,7 +749,7 @@ pub async fn calendar_create(
         rrule: String::new(),
         attendees: attendees_from_inputs(&draft.attendees),
         raw_ics: String::new(),
-        invite_html: clean_invite_html(draft.invite_html.as_deref().unwrap_or("")),
+        invite_html,
     };
     event.raw_ics = build_ics(&event, 0);
     put_event(&client, &href, &event.raw_ics, true).await?;
@@ -1965,13 +1969,15 @@ fn build_ics(event: &CalendarEvent, sequence: i64) -> String {
     if !event.location.is_empty() {
         lines.push(format!("LOCATION:{}", escape_text(&event.location)));
     }
-    if !event.description.is_empty() {
-        lines.push(format!(
-            "DESCRIPTION:{}",
-            escape_text(&event.description)
-        ));
-    }
     let invite_html = sanitize_invite_html(&event.invite_html);
+    let description = if event.description.trim().is_empty() && !invite_html.is_empty() {
+        html_to_text(&invite_html)
+    } else {
+        event.description.clone()
+    };
+    if !description.is_empty() {
+        lines.push(format!("DESCRIPTION:{}", escape_text(&description)));
+    }
     if !invite_html.is_empty() {
         lines.push(fold_ics_line(&format!(
             "{INVITE_HTML_PROPERTY}:{}",
@@ -2047,7 +2053,6 @@ fn attendees_from_inputs(inputs: &[CalendarAttendeeInput]) -> Vec<CalendarAttend
 fn apply_draft_update(event: &mut CalendarEvent, draft: &CalendarDraft) {
     event.summary = draft.summary.trim().to_string();
     event.location = draft.location.clone();
-    event.description = draft.description.clone();
     event.start_at = draft.start_at;
     event.end_at = draft.end_at;
     event.all_day = draft.all_day;
@@ -2058,6 +2063,13 @@ fn apply_draft_update(event: &mut CalendarEvent, draft: &CalendarDraft) {
     if let Some(html) = draft.invite_html.as_deref() {
         event.invite_html = clean_invite_html(html);
     }
+    // 邀请正文（若存在）是说明的唯一来源；没有正文的历史事件/旧调用才使用
+    // 草稿自带的纯文本说明，保证标准日历客户端看到的 DESCRIPTION 始终是纯文本。
+    event.description = if event.invite_html.is_empty() {
+        draft.description.clone()
+    } else {
+        html_to_text(&event.invite_html)
+    };
 }
 
 fn build_invite_ics(
@@ -2279,6 +2291,16 @@ fn clean_invite_html(html: &str) -> String {
         String::new()
     } else {
         clean
+    }
+}
+
+/// 标准 VEVENT 的 `DESCRIPTION` 是纯文本：有邀请正文时从净化后的 HTML 生成，
+/// 没有正文时保留旧调用传入的 `description`。
+fn plain_description_for(invite_html: &str, fallback: &str) -> String {
+    if invite_html.trim().is_empty() {
+        fallback.to_string()
+    } else {
+        html_to_text(invite_html)
     }
 }
 
@@ -2841,6 +2863,55 @@ END:VCALENDAR\r\n";
         };
         apply_draft_update(&mut event, &clear);
         assert!(event.invite_html.is_empty());
+    }
+
+    #[test]
+    fn invite_html_is_primary_and_generates_plain_description() {
+        let mut event = meeting();
+        event.description = "旧说明".into();
+        let draft = CalendarDraft {
+            summary: "主题".into(),
+            location: String::new(),
+            description: "前端也可传纯文本兜底".into(),
+            start_at: event.start_at,
+            end_at: event.end_at,
+            all_day: false,
+            attendees: vec![],
+            uid: None,
+            invite_html: Some(
+                "<p>请<strong>准时</strong>参加</p><p>地点：<a href=\"https://example.com\">线上</a></p>".into(),
+            ),
+        };
+        apply_draft_update(&mut event, &draft);
+        assert!(event.invite_html.contains("<strong>准时</strong>"));
+        assert_eq!(event.description, "请准时参加\n地点：线上");
+        assert!(!event.description.contains('<'));
+        // 没有邀请正文的旧调用仍保留纯文本说明。
+        let legacy = CalendarDraft {
+            summary: "旧调用".into(),
+            location: String::new(),
+            description: "纯文本说明".into(),
+            start_at: event.start_at,
+            end_at: event.end_at,
+            all_day: false,
+            attendees: vec![],
+            uid: None,
+            invite_html: None,
+        };
+        let mut legacy_event = meeting();
+        apply_draft_update(&mut legacy_event, &legacy);
+        assert_eq!(legacy_event.description, "纯文本说明");
+        assert!(legacy_event.invite_html.is_empty());
+    }
+
+    #[test]
+    fn build_ics_falls_back_to_plain_description_from_invite_html() {
+        let mut event = meeting();
+        event.description = String::new();
+        event.invite_html = "<p>请<strong>准时</strong>参加</p><p>第二行</p>".into();
+        let ics = build_ics(&event, 0);
+        assert!(ics.contains("DESCRIPTION:请准时参加\\n第二行"));
+        assert!(!ics.contains("DESCRIPTION:<"));
     }
 
     #[test]
