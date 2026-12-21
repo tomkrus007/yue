@@ -28,6 +28,8 @@ pub struct ComposeSeed {
     pub draft_id: String,
     pub to: String,
     pub cc: String,
+    #[serde(default)]
+    pub bcc: String,
     pub subject: String,
     /// HTML 源码；`html` 为 false 时按纯文本处理（旧草稿）。
     pub body: String,

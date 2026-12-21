@@ -44,6 +44,7 @@ pub struct MailDraft {
     pub id: String,
     pub to: String,
     pub cc: String,
+    pub bcc: String,
     pub subject: String,
     /// `html` 为 true 时是 HTML 源码，否则是纯文本。
     pub body: String,
@@ -65,6 +66,8 @@ pub struct DraftInput {
     pub id: Option<String>,
     pub to: String,
     pub cc: String,
+    #[serde(default)]
+    pub bcc: String,
     pub subject: String,
     /// `html` 为 true 时是 HTML 源码，否则是纯文本。
     pub body: String,
@@ -85,6 +88,7 @@ pub struct OutboxItem {
     pub id: String,
     pub to: String,
     pub cc: String,
+    pub bcc: String,
     pub subject: String,
     /// `html` 为 true 时是 HTML 源码，否则是纯文本。
     pub body: String,
@@ -166,6 +170,8 @@ pub struct ArchiveEntry {
 pub struct OutboxInput {
     pub to: String,
     pub cc: String,
+    #[serde(default)]
+    pub bcc: String,
     pub subject: String,
     /// `html` 为 true 时是 HTML 源码，否则是纯文本。
     pub body: String,
@@ -1155,7 +1161,7 @@ impl MailDb {
         let conn = self.conn()?;
         let mut statement = conn
             .prepare(
-                "SELECT id, to_addr, cc_addr, subject, body, html, attachments, in_reply_to, refs, updated_at,
+                "SELECT id, to_addr, cc_addr, bcc_addr, subject, body, html, attachments, in_reply_to, refs, updated_at,
                         server_uid, server_mailbox
                  FROM mail_drafts WHERE account_id = ?1
                  ORDER BY updated_at DESC",
@@ -1163,21 +1169,22 @@ impl MailDb {
             .map_err(|e| format!("准备查询失败：{e}"))?;
         statement
             .query_map(params![account_id], |row| {
-                let attachments: String = row.get(6)?;
-                let refs: String = row.get(8)?;
+                let attachments: String = row.get(7)?;
+                let refs: String = row.get(9)?;
                 Ok(MailDraft {
                     id: row.get(0)?,
                     to: row.get(1)?,
                     cc: row.get(2)?,
-                    subject: row.get(3)?,
-                    body: row.get(4)?,
-                    html: row.get::<_, i64>(5)? != 0,
+                    bcc: row.get(3)?,
+                    subject: row.get(4)?,
+                    body: row.get(5)?,
+                    html: row.get::<_, i64>(6)? != 0,
                     attachments: serde_json::from_str(&attachments).unwrap_or_default(),
-                    in_reply_to: row.get(7)?,
+                    in_reply_to: row.get(8)?,
                     references: serde_json::from_str(&refs).unwrap_or_default(),
-                    updated_at: row.get(9)?,
-                    server_uid: row.get(10)?,
-                    server_mailbox: row.get(11)?,
+                    updated_at: row.get(10)?,
+                    server_uid: row.get(11)?,
+                    server_mailbox: row.get(12)?,
                 })
             })
             .map_err(|e| format!("读取草稿失败：{e}"))?
@@ -1204,10 +1211,11 @@ impl MailDb {
         let references = serde_json::to_string(&input.references).unwrap_or_else(|_| "[]".into());
         conn.execute(
             "INSERT INTO mail_drafts
-               (account_id, id, to_addr, cc_addr, subject, body, html, attachments, in_reply_to, refs, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+               (account_id, id, to_addr, cc_addr, bcc_addr, subject, body, html, attachments, in_reply_to, refs, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(account_id, id) DO UPDATE SET
                to_addr = excluded.to_addr, cc_addr = excluded.cc_addr,
+               bcc_addr = excluded.bcc_addr,
                subject = excluded.subject, body = excluded.body,
                html = excluded.html,
                attachments = excluded.attachments, in_reply_to = excluded.in_reply_to,
@@ -1217,6 +1225,7 @@ impl MailDb {
                 id,
                 input.to,
                 input.cc,
+                input.bcc,
                 input.subject,
                 input.body,
                 input.html,
@@ -1275,7 +1284,7 @@ impl MailDb {
         let conn = self.conn()?;
         let mut statement = conn
             .prepare(
-                "SELECT id, to_addr, cc_addr, subject, body, html, attachments, in_reply_to, refs,
+                "SELECT id, to_addr, cc_addr, bcc_addr, subject, body, html, attachments, in_reply_to, refs,
                         error, attempts, created_at
                  FROM mail_outbox WHERE account_id = ?1
                  ORDER BY created_at ASC",
@@ -1283,21 +1292,22 @@ impl MailDb {
             .map_err(|e| format!("准备查询失败：{e}"))?;
         statement
             .query_map(params![account_id], |row| {
-                let attachments: String = row.get(6)?;
-                let refs: String = row.get(8)?;
+                let attachments: String = row.get(7)?;
+                let refs: String = row.get(9)?;
                 Ok(OutboxItem {
                     id: row.get(0)?,
                     to: row.get(1)?,
                     cc: row.get(2)?,
-                    subject: row.get(3)?,
-                    body: row.get(4)?,
-                    html: row.get::<_, i64>(5)? != 0,
+                    bcc: row.get(3)?,
+                    subject: row.get(4)?,
+                    body: row.get(5)?,
+                    html: row.get::<_, i64>(6)? != 0,
                     attachments: serde_json::from_str(&attachments).unwrap_or_default(),
-                    in_reply_to: row.get(7)?,
+                    in_reply_to: row.get(8)?,
                     references: serde_json::from_str(&refs).unwrap_or_default(),
-                    error: row.get(9)?,
-                    attempts: row.get(10)?,
-                    created_at: row.get(11)?,
+                    error: row.get(10)?,
+                    attempts: row.get(11)?,
+                    created_at: row.get(12)?,
                 })
             })
             .map_err(|e| format!("读取发件箱失败：{e}"))?
@@ -1319,14 +1329,15 @@ impl MailDb {
         let references = serde_json::to_string(&input.references).unwrap_or_else(|_| "[]".into());
         conn.execute(
             "INSERT INTO mail_outbox
-               (account_id, id, to_addr, cc_addr, subject, body, html, attachments, in_reply_to, refs,
+               (account_id, id, to_addr, cc_addr, bcc_addr, subject, body, html, attachments, in_reply_to, refs,
                 error, attempts, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '', 0, ?11)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '', 0, ?12)",
             params![
                 account_id,
                 id,
                 input.to,
                 input.cc,
+                input.bcc,
                 input.subject,
                 input.body,
                 input.html,
@@ -1721,6 +1732,21 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         )
         .map_err(|e| format!("迁移已删除邮件保留记录失败：{e}"))?;
     }
+    if version < 15 {
+        // 密送地址：草稿和离线发件队列都要保留，重试/同步服务端草稿时不能丢。
+        if table_exists(conn, "mail_drafts")? {
+            add_column_if_missing(conn, "mail_drafts", "bcc_addr", "TEXT NOT NULL DEFAULT ''")?;
+        }
+        if table_exists(conn, "mail_outbox")? {
+            add_column_if_missing(conn, "mail_outbox", "bcc_addr", "TEXT NOT NULL DEFAULT ''")?;
+        }
+        conn.execute_batch(
+            "BEGIN;
+             PRAGMA user_version = 15;
+             COMMIT;",
+        )
+        .map_err(|e| format!("迁移密送地址失败：{e}"))?;
+    }
     Ok(())
 }
 
@@ -2112,6 +2138,7 @@ mod tests {
                 id: None,
                 to: "team@example.com".into(),
                 cc: String::new(),
+                bcc: String::new(),
                 subject: "草稿：越秀项目".into(),
                 body: "下周开会".into(),
                 html: false,
@@ -2272,6 +2299,7 @@ mod tests {
                     id: None,
                     to: "a@b.c".into(),
                     cc: String::new(),
+                    bcc: String::new(),
                     subject: "hi".into(),
                     body: "body".into(),
                     html: false,
@@ -2289,6 +2317,7 @@ mod tests {
                 id: Some(first.clone()),
                 to: "a@b.c".into(),
                 cc: "c@d.e".into(),
+                bcc: "b@d.e".into(),
                 subject: "hi2".into(),
                 body: "body2".into(),
                 html: true,
@@ -2302,6 +2331,7 @@ mod tests {
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].subject, "hi2");
         assert_eq!(drafts[0].cc, "c@d.e");
+        assert_eq!(drafts[0].bcc, "b@d.e");
         assert!(drafts[0].html);
         assert_eq!(drafts[0].attachments, vec!["/tmp/a.pdf".to_string()]);
         assert_eq!(drafts[0].in_reply_to.as_deref(), Some("<orig@example.com>"));
@@ -2320,6 +2350,7 @@ mod tests {
                 &OutboxInput {
                     to: "a@b.c".into(),
                     cc: String::new(),
+                    bcc: "hidden@e.f".into(),
                     subject: "离线".into(),
                     body: "body".into(),
                     html: false,
@@ -2332,6 +2363,7 @@ mod tests {
         let items = db.outbox("me").unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].subject, "离线");
+        assert_eq!(items[0].bcc, "hidden@e.f");
         assert_eq!(items[0].attachments, vec!["/tmp/a.pdf".to_string()]);
         assert_eq!(items[0].attempts, 0);
         assert_eq!(items[0].error, "");
@@ -2357,6 +2389,7 @@ mod tests {
                     id: None,
                     to: "a@b.c".into(),
                     cc: String::new(),
+                    bcc: String::new(),
                     subject: "hi".into(),
                     body: "body".into(),
                     html: false,
@@ -2380,6 +2413,7 @@ mod tests {
                 id: Some(id.clone()),
                 to: "a@b.c".into(),
                 cc: String::new(),
+                bcc: String::new(),
                 subject: "hi2".into(),
                 body: "body2".into(),
                 html: false,
@@ -2576,6 +2610,7 @@ mod tests {
                 id: None,
                 to: "a@b.c".into(),
                 cc: String::new(),
+                bcc: String::new(),
                 subject: "隔离".into(),
                 body: "body".into(),
                 html: false,
@@ -2616,6 +2651,7 @@ mod tests {
                     id: None,
                     to: "a@b.c".into(),
                     cc: String::new(),
+                    bcc: String::new(),
                     subject: "重启续读".into(),
                     body: "body".into(),
                     html: false,

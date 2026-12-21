@@ -162,6 +162,7 @@ export interface MailDraft {
   id: string
   to: string
   cc: string
+  bcc: string
   subject: string
   /** `html` 为 true 时 `body` 是 HTML 源码，否则是纯文本。 */
   body: string
@@ -531,6 +532,7 @@ export function mailDraftSave(
     id?: string
     to: string
     cc: string
+    bcc: string
     subject: string
     body: string
     html: boolean
@@ -563,6 +565,7 @@ export interface OutboxItem {
   id: string
   to: string
   cc: string
+  bcc: string
   subject: string
   /** `html` 为 true 时 `body` 是 HTML 源码，否则是纯文本。 */
   body: string
@@ -585,6 +588,7 @@ export function mailOutboxAdd(
   item: {
     to: string
     cc: string
+    bcc: string
     subject: string
     body: string
     html: boolean
@@ -609,6 +613,7 @@ export function mailSend(input: {
   account: MailAccount
   to: string[]
   cc: string[]
+  bcc?: string[]
   subject: string
   body: string
   html?: boolean
@@ -621,6 +626,7 @@ export function mailSend(input: {
       account: input.account,
       to: input.to,
       cc: input.cc,
+      bcc: input.bcc ?? [],
       subject: input.subject,
       body: input.body,
       html: input.html ?? false,

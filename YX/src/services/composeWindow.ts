@@ -18,6 +18,7 @@ export interface ComposeSeed {
   draftId: string
   to: string
   cc: string
+  bcc: string
   subject: string
   /** HTML 源码；`html` 为 false 时按纯文本处理（旧草稿）。 */
   body: string

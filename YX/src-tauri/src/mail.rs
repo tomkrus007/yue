@@ -152,6 +152,9 @@ pub struct SendRequest {
     pub password: Option<String>,
     pub to: Vec<String>,
     pub cc: Vec<String>,
+    /// 密送地址：只进 SMTP 信封，正式发出的邮件头会去掉 Bcc。
+    #[serde(default)]
+    pub bcc: Vec<String>,
     pub subject: String,
     /// HTML 源码；`html` 为 false 时按纯文本发送。
     pub body: String,
@@ -2813,6 +2816,7 @@ pub async fn mail_outbox_send(
             password: None,
             to: split_addresses(&item.to),
             cc: split_addresses(&item.cc),
+            bcc: split_addresses(&item.bcc),
             subject: item.subject.clone(),
             body: item.body.clone(),
             html: item.html,
@@ -2935,6 +2939,7 @@ pub async fn mail_draft_push(
             password: None,
             to: split_addresses(&draft.to),
             cc: split_addresses(&draft.cc),
+            bcc: split_addresses(&draft.bcc),
             subject: draft.subject.clone(),
             body: draft.body.clone(),
             html: draft.html,
@@ -3021,13 +3026,22 @@ pub async fn mail_draft_discard(
 
 /// 组装完整邮件（头 + 正文 + 附件），与 SMTP 连接解耦，便于单测会话头。
 fn build_message(request: &SendRequest) -> Result<Message, String> {
-    build_message_with_id(request, None)
+    build_message_inner(request, None, false)
 }
 
 /// `message_id` 只有推草稿时用：固定 id 才能在重复推送时找回旧副本替换。
+/// 草稿要保留 Bcc 头，方便再次打开草稿箱时继续编辑密送地址。
 fn build_message_with_id(
     request: &SendRequest,
     message_id: Option<String>,
+) -> Result<Message, String> {
+    build_message_inner(request, message_id, true)
+}
+
+fn build_message_inner(
+    request: &SendRequest,
+    message_id: Option<String>,
+    keep_bcc: bool,
 ) -> Result<Message, String> {
     let from: Mailbox = request
         .account
@@ -3035,6 +3049,9 @@ fn build_message_with_id(
         .parse()
         .map_err(|e| format!("发件地址无效：{e}"))?;
     let mut builder = Message::builder().from(from).subject(&request.subject);
+    if keep_bcc {
+        builder = builder.keep_bcc();
+    }
     if let Some(message_id) = message_id {
         builder = builder.message_id(Some(message_id));
     }
@@ -3047,6 +3064,11 @@ fn build_message_with_id(
         builder = builder.cc(address
             .parse::<Mailbox>()
             .map_err(|e| format!("抄送地址无效（{address}）：{e}"))?);
+    }
+    for address in &request.bcc {
+        builder = builder.bcc(address
+            .parse::<Mailbox>()
+            .map_err(|e| format!("密送地址无效（{address}）：{e}"))?);
     }
     if let Some(message_id) = request.in_reply_to.clone() {
         if !message_id.trim().is_empty() {
@@ -3660,6 +3682,7 @@ mod tests {
             password: None,
             to: vec!["you@example.com".into()],
             cc: vec![],
+            bcc: vec![],
             subject: "Re: 测试".into(),
             body: "hi".into(),
             html: false,
@@ -3689,6 +3712,7 @@ mod tests {
             password: None,
             to: vec!["you@example.com".into()],
             cc: vec![],
+            bcc: vec![],
             subject: "Re: 测试".into(),
             body: "在 2026-11-30 写道：\n> QQQ".into(),
             html: false,
@@ -3719,6 +3743,7 @@ mod tests {
             password: None,
             to: vec!["you@example.com".into()],
             cc: vec![],
+            bcc: vec![],
             subject: "HTML".into(),
             body: "<p>你好</p><p>第二段</p>".into(),
             html: true,
@@ -3748,6 +3773,7 @@ mod tests {
             password: None,
             to: vec!["you@example.com".into()],
             cc: vec![],
+            bcc: vec![],
             subject: "签名".into(),
             body: format!(r#"<p>张三</p><img src="data:image/png;base64,{png}" alt="logo">"#),
             html: true,
@@ -4215,6 +4241,39 @@ BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u2\r\nDTSTART:20260105T
     }
 
     #[test]
+    fn bcc_is_dropped_when_sending_but_kept_in_draft() {
+        let request = SendRequest {
+            account: MailAccount {
+                email: "me@example.com".into(),
+                username: "me@example.com".into(),
+                host: "mail.example.com".into(),
+                imap_port: 993,
+                smtp_port: 465,
+            },
+            password: None,
+            to: vec!["you@example.com".into()],
+            cc: vec![],
+            bcc: vec!["hidden@example.com".into()],
+            subject: "密送".into(),
+            body: "body".into(),
+            html: false,
+            in_reply_to: None,
+            references: vec![],
+            attachments: vec![],
+        };
+        let sent = String::from_utf8_lossy(&build_message(&request).unwrap().formatted()).to_string();
+        assert!(!sent.to_ascii_lowercase().contains("\r\nbcc:"), "{sent}");
+        let draft_id = draft_message_id("me@example.com", "d-bcc");
+        let draft = String::from_utf8(
+            build_message_with_id(&request, Some(draft_id))
+                .unwrap()
+                .formatted(),
+        )
+        .unwrap();
+        assert!(draft.to_ascii_lowercase().contains("\r\nbcc: hidden@example.com"), "{draft}");
+    }
+
+    #[test]
     fn draft_message_carries_fixed_message_id() {
         let request = SendRequest {
             account: MailAccount {
@@ -4227,6 +4286,7 @@ BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u2\r\nDTSTART:20260105T
             password: None,
             to: vec!["you@example.com".into()],
             cc: vec![],
+            bcc: vec![],
             subject: "草稿".into(),
             body: "body".into(),
             html: false,
