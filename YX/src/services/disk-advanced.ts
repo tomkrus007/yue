@@ -1358,6 +1358,7 @@ export async function openShareLinkCompose(
     draftId: '',
     to: String(options.to ?? '').trim(),
     cc: '',
+    bcc: '',
     subject,
     body,
     html: true,

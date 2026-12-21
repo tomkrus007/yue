@@ -12,18 +12,59 @@
             <span v-if="account?.email" class="topbar-account" :title="account.email">{{ account.email }}</span>
           </div>
         </div>
-        <button
-          type="submit"
-          class="primary topbar-send"
-          :disabled="busy"
-          :title="busy ? '发送中…' : '发送（⌘/Ctrl + Enter）'"
-        >
-          <AppIcon name="send" /> {{ busy ? '发送中…' : '发送' }}
-        </button>
+        <div v-if="autoSaveStatus !== 'idle' || savedHint" class="topbar-status">
+          <span
+            v-if="autoSaveStatus !== 'idle'"
+            class="autosave-pill"
+            :class="autoSaveStatus"
+            aria-live="polite"
+          >{{ autoSaveText }}</span>
+          <span v-if="savedHint" class="topbar-hint" :title="savedHint">{{ savedHint }}</span>
+        </div>
+        <div class="topbar-actions">
+          <button
+            type="button"
+            class="ghost topbar-tool"
+            :class="{ active: showBcc }"
+            :aria-pressed="showBcc"
+            :title="showBcc ? '隐藏密送地址栏' : '添加密送'"
+            @click="showBcc = !showBcc"
+          >密送</button>
+          <button
+            type="button"
+            class="ghost topbar-tool"
+            :disabled="busy"
+            @click="saveDraftNow"
+            title="存草稿"
+          >
+            <AppIcon name="save" /> 存草稿
+          </button>
+          <button
+            type="submit"
+            class="primary topbar-send"
+            :disabled="busy"
+            :title="busy ? '发送中…' : '发送（⌘/Ctrl + Enter）'"
+          >
+            <AppIcon name="send" /> {{ busy ? '发送中…' : '发送' }}
+          </button>
+        </div>
       </header>
 
       <!-- 可滚动表单区 -->
       <div class="compose-body">
+        <div v-if="error" class="compose-error-bar">
+          <p class="compose-error" role="alert">{{ error }}</p>
+          <button
+            v-if="canQueue"
+            type="button"
+            class="ghost"
+            :disabled="busy"
+            title="发送失败时先把这封信留在本地，联网后再试"
+            @click="queueFailedSend"
+          >
+            <AppIcon name="archive" /> 存入待发送
+          </button>
+        </div>
         <div class="fields-card">
           <div class="field-row">
             <span class="field-label">收件人</span>
@@ -39,6 +80,17 @@
             <span class="field-label">抄送</span>
             <RecipientField
               v-model="cc"
+              class="field-control"
+              placeholder="可留空"
+              :limit="5"
+              draggable
+              drag-group="compose"
+            />
+          </div>
+          <div v-if="showBcc" class="field-row">
+            <span class="field-label">密送</span>
+            <RecipientField
+              v-model="bcc"
               class="field-control"
               placeholder="可留空"
               :limit="5"
@@ -137,44 +189,6 @@
           </ul>
         </section>
       </div>
-
-      <!-- 底部固定操作与状态栏 -->
-      <footer class="compose-footer">
-        <p v-if="error" class="compose-error" role="alert">{{ error }}</p>
-        <div class="status-row">
-          <span
-            v-if="autoSaveStatus !== 'idle'"
-            class="autosave-pill"
-            :class="autoSaveStatus"
-            aria-live="polite"
-          >{{ autoSaveText }}</span>
-          <p class="hint">
-            {{ savedHint || '草稿自动保存在本地；点「存草稿」会同时同步到服务器邮箱' }}
-          </p>
-        </div>
-        <div class="actions">
-          <button type="button" class="ghost" @click="requestClose" title="取消"><AppIcon name="close" /> 取消</button>
-          <button type="button" class="ghost" :disabled="busy" @click="saveDraftNow" title="存草稿"><AppIcon name="save" /> 存草稿</button>
-          <button
-            v-if="error && canQueue"
-            type="button"
-            class="ghost"
-            :disabled="busy"
-            title="发送失败时先把这封信留在本地，联网后再试"
-            @click="queueFailedSend"
-          >
-            <AppIcon name="archive" /> 存入待发送
-          </button>
-          <button
-            type="submit"
-            class="primary"
-            :disabled="busy"
-            :title="busy ? '发送中…' : '发送（⌘/Ctrl + Enter）'"
-          >
-            <AppIcon name="send" /> {{ busy ? '发送中…' : '发送' }}
-          </button>
-        </div>
-      </footer>
     </form>
 
     <div v-if="ready && dragActive" class="drop-overlay" aria-hidden="true">
@@ -226,6 +240,9 @@ const signature = ref('')
 const draftId = ref('')
 const to = ref('')
 const cc = ref('')
+const bcc = ref('')
+/** 密送开关：打开时才显示密送地址栏。 */
+const showBcc = ref(false)
 const subject = ref('')
 /** 顶栏标题：优先用 seed.title（写信/回复/转发/编辑草稿），缺省显示「写信」。 */
 const composeTitle = ref('写信')
@@ -337,6 +354,7 @@ function hasContent(): boolean {
   return Boolean(
     to.value ||
       cc.value ||
+      bcc.value ||
       subject.value ||
       (htmlMode.value
         ? restText.trim() || (!EMPTY_HTML.test(rest) && /<img\b/i.test(rest))
@@ -376,6 +394,7 @@ async function persistDraft(): Promise<void> {
       id: draftId.value || undefined,
       to: to.value,
       cc: cc.value,
+      bcc: bcc.value,
       subject: subject.value,
       body: htmlMode.value ? html.value : plain.value,
       html: htmlMode.value,
@@ -596,6 +615,7 @@ async function queueFailedSend() {
     await mailOutboxAdd(current.email, {
       to: to.value,
       cc: cc.value,
+      bcc: bcc.value,
       subject: subject.value,
       body: outgoingBody(),
       html: htmlMode.value,
@@ -637,6 +657,7 @@ async function submitSend() {
       account: current,
       to: toList,
       cc: splitAddresses(cc.value),
+      bcc: splitAddresses(bcc.value),
       subject: subject.value,
       body: outgoingBody(),
       html: htmlMode.value,
@@ -670,14 +691,6 @@ function onWindowKeydown(event: KeyboardEvent) {
   void submitSend()
 }
 
-function requestClose() {
-  if (busy.value) {
-    error.value = '正在发送，请等发送完成再关闭窗口'
-    return
-  }
-  void finishAndClose(true)
-}
-
 /**
  * 收尾：先按需要落本地草稿，再通知主窗口刷新，最后让 Rust 销毁窗口。
  * 关窗时用的是同一套路（系统关窗按钮先 preventDefault）。
@@ -699,6 +712,7 @@ watch(
   () => [
     to.value,
     cc.value,
+    bcc.value,
     subject.value,
     htmlMode.value,
     html.value,
@@ -756,6 +770,8 @@ onMounted(async () => {
     draftId.value = seed.draftId
     to.value = seed.to
     cc.value = seed.cc
+    bcc.value = seed.bcc ?? ''
+    showBcc.value = Boolean(bcc.value.trim())
     subject.value = seed.subject
     // 旧草稿/旧预填内容是纯文本时按纯文本模式打开；HTML 草稿直接放源码。
     htmlMode.value = seed.html
@@ -851,9 +867,8 @@ onUnmounted(() => {
   flex-shrink: 0;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 20px;
+  gap: 10px;
+  padding: 8px 16px;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
@@ -898,7 +913,39 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.topbar-send { flex-shrink: 0; }
+.topbar-status {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  overflow: hidden;
+}
+.topbar-hint {
+  min-width: 0;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-muted);
+}
+.topbar-actions {
+  flex-shrink: 0;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.topbar-tool { padding: 5px 10px; }
+.topbar-tool.active {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+.topbar-send { flex-shrink: 0; padding: 6px 14px; }
 
 /* ---------------- 可滚动表单区 ---------------- */
 .compose-body {
@@ -907,8 +954,8 @@ onUnmounted(() => {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 16px 20px;
+  gap: 10px;
+  padding: 12px 16px;
   overflow-y: auto;
   overflow-x: hidden;
 }
@@ -923,10 +970,10 @@ onUnmounted(() => {
 }
 .field-row {
   display: grid;
-  grid-template-columns: 52px minmax(0, 1fr);
-  align-items: start;
-  gap: 8px;
-  padding: 7px 12px;
+  grid-template-columns: 48px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
   border-bottom: 1px solid var(--divider);
 }
 .field-row:last-child { border-bottom: none; }
@@ -937,12 +984,16 @@ onUnmounted(() => {
   color: var(--text-muted);
   white-space: nowrap;
 }
-.field-label { padding-top: 7px; }
 .field-control { min-width: 0; }
+.fields-card :deep(.recipient-field) {
+  min-height: 28px;
+  gap: 4px;
+  border-radius: 5px;
+}
 .fields-card :deep(.recipient-field:not(.drop-target)) {
   border-color: transparent;
   background: transparent;
-  padding: 4px 6px;
+  padding: 1px 5px;
 }
 .fields-card :deep(.recipient-field:not(.drop-target):focus-within) {
   border-color: var(--primary);
@@ -950,15 +1001,20 @@ onUnmounted(() => {
 }
 .fields-card :deep(.recipient-field input) {
   min-width: 100px;
+  padding: 1px 0;
   color: var(--text);
+}
+.fields-card :deep(.recipient-field .token) {
+  padding: 1px 5px;
+  font-size: 12px;
 }
 .subject-input {
   width: 100%;
   min-width: 0;
   border: 1px solid transparent;
   background: transparent;
-  padding: 6px 6px;
-  font-size: 14px;
+  padding: 3px 6px;
+  font-size: 13px;
   line-height: 1.4;
   color: var(--text);
 }
@@ -1171,23 +1227,7 @@ onUnmounted(() => {
 .draft-remove :deep(.app-icon) { width: 11px; height: 11px; }
 .draft-remove:hover { background: var(--danger-soft); color: var(--danger); }
 
-/* ---------------- 底部操作与状态 ---------------- */
-.compose-footer {
-  flex-shrink: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 20px 12px;
-  border-top: 1px solid var(--border);
-  background: var(--surface);
-}
-.status-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-  min-width: 0;
-}
+/* ---------------- 状态与错误 ---------------- */
 .autosave-pill {
   flex-shrink: 0;
   padding: 1px 8px;
@@ -1200,31 +1240,23 @@ onUnmounted(() => {
 .autosave-pill.saving { background: var(--info-soft); color: var(--info-text); }
 .autosave-pill.saved { background: var(--success-soft); color: var(--success); }
 .autosave-pill.error { background: var(--danger-soft); color: var(--danger); }
-.hint {
+.compose-error-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: var(--danger-soft);
+}
+.compose-error {
   flex: 1;
   min-width: 0;
   margin: 0;
-  font-size: 11px;
-  line-height: 1.5;
-  color: var(--text-muted);
-  word-break: break-word;
-}
-.compose-error {
-  margin: 0;
-  padding: 6px 9px;
-  border-radius: 6px;
   font-size: 12px;
   line-height: 1.5;
-  background: var(--danger-soft);
   color: var(--danger);
   word-break: break-word;
-}
-.actions {
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
 }
 
 .ghost {
@@ -1260,12 +1292,15 @@ onUnmounted(() => {
 .primary:disabled { opacity: 0.6; cursor: not-allowed; }
 .primary :deep(.app-icon) { width: 14px; height: 14px; }
 
+@media (max-width: 700px) {
+  .topbar-hint { display: none; }
+}
+
 @media (max-width: 620px) {
-  .compose-topbar { padding: 8px 12px; }
+  .compose-topbar { padding: 8px 12px; gap: 6px; }
   .topbar-account { display: none; }
-  .compose-body { padding: 12px; gap: 12px; }
-  .compose-footer { padding: 8px 12px 10px; }
-  .field-row { grid-template-columns: 44px minmax(0, 1fr); padding: 6px 8px; }
+  .compose-body { padding: 10px 12px; gap: 10px; }
+  .field-row { grid-template-columns: 44px minmax(0, 1fr); padding: 3px 8px; }
   .attach-name { max-width: 160px; }
 }
 

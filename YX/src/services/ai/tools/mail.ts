@@ -220,6 +220,7 @@ function composeSeed(
     draftId: '',
     to: input.to.join(', '),
     cc: (input.cc || []).join(', '),
+    bcc: '',
     subject: input.subject,
     body: input.body,
     html: false,

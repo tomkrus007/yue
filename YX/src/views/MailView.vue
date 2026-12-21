@@ -2227,6 +2227,7 @@ function openComposeWindowWith(input: {
   draftId?: string
   to?: string
   cc?: string
+  bcc?: string
   subject?: string
   body?: string
   html?: boolean
@@ -2247,6 +2248,7 @@ function openComposeWindowWith(input: {
     draftId: input.draftId ?? '',
     to: input.to ?? '',
     cc: input.cc ?? '',
+    bcc: input.bcc ?? '',
     subject: input.subject ?? '',
     body: input.body ?? '',
     html: input.html ?? false,
@@ -2273,6 +2275,7 @@ function openDraft(draft: MailDraft) {
     draftId: draft.id,
     to: draft.to,
     cc: draft.cc,
+    bcc: draft.bcc,
     subject: draft.subject,
     body: draft.body,
     html: draft.html,
@@ -3155,20 +3158,21 @@ onUnmounted(() => {
 .msg-row.chosen.keyboard-active, .thread-items li.chosen { box-shadow: inset 3px 0 var(--primary); }
 .msg-row.threaded .msg-main { padding-right: 20px; }
 .row-quick {
-  position: absolute; top: 7px; right: 7px; z-index: 2; display: flex; align-items: center; gap: 2px;
-  padding: 1px; border-radius: 6px; background: var(--surface); box-shadow: var(--shadow-1);
+  position: absolute; top: 7px; right: 7px; z-index: 2; display: flex; align-items: center; gap: 1px;
+  padding: 1px; border-radius: 5px; background: var(--surface); box-shadow: var(--shadow-1);
   opacity: 0; pointer-events: none; transition: opacity 0.12s ease;
 }
-.msg-row.threaded .row-quick { right: 30px; }
+.msg-row.threaded .row-quick { right: 36px; }
 .msg-row:hover .row-quick, .msg-row:focus-within .row-quick,
 .thread-items li:hover .row-quick, .thread-items li:focus-within .row-quick {
   opacity: 1; pointer-events: auto;
 }
 .row-action, .row-quick .row-delete {
-  position: static; width: 24px; height: 24px; flex: 0 0 24px; display: inline-flex;
-  align-items: center; justify-content: center; align-self: auto; padding: 0; border-radius: 5px;
+  position: static; width: 20px; height: 20px; flex: 0 0 20px; display: inline-flex;
+  align-items: center; justify-content: center; align-self: auto; padding: 0; border-radius: 4px;
   background: transparent; color: var(--text-muted); opacity: 1; pointer-events: auto;
 }
+.row-action .app-icon { width: 12px; height: 12px; }
 .row-action:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .row-quick .row-delete:hover:not(:disabled) { color: var(--danger); background: var(--danger-soft); }
 .row-action:disabled, .row-quick .row-delete:disabled { opacity: 0.35; }
