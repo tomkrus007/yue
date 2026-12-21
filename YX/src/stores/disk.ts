@@ -16,6 +16,7 @@ import {
   deleteFiles,
   deleteItem,
   deleteShare,
+  downloadUrl,
   listChildDirs,
   listDepartmentSpaces,
   listDirPage,
@@ -1022,13 +1023,25 @@ export const useDiskStore = defineStore('disk', () => {
     )
   }
 
-  /** 下载：openapi 的 stream 接口会 302 到 S3 签名地址 */
+  /**
+   * 下载：优先取 pan 签名地址（新文档模块，与「本地打开」回退链路一致），
+   * 取不到时再退回旧 openapi 的 stream 接口。旧接口对部分 pan 文件会返回
+   * `app.ex.9 找不到资源`，直接交给系统浏览器打开就会暴露错误 JSON。
+   */
   async function download(file: DiskFile) {
     error.value = ''
     try {
-      const url = currentShareId.value
-        ? await sharedDownloadUrl(file.id, currentShareId.value)
-        : diskClient.getDownloadUrl(file.id)
+      let url = ''
+      if (currentShareId.value) {
+        url = await sharedDownloadUrl(file.id, currentShareId.value)
+      } else {
+        try {
+          url = await downloadUrl(file.id)
+        } catch {
+          url = diskClient.getDownloadUrl(file.id)
+        }
+      }
+      if (!url) throw new Error('服务端未返回下载地址')
       await openUrl(url)
     } catch (e: any) {
       error.value = '下载失败：' + (e?.message || String(e))
