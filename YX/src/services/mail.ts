@@ -683,6 +683,11 @@ export function mailAttachmentOpen(
   })
 }
 
+/** 拖放添加附件前过滤掉目录等非文件路径。 */
+export function mailAttachmentFilterFiles(paths: string[]): Promise<string[]> {
+  return invoke<string[]>('mail_attachment_filter_files', { paths })
+}
+
 export function mailSavePassword(email: string, password: string): Promise<void> {
   return call('保存密码', 'mail_save_password', { email, password })
 }

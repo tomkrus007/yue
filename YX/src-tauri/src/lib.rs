@@ -393,6 +393,7 @@ pub fn run() {
             mail_store::mail_outbox_add,
             mail_store::mail_outbox_list,
             mail_store::mail_outbox_remove,
+            mail::mail_attachment_filter_files,
             mail::mail_send,
             compose_window::mail_compose_open,
             compose_window::mail_compose_seed,

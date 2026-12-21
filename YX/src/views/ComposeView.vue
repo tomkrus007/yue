@@ -176,6 +176,13 @@
         </div>
       </footer>
     </form>
+
+    <div v-if="ready && dragActive" class="drop-overlay" aria-hidden="true">
+      <div class="drop-overlay-card">
+        <AppIcon name="paperclip" />
+        <span>松开鼠标添加附件</span>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -189,6 +196,7 @@
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { getCurrentWindow } from '@tauri-apps/api/window'
+import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { open } from '@tauri-apps/plugin-dialog'
 import RecipientField from '../components/RecipientField.vue'
 import {
@@ -199,6 +207,7 @@ import {
   type ComposeResult,
 } from '../services/composeWindow'
 import {
+  mailAttachmentFilterFiles,
   mailDraftDelete,
   mailDraftDiscard,
   mailDraftPush,
@@ -260,7 +269,10 @@ let draftTimer: ReturnType<typeof setTimeout> | undefined
 let closing = false
 /** 附件选择弹窗打开期间不响应发送快捷键。 */
 let pickingAttachments = false
+/** 正在把文件拖进写信窗口（显示投放遮罩）。 */
+const dragActive = ref(false)
 let unlistenClose: (() => void) | undefined
+let unlistenDragDrop: (() => void) | undefined
 
 function messageOf(value: unknown): string {
   if (typeof value === 'string') return value
@@ -408,13 +420,32 @@ async function pickAttachments() {
   try {
     const picked = await open({ multiple: true, title: '选择附件' })
     const paths = Array.isArray(picked) ? picked : picked ? [picked] : []
-    for (const path of paths) {
-      if (path && !attachments.value.includes(path)) attachments.value.push(path)
-    }
+    addAttachmentPaths(paths)
   } catch (e) {
     error.value = messageOf(e)
   } finally {
     pickingAttachments = false
+  }
+}
+
+function addAttachmentPaths(paths: string[]) {
+  for (const path of paths) {
+    if (path && !attachments.value.includes(path)) attachments.value.push(path)
+  }
+}
+
+/** 原生拖放只给路径；文件夹不能当附件，交给 Rust 过滤掉。 */
+async function addDroppedAttachments(paths: string[]) {
+  if (!paths.length) return
+  try {
+    const files = await mailAttachmentFilterFiles(paths)
+    if (!files.length) {
+      error.value = '拖入的内容里没有可作为附件的文件'
+      return
+    }
+    addAttachmentPaths(files)
+  } catch (e) {
+    error.value = messageOf(e)
   }
 }
 
@@ -697,6 +728,21 @@ onMounted(async () => {
     }
     await finishAndClose(true)
   })
+  // 写信窗口用 Tauri 原生拖放（主窗口为支持 HTML5 拖放关掉了它，这里保持默认开启）。
+  unlistenDragDrop = await getCurrentWebview().onDragDropEvent((event) => {
+    const payload = event.payload
+    if (payload.type === 'enter' || payload.type === 'over') {
+      dragActive.value = ready.value && !busy.value && !closing
+      return
+    }
+    if (payload.type === 'leave') {
+      dragActive.value = false
+      return
+    }
+    dragActive.value = false
+    if (!ready.value || busy.value || closing) return
+    void addDroppedAttachments(payload.paths)
+  })
 
   try {
     const seed = await loadComposeSeed()
@@ -737,6 +783,9 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onWindowKeydown)
   unlistenClose?.()
   unlistenClose = undefined
+  unlistenDragDrop?.()
+  unlistenDragDrop = undefined
+  dragActive.value = false
   if (draftTimer) clearTimeout(draftTimer)
   draftTimer = undefined
 })
@@ -744,6 +793,7 @@ onUnmounted(() => {
 
 <style scoped>
 .compose-page {
+  position: relative;
   height: 100%;
   min-height: 0;
   display: flex;
@@ -751,6 +801,31 @@ onUnmounted(() => {
   background: var(--bg);
   color: var(--text);
   overflow: hidden;
+}
+
+.drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: color-mix(in srgb, var(--primary) 10%, transparent);
+  border: 2px dashed var(--primary);
+  pointer-events: none;
+}
+.drop-overlay-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 18px;
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--primary);
+  font-size: 14px;
+  font-weight: 600;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.12);
 }
 
 .compose-empty {
