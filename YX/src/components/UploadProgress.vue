@@ -1,6 +1,7 @@
 <template>
   <Teleport to="body">
     <button
+      v-if="showLauncher"
       class="transfer-launcher"
       type="button"
       title="打开传输中心：上传队列、同步任务、目录下载与限速设置"
@@ -200,12 +201,16 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useRoute } from 'vue-router'
 import { useUploadStore, type UploadHistoryRecord, type UploadTask } from '../stores/uploads'
 import type { UploadDuplicatePolicy } from '../services/disk-upload'
 import { openTransferCenter } from '../stores/transferCenter'
 
 const uploads = useUploadStore()
+const route = useRoute()
 const concurrencyOptions = [1, 2, 3, 4]
+/** 传输中心入口只在云盘页面显示，避免悬浮在所有视图上。 */
+const showLauncher = computed(() => route.path === '/disk')
 
 function openCenter(): void {
   openTransferCenter()
