@@ -2753,6 +2753,17 @@ fn calendar_invite(parsed: &mail_parser::Message) -> Option<String> {
     })
 }
 
+/// 拖放进来的路径里只保留文件；文件夹不能作为附件（选文件对话框不会返回目录）。
+#[tauri::command]
+pub fn mail_attachment_filter_files(paths: Vec<String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|path| std::path::Path::new(path).is_file())
+        .collect()
+}
+
+/// 发送一封邮件：按 `request.html` 构造纯文本或 HTML（带 text/plain 备选）正文，
+/// 附件从本地路径读取并整体附上。
 #[tauri::command]
 pub async fn mail_send(credentials: State<'_, Db>, request: SendRequest) -> Result<(), String> {
     if request.to.is_empty() {
