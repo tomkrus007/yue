@@ -63,6 +63,8 @@ const props = defineProps<{
   item: DiskFileRef | null
   /** 名称初值；缺省使用 item.name */
   initialName?: string
+  /** 自定义提交逻辑（群聊抽屉等非当前云盘列表场景）；缺省走 disk store */
+  renameHandler?: (item: DiskFileRef, name: string) => Promise<void>
 }>()
 
 const emit = defineEmits<{
@@ -148,7 +150,8 @@ async function submit() {
   }
   submitting.value = true
   try {
-    await disk.rename(item, nextName)
+    if (props.renameHandler) await props.renameHandler(item, nextName)
+    else await disk.rename(item, nextName)
     emit('renamed', nextName)
     emit('update:open', false)
   } catch (e: any) {

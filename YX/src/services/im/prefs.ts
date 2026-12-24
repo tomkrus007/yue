@@ -304,26 +304,49 @@ export async function unmute(s: SessionRef): Promise<boolean> {
 
 const TEAM_TEMPLATE = 'workGroupDefault'
 
-/** 团队型群判定：群详情里 templateCode 是 workGroupDefault。 */
+/**
+ * 团队型群判定：群详情里 templateId/templateCode 是 workGroupDefault，
+ * 或 extendParams.tag 是「团队」。
+ * 返回 null 表示暂时无法判定（缺配置 / 请求失败 / 响应不完整），调用方不要缓存。
+ */
 export async function isTeamGroup(
   s: SessionRef | undefined,
-): Promise<boolean> {
+): Promise<boolean | null> {
   if (!s || Number(s.type) !== 2) return false
   const base = uamBase()
-  if (!base) return false
+  if (!base) return null
   try {
     const d = await httpJson<any>(
       base + '/v2/groups/' + encodeURIComponent(s.id) + '/details',
     )
-    const o = (d && d.data) || d || {}
-    let tag = ''
-    try {
-      tag = JSON.parse(o.extendParams || '{}').tag || ''
-    } catch {
-      /* 忽略 */
+    if (
+      d &&
+      typeof d === 'object' &&
+      d.code != null &&
+      Number(d.code) !== 200 &&
+      !d.data
+    ) {
+      return null
     }
-    return o.templateCode === TEAM_TEMPLATE || tag === '团队'
+    const o = (d && d.data) || d
+    if (!o || typeof o !== 'object') return null
+    let tag = ''
+    if (typeof o.extendParams === 'string') {
+      try {
+        tag = JSON.parse(o.extendParams || '{}').tag || ''
+      } catch {
+        /* 忽略 */
+      }
+    } else if (o.extendParams && typeof o.extendParams === 'object') {
+      tag = String(o.extendParams.tag || '')
+    }
+    const templates = [o.templateId, o.templateCode]
+      .filter((v) => v !== undefined && v !== null && v !== '')
+      .map(String)
+    if (templates.includes(TEAM_TEMPLATE) || tag === '团队') return true
+    if (templates.length) return false
+    return null
   } catch {
-    return false
+    return null
   }
 }
