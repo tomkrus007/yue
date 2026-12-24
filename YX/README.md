@@ -130,7 +130,7 @@
 ### 扩展面板
 - 我的应用：按原版应用桌面渲染（`appApiUri/v2/desk/list` + `/v2/desk/{deskId}/details`，多桌面切换、文件夹分组），「全部应用」抽屉与原版一致读 PC 应用目录：`/escategory/get` 取分类、`/escategory/{categoryId}/appItem?deskId=` 取分类应用（不再用移动端授权列表 `/v2/es/authorized?terminalType=1`，那边的条目没有 PC 地址，会把会议这类应用误判成「仅支持移动端」），每个应用都可「+」通过 `v2/desk/app` 添加到桌面；会议（`[OpenApp] appCode=linkMeeting`、`[StartWeMeet]`、`[JoinWeMeet]`）直接跳会议模块，`[OpenApp]` 带 `pcHomeUrl` 或 `appCode` 的按原版规则解析（后者回查 `esapp?terminalCode=1&code=`）。应用地址按官方 `getFormatHref` 从 `deployTemplateDescription` 解析（`href` 多为空）。免二次登录：`authType=1` 的应用先调 `oauth2/authorize?response_type=create_session` 拿应用会话 Cookie（`www.bingolink.biz` / `linksso.yuexiu.com`），由 Rust 写进 WebView 再加载应用；E-HR、主数据这类集团 CAS 应用另走一条：用桌面端 `loginTicket` 静默完成 CAS 扫码登录换 TGT，再以 `CASTGC` Cookie 写入窗口（见 `casTgt`）；系统浏览器设置不了 Cookie，退回官方 `login_token` 桥
 - 团队任务（`taskUri`，团队群 → 分组 → 任务树）
-- 团队文档（品高云盘目录、上传、下载、预览、在线编辑、删除）
+- 团队文档（品高云盘目录、新建目录、上传、下载、预览、在线编辑、重命名、移动、复制、删除）
 - 仅 `templateCode = workGroupDefault` 的团队群显示任务/文档抽屉
 
 待办通知通常只带 `[UnityTodo]` 入口，不带条目 ID 或详情地址。客户端优先用通知消息 ID 匹配列表项的 `notifyLog`（同一条通知生成的唯一待办），匹配不到时再在消息指定分类中跨页匹配来源与完整标题；没有匹配时才查询其他分类，避免无关接口故障阻断打开。同名待办（例如同一流程被重复发起）只能靠 `notifyLog` 区分，不能直接按标题取第一条。卡片标题是「您有一条新的待办」时，用卡片摘要中的实际标题匹配。点击过程不弹出待办列表。待办列表接口依据 `doc/官方客户端待办与待阅实现分析.md` 实现。`node scripts/check-todo.cjs` 可执行文档样例与模拟响应的离线回归，覆盖卡片字段、动作参数、来源过滤、`notifyLog` 精确匹配、详情定位、直接外部打开和失败处理；质量门禁仍为 `pnpm build`。

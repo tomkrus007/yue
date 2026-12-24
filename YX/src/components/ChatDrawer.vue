@@ -66,8 +66,27 @@
         <div class="pan-crumb" :title="crumb">
           {{ crumb }}
         </div>
+        <button class="secondary small" :disabled="!panStack.length" @click="openMkdir">新建目录</button>
         <button class="secondary small" :disabled="!panStack.length" @click="pickUpload">上传</button>
         <input ref="uploadInput" type="file" multiple hidden @change="onUploadChange" />
+      </div>
+      <div v-if="showMkdir" class="mkdir-bar">
+        <input
+          ref="mkdirInput"
+          v-model="mkdirName"
+          placeholder="新目录名"
+          :disabled="mkdirBusy"
+          @keydown.enter.prevent="onMkdir"
+          @keydown.esc.prevent="cancelMkdir"
+        />
+        <button
+          class="pan-btn"
+          :disabled="mkdirBusy || !mkdirName.trim()"
+          @click="onMkdir"
+        >
+          {{ mkdirBusy ? '创建中…' : '创建' }}
+        </button>
+        <button class="pan-btn" :disabled="mkdirBusy" @click="cancelMkdir">取消</button>
       </div>
 
       <div v-if="dirJob" class="dir-job">
@@ -131,6 +150,11 @@
             >
               下载
             </button>
+            <template v-if="item.permissions?.editable !== false">
+              <button class="pan-btn" @click="openRename(item)">重命名</button>
+              <button class="pan-btn" @click="openMoveCopy(item, 'move')">移动</button>
+              <button class="pan-btn" @click="openMoveCopy(item, 'copy')">复制</button>
+            </template>
             <button
               v-if="item.permissions?.deleteable !== false"
               class="pan-btn danger"
@@ -144,13 +168,29 @@
     </div>
 
     <footer class="drawer-foot">{{ foot }}</footer>
+
+    <DiskRenameDialog
+      v-model:open="renameOpen"
+      :item="renameTarget"
+      :rename-handler="renameInDrawer"
+      @renamed="onRenamed"
+    />
+    <DiskMoveCopyDialog
+      v-model:open="moveCopyOpen"
+      :mode="moveCopyMode"
+      :files="moveCopyFiles"
+      :roots="moveCopyRoots"
+      :ops="moveCopyOps"
+      @done="onMoveCopyDone"
+    />
   </aside>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import type { ChatSession } from '../stores/im'
+import type { DiskFileRef } from '../stores/disk'
 import {
   editUrl,
   fmtSize,
@@ -162,10 +202,22 @@ import {
   type PanItem,
 } from '../services/pan-client'
 import { loadTeamTasks, type TaskGroup } from '../services/task-client'
-import { deleteItem } from '../services/disk-pan'
+import {
+  cancelCopy as cancelCopyTask,
+  copyProgress,
+  copyResources,
+  createFolder,
+  deleteItem,
+  listChildDirs,
+  moveItem,
+  normalizeDiskName,
+  renameItem,
+} from '../services/disk-pan'
 import { downloadDiskTree } from '../services/disk-download'
 import { useUploadStore } from '../stores/uploads'
 import TaskNode from './TaskNode.vue'
+import DiskRenameDialog from './DiskRenameDialog.vue'
+import DiskMoveCopyDialog from './DiskMoveCopyDialog.vue'
 
 const props = defineProps<{ session: ChatSession | null }>()
 defineEmits<{ close: [] }>()
@@ -185,6 +237,15 @@ const dragging = ref(false)
 const pendingDeleteId = ref('')
 const deleting = ref(false)
 const foot = ref('团队任务 · 只读')
+const showMkdir = ref(false)
+const mkdirName = ref('')
+const mkdirBusy = ref(false)
+const mkdirInput = ref<HTMLInputElement | null>(null)
+const renameOpen = ref(false)
+const renameTarget = ref<DiskFileRef | null>(null)
+const moveCopyOpen = ref(false)
+const moveCopyMode = ref<'move' | 'copy'>('move')
+const moveCopyFiles = ref<DiskFileRef[]>([])
 /** 目录下载：递归保存整棵树到本机下载目录 */
 interface DirJob {
   name: string
@@ -218,6 +279,9 @@ const dirJobText = computed(() => {
   if (job.phase === 'cancelled') return `已取消「${job.name}」的下载`
   return `下载「${job.name}」失败：${job.error}`
 })
+const moveCopyRoots = computed(() =>
+  props.session ? [{ id: props.session.id, name: '团队文档' }] : [],
+)
 
 function reset() {
   // 作废在途请求：切会话后旧的目录结果不能落到新的抽屉上。
@@ -228,6 +292,13 @@ function reset() {
   panItems.value = []
   panError.value = ''
   pendingDeleteId.value = ''
+  showMkdir.value = false
+  mkdirName.value = ''
+  mkdirBusy.value = false
+  renameOpen.value = false
+  renameTarget.value = null
+  moveCopyOpen.value = false
+  moveCopyFiles.value = []
   panStack.value = props.session
     ? [{ id: props.session.id, name: '团队文档' }]
     : []
@@ -371,6 +442,126 @@ async function confirmDelete(item: PanItem) {
   } finally {
     deleting.value = false
   }
+}
+
+function toDiskRef(item: PanItem): DiskFileRef {
+  return {
+    id: item.id,
+    name: item.name,
+    type: item.type === 'D' ? 'D' : 'F',
+  }
+}
+
+function openMkdir() {
+  if (!panStack.value.length) return
+  showMkdir.value = true
+  mkdirName.value = ''
+  void nextTick(() => mkdirInput.value?.focus())
+}
+
+function cancelMkdir() {
+  if (mkdirBusy.value) return
+  showMkdir.value = false
+  mkdirName.value = ''
+}
+
+async function onMkdir() {
+  if (mkdirBusy.value) return
+  const top = panStack.value[panStack.value.length - 1]
+  if (!top) return
+  let name = ''
+  try {
+    name = normalizeDiskName(mkdirName.value)
+  } catch (e: any) {
+    panError.value = '新建目录失败：' + (e?.message || e)
+    return
+  }
+  mkdirBusy.value = true
+  panError.value = ''
+  try {
+    await createFolder(top.id, name)
+    showMkdir.value = false
+    mkdirName.value = ''
+    foot.value = '已新建目录：' + name
+    await loadPanDir()
+  } catch (e: any) {
+    panError.value = '新建目录失败：' + (e?.message || e)
+  } finally {
+    mkdirBusy.value = false
+  }
+}
+
+function openRename(item: PanItem) {
+  renameTarget.value = toDiskRef(item)
+  renameOpen.value = true
+}
+
+async function renameInDrawer(item: DiskFileRef, name: string) {
+  const nextName = normalizeDiskName(name)
+  await renameItem(
+    { id: item.id, name: item.name, type: item.type },
+    nextName,
+  )
+  await loadPanDir()
+}
+
+function onRenamed(name: string) {
+  foot.value = '已重命名为：' + name
+}
+
+function openMoveCopy(item: PanItem, mode: 'move' | 'copy') {
+  moveCopyMode.value = mode
+  moveCopyFiles.value = [toDiskRef(item)]
+  moveCopyOpen.value = true
+}
+
+function onMoveCopyDone(payload: {
+  mode: 'move' | 'copy'
+  targetName: string
+  count: number
+}) {
+  foot.value =
+    (payload.mode === 'move' ? '已移动 ' : '已复制 ') +
+    payload.count +
+    ' 项到「' +
+    payload.targetName +
+    '」'
+}
+
+const moveCopyOps = {
+  listDirs: async (dirId: string) =>
+    (await listChildDirs(dirId)).map((d) => ({ id: d.id, name: d.name })),
+  move: async (files: DiskFileRef[], targetDirId: string) => {
+    const current = panStack.value[panStack.value.length - 1]?.id || ''
+    if (current && targetDirId === current) {
+      throw new Error('目标目录就是当前目录')
+    }
+    for (const file of files) {
+      await moveItem(
+        { id: file.id, name: file.name, type: file.type },
+        targetDirId,
+      )
+    }
+    await loadPanDir()
+  },
+  copy: async (files: DiskFileRef[], targetDirId: string) => {
+    const fileIds = files
+      .filter((f) => f.type !== 'D')
+      .map((f) => f.id)
+    const dirIds = files
+      .filter((f) => f.type === 'D')
+      .map((f) => f.id)
+    const result = await copyResources({
+      fileIds,
+      dirIds,
+      targetParentId: targetDirId,
+    })
+    if (result.done) await loadPanDir()
+    return result
+  },
+  copyProgress: (taskId: string) => copyProgress(taskId),
+  cancelCopy: (taskId: string) => cancelCopyTask(taskId),
+  refresh: () => loadPanDir(),
 }
 
 async function downloadDir(item: PanItem) {
@@ -525,6 +716,18 @@ watch(
 .tree-empty { color: var(--text-muted); font-size: 12px; padding: 6px; }
 
 .pan-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.mkdir-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.mkdir-bar input {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  padding: 4px 6px;
+}
 .dir-job {
   display: flex;
   align-items: center;

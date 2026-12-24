@@ -1329,7 +1329,9 @@ watch(
     drawerAllowed.value = false
     const s = im.currentSession
     if (!s) return
-    drawerAllowed.value = await im.ensureTeam(s)
+    const team = await im.ensureTeam(s)
+    if (im.currentSessionId !== s.id) return
+    drawerAllowed.value = team
     groupSettingsOpen.value = false
     groupChatOpen.value = false
     if (s.type === 2) void syncGroupGate(s.id)

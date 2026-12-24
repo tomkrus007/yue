@@ -356,7 +356,7 @@ export const useImStore = defineStore('im', () => {
         STORAGE_KEYS.imGroupMeta,
         [],
       )) {
-        groupMeta.value.set(id, team)
+        if (team === true) groupMeta.value.set(id, true)
       }
     } catch {
       /* 忽略 */
@@ -2333,12 +2333,19 @@ export const useImStore = defineStore('im', () => {
   }
 
   async function ensureTeam(s: ChatSession): Promise<boolean> {
-    const cached = groupMeta.value.get(s.id)
-    if (cached !== undefined) return cached
+    // 只缓存肯定的团队群：临时失败或普通群不要写死 false，
+    // 否则后续重试/升级为工作空间后入口会永久消失。
+    if (groupMeta.value.get(s.id) === true) return true
     const team = await isTeamGroup(s)
-    groupMeta.value.set(s.id, team)
-    persistGroupMeta()
-    return team
+    if (team === true) {
+      groupMeta.value.set(s.id, true)
+      persistGroupMeta()
+      return true
+    }
+    if (team === false && groupMeta.value.delete(s.id)) {
+      persistGroupMeta()
+    }
+    return false
   }
 
   /* ---------------- 群管理 ---------------- */

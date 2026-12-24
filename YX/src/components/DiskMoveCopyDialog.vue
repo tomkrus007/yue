@@ -184,8 +184,18 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { authService } from '../services/auth'
-import type { DiskFile } from '../services/disk-client'
-import { useDiskStore } from '../stores/disk'
+import type { PanCopyProgress, PanCopyResult } from '../services/disk-pan'
+import { useDiskStore, type DiskFileRef } from '../stores/disk'
+
+/** 自定义操作实现（群聊抽屉等非当前云盘列表场景）；缺省走 disk store */
+export interface DiskMoveCopyOps {
+  listDirs: (dirId: string) => Promise<Array<{ id: string; name: string }>>
+  move: (files: DiskFileRef[], targetDirId: string) => Promise<void>
+  copy: (files: DiskFileRef[], targetDirId: string) => Promise<PanCopyResult>
+  copyProgress: (taskId: string) => Promise<PanCopyProgress>
+  cancelCopy: (taskId: string) => Promise<unknown>
+  refresh: () => Promise<void>
+}
 
 interface TargetRoot {
   id: string
@@ -211,12 +221,14 @@ const props = defineProps<{
   /** move = 移动，copy = 复制 */
   mode: 'move' | 'copy'
   /** 来源条目，支持单选/多选 */
-  files: DiskFile[]
+  files: DiskFileRef[]
   /** 可选目标根目录；不传时按当前盘根/当前团队或部门推导 */
   roots?: TargetRoot[]
   /** 单根目录快捷传参（roots 为空时生效） */
   rootDirId?: string
   rootName?: string
+  /** 自定义操作实现；缺省走 disk store */
+  ops?: DiskMoveCopyOps
 }>()
 
 const emit = defineEmits<{
@@ -378,7 +390,9 @@ async function toggleNode(node: TreeNode) {
   node.error = ''
   const seq = openSeq
   try {
-    const dirs = await disk.listDirs(node.id)
+    const dirs = props.ops
+      ? await props.ops.listDirs(node.id)
+      : await disk.listDirs(node.id)
     if (seq !== openSeq) return
     node.children = dirs.map((dir) =>
       createNode(dir.id, dir.name, node.forbidden),
@@ -417,7 +431,8 @@ function sleep(ms: number): Promise<void> {
 
 async function refreshCurrent() {
   try {
-    await disk.refresh()
+    if (props.ops) await props.ops.refresh()
+    else await disk.refresh()
   } catch {
     /* 刷新失败不影响操作结果提示，T7 仍可通过 done 事件刷新 */
   }
@@ -432,7 +447,9 @@ async function pollCopy(
   const seq = ++pollSeq
   while (seq === pollSeq) {
     try {
-      const p = await disk.copyProgress(taskId)
+      const p = props.ops
+        ? await props.ops.copyProgress(taskId)
+        : await disk.copyProgress(taskId)
       if (seq !== pollSeq) return
       progress.value = p.progress
       if (p.failed) {
@@ -474,7 +491,8 @@ async function cancelRunningCopy() {
   cancelling.value = true
   error.value = ''
   try {
-    await disk.cancelCopy(taskId)
+    if (props.ops) await props.ops.cancelCopy(taskId)
+    else await disk.cancelCopy(taskId)
     if (seq !== pollSeq) return
     stopPolling()
     phase.value = 'cancelled'
@@ -517,7 +535,8 @@ async function runAction() {
   if (props.mode === 'move') {
     phase.value = 'moving'
     try {
-      await disk.move(files, targetId)
+      if (props.ops) await props.ops.move(files, targetId)
+      else await disk.move(files, targetId)
       phase.value = 'done'
       notice.value = `已移动 ${files.length} 项到「${targetName}」`
       emit('done', { mode: 'move', targetId, targetName, count: files.length })
@@ -530,7 +549,9 @@ async function runAction() {
 
   phase.value = 'copying'
   try {
-    const result = await disk.copy(files, targetId)
+    const result = props.ops
+      ? await props.ops.copy(files, targetId)
+      : await disk.copy(files, targetId)
     if (result.done) {
       progress.value = 100
       phase.value = 'done'
