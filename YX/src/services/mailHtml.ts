@@ -271,14 +271,32 @@ export function sanitizeSignatureHtml(html: string): string {
   return out.innerHTML
 }
 
+export interface SanitizeMailHtmlOptions {
+  /**
+   * 保留正文里的内嵌位图（`data:image/...;base64,...`）。
+   *
+   * 转发邮件时开启：读信页已把 `cid:` 内嵌图片转成 data URL，丢掉就看不到原图；
+   * 远程 `http(s)` 图片仍然不保留，避免转发时加载追踪像素。
+   */
+  keepInlineImages?: boolean
+}
+
+/** 可与 Rust 发送侧 `decode_data_image` 对应的内嵌位图 data URL。 */
+const INLINE_DATA_IMAGE = /^data:image\/(?:png|jpe?g|gif|webp|bmp);base64,/i
+
 /**
  * 净化引用邮件的 HTML。
  *
  * 只保留排版标签和安全的行内样式；链接限定 http/https/mailto。脚本、表单、
- * iframe 整个丢弃，未知标签保留子节点。图片不随引用加载（和读信页一样，避免
- * 远程追踪像素），只保留 alt 文本占位。
+ * iframe 整个丢弃，未知标签保留子节点。远程图片不随引用加载（和读信页一样，
+ * 避免远程追踪像素），只保留 alt 文本占位；需要时可通过 `keepInlineImages`
+ * 保留已内嵌的 data URL 图片。
  */
-export function sanitizeMailHtml(html: string): string {
+export function sanitizeMailHtml(
+  html: string,
+  options: SanitizeMailHtmlOptions = {},
+): string {
+  const keepInlineImages = options.keepInlineImages === true
   let doc: Document
   try {
     doc = new DOMParser().parseFromString(String(html), 'text/html')
@@ -297,6 +315,21 @@ export function sanitizeMailHtml(html: string): string {
       const tag = child.tagName
       if (DROP_TAGS.has(tag)) continue
       if (tag === 'IMG') {
+        const src = (child.getAttribute('src') ?? '').trim()
+        if (keepInlineImages && INLINE_DATA_IMAGE.test(src)) {
+          const img = document.createElement('img')
+          img.setAttribute('src', src)
+          const alt = (child.getAttribute('alt') ?? '').trim()
+          if (alt) img.setAttribute('alt', alt)
+          for (const attr of ['width', 'height'] as const) {
+            const value = (child.getAttribute(attr) ?? '').trim()
+            if (/^\d+(?:%|px)?$/i.test(value)) img.setAttribute(attr, value)
+          }
+          const style = filterStyle(child.getAttribute('style') ?? '')
+          if (style) img.setAttribute('style', style)
+          parent.appendChild(img)
+          continue
+        }
         const alt = (child.getAttribute('alt') ?? '').trim()
         if (alt) parent.appendChild(document.createTextNode(`[${alt}]`))
         continue
