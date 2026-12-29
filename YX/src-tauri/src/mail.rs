@@ -2198,6 +2198,126 @@ fn preview_payload(bytes: &[u8]) -> Result<String, String> {
     Ok(STANDARD.encode(bytes))
 }
 
+/// 转发邮件时带的附件声明：索引与 `MailBody.attachments[].index` 一致。
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardAttachmentSpec {
+    pub index: usize,
+    pub name: String,
+}
+
+/// 转发附件落盘目录：`{app_data_dir}/mail-forward/{key}`。
+///
+/// 放在数据目录而不是缓存目录：草稿会记住这些本地路径，系统清理缓存后仍要能发出。
+fn forward_attachment_dir(
+    app: &tauri::AppHandle,
+    key: &str,
+) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("无法定位数据目录：{e}"))?
+        .join("mail-forward")
+        .join(key);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建转发附件目录失败：{e}"))?;
+    Ok(dir)
+}
+
+/// 稳定的短哈希：把账号/文件夹编码进目录名，避免不同邮件互相覆盖。
+fn stable_key(value: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// 为转发附件分配本地落盘路径；同一封原邮件重复转发复用同一目录和文件名。
+fn forward_attachment_paths(
+    app: &tauri::AppHandle,
+    key: &str,
+    files: &[ForwardAttachmentSpec],
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let dir = forward_attachment_dir(app, key)?;
+    let mut used = HashSet::new();
+    let mut paths = Vec::with_capacity(files.len());
+    for file in files {
+        let base = attachment_file_name(&file.name);
+        let (stem, ext) = match base.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
+            _ => (base, None),
+        };
+        let mut attempt = 1;
+        let name = loop {
+            let candidate = if attempt == 1 {
+                base.to_string()
+            } else {
+                match ext {
+                    Some(ext) => format!("{stem} ({attempt}).{ext}"),
+                    None => format!("{base} ({attempt})"),
+                }
+            };
+            if used.insert(candidate.to_lowercase()) {
+                break candidate;
+            }
+            attempt += 1;
+        };
+        paths.push(dir.join(name));
+    }
+    Ok(paths)
+}
+
+/// 转发前把在线邮件的附件物化到本地，返回可直接放进写信窗口的附件路径。
+#[tauri::command]
+pub async fn mail_attachment_export(
+    app: tauri::AppHandle,
+    credentials: State<'_, Db>,
+    db: State<'_, MailDb>,
+    pool: State<'_, ImapPool>,
+    account: MailAccount,
+    password: Option<String>,
+    mailbox: String,
+    uid: u32,
+    files: Vec<ForwardAttachmentSpec>,
+) -> Result<Vec<String>, String> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = format!(
+        "{}-{}-{uid}",
+        stable_key(&account.email.to_lowercase()),
+        stable_key(&mailbox)
+    );
+    let paths = forward_attachment_paths(&app, &key, &files)?;
+    let db = db.inner().clone();
+    let pool = pool.inner().clone();
+    let password = resolve_password(&credentials, &account.email, password)?;
+    spawn_blocking(move || {
+        let mut session = pool.session(&account, &password)?;
+        session
+            .select(&mailbox)
+            .map_err(|e| format!("打开文件夹失败：{e}"))?;
+        for (file, path) in files.iter().zip(&paths) {
+            let bytes = load_online_attachment(
+                &mut session,
+                &db,
+                &account.email,
+                &mailbox,
+                uid,
+                file.index,
+            )?;
+            write_attachment(&path.to_string_lossy(), &bytes)?;
+        }
+        Ok(paths
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect::<Vec<String>>())
+    })
+    .await
+    .map_err(|e| format!("读取转发附件失败：{e}"))?
+}
+
 /// 保存附件到指定路径。索引与 `MailBody.attachments[].index` 一致。
 #[tauri::command]
 pub async fn mail_attachment_save(
@@ -2427,6 +2547,44 @@ pub async fn mail_archive_attachment(
     })
     .await
     .map_err(|e| format!("保存归档附件失败：{e}"))?
+}
+
+/// 转发前把本地归档邮件里的附件物化到本地，返回可直接放进写信窗口的附件路径。
+#[tauri::command]
+pub async fn mail_archive_attachment_export(
+    app: tauri::AppHandle,
+    db: State<'_, MailDb>,
+    account_id: String,
+    id: u32,
+    files: Vec<ForwardAttachmentSpec>,
+) -> Result<Vec<String>, String> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let key = format!("archive-{}-{id}", stable_key(&account_id.to_lowercase()));
+    let paths = forward_attachment_paths(&app, &key, &files)?;
+    let db = db.inner().clone();
+    spawn_blocking(move || {
+        let raw = db
+            .archive_raw(&account_id, id)?
+            .ok_or_else(|| "归档邮件不存在或已被删除".to_string())?;
+        let parsed = mail_parser::MessageParser::default()
+            .parse(raw.as_slice())
+            .ok_or_else(|| "归档邮件解析失败".to_string())?;
+        for (file, path) in files.iter().zip(&paths) {
+            let part = parsed
+                .attachments()
+                .nth(file.index)
+                .ok_or_else(|| format!("附件不存在或已被删除：{}", file.name))?;
+            write_attachment(&path.to_string_lossy(), part.decoded().as_ref())?;
+        }
+        Ok(paths
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect::<Vec<String>>())
+    })
+    .await
+    .map_err(|e| format!("读取归档转发附件失败：{e}"))?
 }
 
 /// 归档附件的图片预览：返回 base64 内容，前端拼成 `data:` URL。
