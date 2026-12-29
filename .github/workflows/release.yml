@@ -33,8 +33,8 @@ jobs:
       matrix:
         include:
           # 必须 arm64：组件包只有 macos-arm64（TMSDK 无 x86 slice）。
-          # macos-14 镜像已由 GitHub 于 2026-11-02 退役，现在用 macos-15。
-          - os: macos-15
+          # macos-15 在 2026-12 高峰期长期排队，macos-26 同为 arm64 且容量更充足。
+          - os: macos-26
             # app 目标才会产出 updater 的 .app.tar.gz + .sig；dmg 只管安装包
             bundles: app,dmg
             artifact: yx-macos
