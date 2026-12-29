@@ -689,6 +689,40 @@ export function mailAttachmentOpen(
   })
 }
 
+export interface ForwardAttachmentFile {
+  index: number
+  name: string
+}
+
+/** 转发前把原邮件附件落到本地数据目录，返回可直接放进写信窗口的本地路径。 */
+export function mailAttachmentExport(
+  account: MailAccount,
+  mailbox: string,
+  uid: number,
+  files: ForwardAttachmentFile[],
+): Promise<string[]> {
+  return call('导出转发附件', 'mail_attachment_export', {
+    account,
+    mailbox,
+    uid,
+    files,
+    password: null,
+  })
+}
+
+/** 转发归档邮件时导出附件到本地数据目录，返回可直接放进写信窗口的本地路径。 */
+export function mailArchiveAttachmentExport(
+  accountId: string,
+  id: number,
+  files: ForwardAttachmentFile[],
+): Promise<string[]> {
+  return call('导出归档转发附件', 'mail_archive_attachment_export', {
+    accountId,
+    id,
+    files,
+  })
+}
+
 /** 拖放添加附件前过滤掉目录等非文件路径。 */
 export function mailAttachmentFilterFiles(paths: string[]): Promise<string[]> {
   return invoke<string[]>('mail_attachment_filter_files', { paths })

@@ -543,6 +543,29 @@
 
     <!-- 写信在独立窗口里进行（ComposeView），这里只负责组装预填内容 -->
 
+    <!-- 转发带附件的邮件：先让用户选择是否一起转发附件 -->
+    <div v-if="forwardDialog" class="modal-backdrop" @click.self="closeForwardDialog">
+      <div class="modal forward-choice" role="dialog" aria-modal="true" aria-labelledby="forward-choice-title">
+        <h3 id="forward-choice-title">转发附件</h3>
+        <p class="hint">原邮件有 {{ forwardDialog.attachments.length }} 个附件，是否一起转发？</p>
+        <ul class="forward-attach-list">
+          <li v-for="attachment in forwardDialog.attachments" :key="attachment.index">
+            <AppIcon :name="isImageAttachment(attachment) ? 'image' : 'paperclip'" />
+            <span class="attach-name">{{ attachment.name }}</span>
+            <span class="attach-size">{{ formatSize(attachment.size) }}</span>
+          </li>
+        </ul>
+        <p v-if="forwardError" class="hint forward-error" role="alert">{{ forwardError }}</p>
+        <div class="actions">
+          <button type="button" class="ghost" :disabled="forwardBusy" @click="closeForwardDialog">取消</button>
+          <button type="button" class="ghost" :disabled="forwardBusy" @click="confirmForward(false)">不转发附件</button>
+          <button type="button" class="primary" :disabled="forwardBusy" @click="confirmForward(true)">
+            {{ forwardBusy ? '正在准备附件…' : '转发附件' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
     <MailFoldersDialog
       :open="folderDialog.open"
       :account="account"
@@ -594,11 +617,13 @@ import {
   loadAccount,
   mailArchive,
   mailArchiveAttachment,
+  mailArchiveAttachmentExport,
   mailArchiveAttachmentOpen,
   mailArchiveAttachmentPreview,
   mailArchiveBody,
   mailArchiveDelete,
   mailArchivePage,
+  mailAttachmentExport,
   mailAttachmentOpen,
   mailAttachmentPreview,
   mailAttachmentSave,
@@ -2373,9 +2398,79 @@ function fillReply(body: MailBody, cc = '', to = '') {
   })
 }
 
-/** 转发不带线程头，避免被归到原会话。 */
+/** 待确认是否带附件转发的原邮件快照：弹窗期间切换选中邮件也不影响结果。 */
+interface ForwardChoice {
+  body: MailBody
+  attachments: MailAttachment[]
+  archived: boolean
+  mailbox: string
+  uid: number
+}
+
+const forwardDialog = ref<ForwardChoice | null>(null)
+const forwardBusy = ref(false)
+const forwardError = ref('')
+
+/** 转发不带线程头，避免被归到原会话。带附件时先弹窗让用户选择。 */
 function forwardOf(body: MailBody) {
   clearTips()
+  if (body.attachments.length) {
+    forwardError.value = ''
+    forwardDialog.value = {
+      body,
+      attachments: [...body.attachments],
+      archived: readingArchive.value,
+      mailbox: selectedMailbox.value,
+      uid: body.uid,
+    }
+    return
+  }
+  openForwardCompose(body, [])
+}
+
+function closeForwardDialog() {
+  if (forwardBusy.value) return
+  forwardDialog.value = null
+  forwardError.value = ''
+}
+
+/** 确认转发：需要附件时先下载/导出到本地，再把路径交给写信窗口。 */
+async function confirmForward(includeAttachments: boolean) {
+  const choice = forwardDialog.value
+  if (!choice || forwardBusy.value) return
+  clearTips()
+  if (!includeAttachments) {
+    forwardDialog.value = null
+    forwardError.value = ''
+    openForwardCompose(choice.body, [])
+    return
+  }
+  const current = account.value
+  if (!current) {
+    forwardError.value = '还没有配置邮箱账号'
+    return
+  }
+  forwardBusy.value = true
+  forwardError.value = ''
+  try {
+    const files = choice.attachments.map((attachment) => ({
+      index: attachment.index,
+      name: attachment.name,
+    }))
+    const paths = choice.archived
+      ? await mailArchiveAttachmentExport(current.email, choice.uid, files)
+      : await mailAttachmentExport(current, choice.mailbox, choice.uid, files)
+    forwardDialog.value = null
+    openForwardCompose(choice.body, paths)
+    notice.value = `已带入 ${paths.length} 个附件，可在写信窗口移除`
+  } catch (e) {
+    forwardError.value = messageOf(e)
+  } finally {
+    forwardBusy.value = false
+  }
+}
+
+function openForwardCompose(body: MailBody, attachments: string[]) {
   const header = [
     '---------- 转发邮件 ----------',
     `发件人：${body.fromName ? `${body.fromName} <${body.from}>` : body.from}`,
@@ -2390,6 +2485,7 @@ function forwardOf(body: MailBody) {
     subject: withPrefix(body.subject, /^(fwd|fw|转发)\s*[:：]/i, 'Fwd: '),
     body: `${signatureHtml()}<p>${header.map(textToHtml).join('<br>')}</p>${quote}`,
     html: true,
+    attachments,
   })
 }
 
@@ -3107,6 +3203,14 @@ onUnmounted(() => {
 }
 .modal h3 { font-size: 15px; font-weight: 600; }
 .modal.mail-setup { width: 520px; }
+.modal.forward-choice { width: 440px; }
+.forward-attach-list {
+  display: flex; flex-direction: column; gap: 4px; max-height: 180px; overflow-y: auto;
+  padding: 8px; border-radius: 8px; background: var(--bg-subtle); list-style: none;
+}
+.forward-attach-list li { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px; }
+.forward-attach-list .attach-name { flex: 1; }
+.forward-error { color: var(--danger); }
 .signature-field { display: flex; flex-direction: column; gap: 5px; }
 .signature-label { font-size: 12px; color: var(--text-muted); }
 .signature-error { color: var(--danger); }
