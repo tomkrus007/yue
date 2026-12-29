@@ -9,12 +9,12 @@
           <div class="sub">由本机官方零信任客户端提供隧道；YX 只负责登录与状态展示</div>
         </div>
         <div class="head-actions">
-          <span :class="['pill', stateClass]">{{ stateLabel }}</span>
-          <button class="small secondary" :disabled="busy" @click="refresh()">刷新</button>
+          <span :class="['pill', stateClass]">{{ zt.stateLabel }}</span>
+          <button class="small secondary" :disabled="zt.busy" @click="refresh()">刷新</button>
         </div>
       </header>
 
-      <div v-if="error" class="banner err">{{ error }}</div>
+      <div v-if="zt.error" class="banner err">{{ zt.error }}</div>
 
       <div class="banner">
         登录后会调用官方客户端的本机 SDK（<code>127.0.0.1:35440-35443</code> 的
@@ -27,18 +27,18 @@
         <div class="grid">
           <div class="field">
             <span>状态</span>
-            <b>{{ sdk ? `${sdk.state}（:${sdk.port}）` : '未检测到' }}</b>
+            <b>{{ zt.status ? `${zt.status.state}（:${zt.status.port}）` : '未检测到' }}</b>
           </div>
           <div class="field">
             <span>网关认证方式</span>
             <b>{{ authTypes.length ? authTypes.join(' / ') : '—' }}</b>
           </div>
           <div class="field-wide row">
-            <button class="small" :disabled="busy" @click="login">
-              {{ busy ? '处理中…' : '用登录态登录零信任' }}
+            <button class="small" :disabled="zt.busy" @click="login">
+              {{ zt.busy ? '处理中…' : '用登录态登录零信任' }}
             </button>
-            <button class="small secondary" :disabled="busy" @click="logout">注销</button>
-            <span v-if="message" class="hint">{{ message }}</span>
+            <button class="small secondary" :disabled="zt.busy" @click="logout">注销</button>
+            <span v-if="zt.notice" class="hint">{{ zt.notice }}</span>
           </div>
         </div>
       </section>
@@ -60,117 +60,56 @@ sudo route delete default -ifscope utun8</pre>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import SideNav from '../components/SideNav.vue'
 import { useAuthStore } from '../stores/auth'
-import {
-  ztSdkAuthTypes,
-  ztSdkLogin,
-  ztSdkLogout,
-  ztSdkStatus,
-  type ZtSdkStatus,
-} from '../services/zt'
+import { useZtStore } from '../stores/zt'
+import { ztSdkAuthTypes } from '../services/zt'
 
 const auth = useAuthStore()
 const router = useRouter()
+const zt = useZtStore()
 
-const busy = ref(false)
-const error = ref('')
-const message = ref('')
-const sdk = ref<ZtSdkStatus | null>(null)
 const authTypes = ref<string[]>([])
 
-const stateLabel = computed(() => {
-  if (!sdk.value) return '未检测到'
-  return sdk.value.state === 'online' ? '已连接' : '未连接'
-})
-const stateClass = computed(() =>
-  sdk.value?.state === 'online' ? 'on' : 'off',
-)
+const stateClass = computed(() => (zt.online ? 'on' : 'off'))
 
-const DETECT_MSG = '未检测到本机零信任客户端：'
-
-/**
- * 状态查询。
- *
- * `silent` 供 5 秒轮询使用：不占用 busy（否则登录按钮会一直显示“处理中…”）、
- * 失败只查一次、不重复拉取需要网关往返的认证方式。
- */
-async function refresh(silent = false): Promise<void> {
-  const wasOnline = sdk.value?.state === 'online'
-  if (!silent) {
-    busy.value = true
-    error.value = ''
-    message.value = ''
-  }
-  let lastErr: unknown = null
-  const attempts = silent ? 1 : 3
-  for (let i = 0; i < attempts; i++) {
-    try {
-      sdk.value = await ztSdkStatus()
-      lastErr = null
-      break
-    } catch (e) {
-      lastErr = e
-      if (i < attempts - 1) await new Promise((r) => setTimeout(r, 600))
-    }
-  }
-  if (lastErr) {
-    sdk.value = null
+/** 认证方式需要网关可达；在线时才拉取，离线清空。 */
+async function loadAuthTypes(): Promise<void> {
+  if (!zt.online) {
     authTypes.value = []
-    message.value =
-      DETECT_MSG +
-      (typeof lastErr === 'string'
-        ? lastErr
-        : (lastErr as any)?.message || JSON.stringify(lastErr))
-    if (!silent) busy.value = false
     return
   }
-  if (message.value.startsWith(DETECT_MSG)) message.value = ''
-  // 认证方式需要网关可达；离线时跳过，在线后仅在首次或状态刚恢复时查询
-  if (sdk.value?.state === 'online') {
-    if (!silent || !wasOnline) {
-      try {
-        authTypes.value = await ztSdkAuthTypes()
-      } catch {
-        authTypes.value = []
-      }
-    }
-  } else {
+  try {
+    authTypes.value = await ztSdkAuthTypes()
+  } catch {
     authTypes.value = []
   }
-  if (!silent) busy.value = false
+}
+
+watch(
+  () => zt.online,
+  (online) => {
+    if (online) void loadAuthTypes()
+    else authTypes.value = []
+  },
+  { immediate: true },
+)
+
+async function refresh(): Promise<void> {
+  await zt.refresh()
+  await loadAuthTypes()
 }
 
 async function login(): Promise<void> {
-  busy.value = true
-  error.value = ''
-  message.value = ''
-  try {
-    const result = await ztSdkLogin(auth.token || '')
-    await refresh()
-    message.value = result
-  } catch (e: any) {
-    error.value =
-      '零信任登录失败：' + (typeof e === 'string' ? e : e?.message || JSON.stringify(e))
-    busy.value = false
-  }
+  await zt.login()
+  await loadAuthTypes()
 }
 
 async function logout(): Promise<void> {
-  busy.value = true
-  error.value = ''
-  message.value = ''
-  try {
-    const result = await ztSdkLogout()
-    await refresh()
-    message.value = result
-  } catch (e: any) {
-    error.value =
-      '注销失败：' + (typeof e === 'string' ? e : e?.message || JSON.stringify(e))
-    busy.value = false
-  }
+  await zt.logout()
+  authTypes.value = []
 }
 
 let timer: ReturnType<typeof setInterval> | null = null
@@ -180,7 +119,7 @@ let polling = false
 async function poll(): Promise<void> {
   polling = true
   try {
-    await refresh(true)
+    await zt.refresh(true)
   } finally {
     polling = false
   }
@@ -191,9 +130,9 @@ onMounted(() => {
     router.replace('/login')
     return
   }
-  refresh()
+  void refresh()
   timer = setInterval(() => {
-    if (!busy.value && !polling) void poll()
+    if (!zt.busy && !polling) void poll()
   }, 5000)
 })
 
