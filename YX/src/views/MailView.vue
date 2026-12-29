@@ -2479,7 +2479,9 @@ function openForwardCompose(body: MailBody, attachments: string[]) {
     `收件人：${body.to || '(未知)'}`,
   ]
   if (body.cc) header.push(`抄送：${body.cc}`)
-  const quote = body.html ? sanitizeMailHtml(body.html) : textToHtml(plainBody(body))
+  const quote = body.html
+    ? sanitizeMailHtml(body.html, { keepInlineImages: true })
+    : textToHtml(plainBody(body))
   openComposeWindowWith({
     title: '转发',
     subject: withPrefix(body.subject, /^(fwd|fw|转发)\s*[:：]/i, 'Fwd: '),
