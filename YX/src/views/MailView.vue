@@ -169,9 +169,18 @@
         </div>
       </div>
 
-      <p v-if="error" class="banner error">{{ error }}</p>
-      <p v-else-if="offline" class="banner offline">离线：显示本地缓存，恢复网络后自动刷新</p>
-      <p v-else-if="notice" class="banner notice">{{ notice }}</p>
+      <div v-if="error" class="banner error" role="alert">
+        <span class="banner-text">{{ error }}</span>
+        <button type="button" class="banner-close" title="关闭提示" aria-label="关闭提示" @click="dismissBanner('error')"><AppIcon name="close" /></button>
+      </div>
+      <div v-else-if="offline" class="banner offline" role="status">
+        <span class="banner-text">离线：显示本地缓存，恢复网络后自动刷新</span>
+        <button type="button" class="banner-close" title="关闭提示" aria-label="关闭提示" @click="dismissBanner('offline')"><AppIcon name="close" /></button>
+      </div>
+      <div v-else-if="notice" class="banner notice" role="status">
+        <span class="banner-text">{{ notice }}</span>
+        <button type="button" class="banner-close" title="关闭提示" aria-label="关闭提示" @click="dismissBanner('notice')"><AppIcon name="close" /></button>
+      </div>
 
       <div
         ref="listWrap"
@@ -366,7 +375,7 @@
                   @click="recipientsExpanded = !recipientsExpanded"
                 >
                   <AppIcon name="chevronRight" :class="{ open: recipientsExpanded }" />
-                  {{ recipientsExpanded ? '收起收件人信息' : '收件人信息' }}
+                  {{ recipientsExpanded ? '收起收件人' : '收件人' }}
                 </button>
                 <MailAddresses
                   v-if="!recipientsExpanded"
@@ -1362,6 +1371,31 @@ function clearTips() {
   notice.value = ''
   ruleNotice = ''
 }
+
+/** 列表顶部提示（错误/离线/通知）的关闭与自动关闭。 */
+function dismissBanner(kind: 'error' | 'offline' | 'notice') {
+  if (kind === 'error') error.value = ''
+  else if (kind === 'offline') offline.value = false
+  else {
+    notice.value = ''
+    ruleNotice = ''
+  }
+}
+
+const BANNER_NOTICE_AUTO_CLOSE_MS = 5000
+const BANNER_STATE_AUTO_CLOSE_MS = 8000
+let bannerTimer: ReturnType<typeof setTimeout> | undefined
+watch([error, offline, notice], ([err, off, note]) => {
+  if (bannerTimer) clearTimeout(bannerTimer)
+  bannerTimer = undefined
+  const kind = err ? 'error' : off ? 'offline' : note ? 'notice' : ''
+  if (!kind) return
+  const delay = kind === 'notice' ? BANNER_NOTICE_AUTO_CLOSE_MS : BANNER_STATE_AUTO_CLOSE_MS
+  bannerTimer = setTimeout(() => {
+    bannerTimer = undefined
+    dismissBanner(kind)
+  }, delay)
+})
 
 /** 文件夹列表缓存：首屏先用上次的列表画侧栏，IMAP 校验/同步放后台。 */
 function folderCacheKey(email: string): string {
@@ -2580,7 +2614,7 @@ function friendlyDate(value: string): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
-// 换邮件时收起收件人信息；关闭详情时重置移动目标。
+// 换邮件时收起收件人；关闭详情时重置移动目标。
 watch(selected, (value) => {
   recipientsExpanded.value = false
   if (value) return
@@ -2764,6 +2798,8 @@ onUnmounted(() => {
   setMailInboxActive(false)
   if (pollTimer) clearInterval(pollTimer)
   pollTimer = undefined
+  if (bannerTimer) clearTimeout(bannerTimer)
+  bannerTimer = undefined
   window.removeEventListener('focus', syncInboxWhenVisible)
   document.removeEventListener('visibilitychange', syncInboxWhenVisible)
   unlistenCompose?.()
@@ -2885,7 +2921,19 @@ onUnmounted(() => {
 .mail-header h4 { font-size: 14px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .count { white-space: nowrap; font-size: 12px; color: var(--text-muted); }
 .spacer { flex: 1; }
-.banner { margin: 0; padding: 8px 16px; font-size: 12px; }
+.banner {
+  margin: 0; padding: 8px 10px 8px 16px; font-size: 12px;
+  display: flex; align-items: center; gap: 8px;
+}
+.banner-text { flex: 1; min-width: 0; word-break: break-word; }
+.banner-close {
+  flex-shrink: 0; width: 22px; height: 22px; padding: 0;
+  display: inline-flex; align-items: center; justify-content: center;
+  border: none; border-radius: 4px; background: transparent; color: inherit;
+  cursor: pointer; opacity: 0.75;
+}
+.banner-close:hover { opacity: 1; background: color-mix(in srgb, currentColor 12%, transparent); }
+.banner-close svg { width: 14px; height: 14px; }
 .banner.error { background: var(--danger-soft); color: var(--danger); }
 .banner.notice { background: var(--success-soft); color: var(--success); }
 .banner.offline { background: var(--warning-soft); color: var(--warning-text); }

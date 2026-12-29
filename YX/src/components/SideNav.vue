@@ -88,12 +88,23 @@
           <path d="m15 12 6-3.6v7.2L15 12Z" />
         </svg>
       </router-link>
-      <router-link v-else-if="id === 'zt' && caps?.zero_trust !== false" to="/zt" :class="['nav-item', { active: active === 'zt' }]" title="零信任分流">
+      <button
+        v-else-if="id === 'zt' && caps?.zero_trust !== false"
+        type="button"
+        :class="['nav-item', 'zt-toggle', { active: active === 'zt', online: zt.online }]"
+        :title="ztTitle"
+        :aria-label="ztTitle"
+        role="switch"
+        :aria-checked="zt.online"
+        :disabled="zt.busy"
+        @click="onZtToggle"
+      >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 3 19 6v5.5c0 4.4-2.9 7.6-7 9.5-4.1-1.9-7-5.1-7-9.5V6l7-3Z" />
           <path d="m9 11.8 2.1 2.1 3.9-3.9" />
         </svg>
-      </router-link>
+        <span v-if="zt.busy" class="zt-spinner" aria-hidden="true"></span>
+      </button>
     </template>
 
     <div class="spacer"></div>
@@ -125,18 +136,26 @@
       </div>
     </div>
   </nav>
+
+  <!-- 零信任开关的错误提示：固定在导航栏右侧弹出，可手动关闭或到时自动消失 -->
+  <Teleport to="body">
+    <div v-if="zt.error" class="zt-toast" role="alert">
+      <span class="zt-toast-text">{{ zt.error }}</span>
+      <button type="button" class="zt-toast-close" title="关闭" aria-label="关闭" @click="zt.clearError()">×</button>
+    </div>
+  </Teleport>
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { onMounted } from 'vue'
 import { useAuthStore } from '../stores/auth'
 import { useImStore } from '../stores/im'
 import { useUiStore } from '../stores/ui'
 import { useWeMeetStore } from '../stores/wemeet'
 import { useUpdatesStore } from '../stores/updates'
 import { useAiStore } from '../stores/ai'
+import { useZtStore } from '../stores/zt'
 import ConnectionStatus from './ConnectionStatus.vue'
 import { useCapabilities } from '../services/platform'
 import { authService } from '../services/auth'
@@ -157,6 +176,7 @@ const ui = useUiStore()
 const wemeet = useWeMeetStore()
 const updates = useUpdatesStore()
 const ai = useAiStore()
+const zt = useZtStore()
 const prefs = usePreferencesStore()
 const menuOpen = ref(false)
 /** 按设置里的顺序与显隐渲染左侧图标。 */
@@ -164,7 +184,39 @@ const visibleNav = computed<NavItemId[]>(() =>
   prefs.navItems.filter(item => item.visible).map(item => item.id),
 )
 const { caps, loadCapabilities } = useCapabilities()
-onMounted(() => void loadCapabilities())
+let ztTimer: ReturnType<typeof setInterval> | undefined
+let ztErrorTimer: ReturnType<typeof setTimeout> | undefined
+onMounted(() => {
+  void loadCapabilities()
+  void zt.refresh(true)
+  ztTimer = setInterval(() => {
+    if (!zt.busy) void zt.refresh(true)
+  }, 10000)
+})
+onUnmounted(() => {
+  if (ztTimer) clearInterval(ztTimer)
+  if (ztErrorTimer) clearTimeout(ztErrorTimer)
+})
+/** 错误提示 8 秒后自动关闭；新错误重置计时。 */
+watch(
+  () => zt.error,
+  (msg) => {
+    if (ztErrorTimer) clearTimeout(ztErrorTimer)
+    ztErrorTimer = undefined
+    if (!msg) return
+    ztErrorTimer = setTimeout(() => zt.clearError(), 8000)
+  },
+)
+const ztTitle = computed(() => {
+  if (zt.busy) return '零信任分流 · 处理中…'
+  return zt.online
+    ? '零信任分流：已开启（点击关闭）'
+    : '零信任分流：未开启（点击登录）'
+})
+function onZtToggle() {
+  if (zt.busy) return
+  void zt.toggle()
+}
 /** 全部 + 折叠两个分组的未读之和（tabs 内已排除服务号） */
 const chatUnread = computed(() => im.tabs.reduce((sum, t) => sum + t.unread, 0))
 /** 有可用更新时在「更多」按钮上打一个红点，引导用户去设置里安装。 */
@@ -231,6 +283,57 @@ function onLogout() {
 }
 .nav-item:hover { background: var(--sidebar-hover); color: var(--text); }
 .nav-item.active { background: var(--sidebar-active-bg); color: var(--sidebar-active-fg); }
+.nav-item:disabled { cursor: progress; }
+.nav-item.zt-toggle.online {
+  color: var(--success);
+  background: var(--success-soft);
+}
+.zt-spinner {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: 16px;
+  height: 16px;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: zt-spin 0.8s linear infinite;
+  opacity: 0.85;
+}
+@keyframes zt-spin { to { transform: rotate(360deg); } }
+.zt-toast {
+  position: fixed;
+  left: 64px;
+  top: 52px;
+  z-index: 120;
+  max-width: min(380px, calc(100vw - 80px));
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--danger);
+  background: var(--surface);
+  color: var(--danger);
+  font-size: 12px;
+  line-height: 1.6;
+  box-shadow: var(--shadow-2);
+}
+.zt-toast-text { flex: 1; word-break: break-word; }
+.zt-toast-close {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 20px;
+  cursor: pointer;
+}
+.zt-toast-close:hover { background: var(--danger-soft); }
 .nav-item svg { width: 20px; height: 20px; }
 .nav-more { position: relative; }
 .nav-menu-backdrop { position: fixed; inset: 0; z-index: 55; }
